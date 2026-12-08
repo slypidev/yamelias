@@ -85,6 +85,27 @@ class TestReportSecurityAndRendering(unittest.TestCase):
             self.assertIn('data-idx="1" onclick="switchReport(Number(this.dataset.idx), this)"', html)
             self.assertIn('data-idx="2" onclick="switchReport(Number(this.dataset.idx), this)"', html)
 
+    def test_report_supports_metrics_cards_dark_theme_and_sortable_tables_safely(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = ReportEngine(title="Wordclouds Report", output_dir=tmp)
+            eng.add_label("Overview", hide_label_badge=True)
+            eng.add_section("Overview", "KPIs")
+            eng.add_metrics(
+                "Overview",
+                "KPIs",
+                [
+                    {"label": "Best F1", "value": "0.9120", "delta": "+0.0320", "tone": "pos"},
+                    {"label": "<script>evil()</script>", "value": "10", "delta": ""},
+                ],
+            )
+            html_path, json_path = eng.render()
+            html = html_path.read_text(encoding="utf-8")
+            self.assertIn("yamelias-theme", html)
+            self.assertIn("metrics-grid", html)
+            self.assertNotIn("<script>evil()</script>", html)
+            self.assertIn("&lt;script&gt;evil()&lt;/script&gt;", html)
+            self.assertTrue(json_path.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

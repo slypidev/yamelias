@@ -106,6 +106,19 @@ class ReportEngine:
     def add_text(self, label_name: str, section_title: str, text: str) -> None:
         self.add_content(label_name, section_title, {"type": "text", "data": str(text)})
 
+    def add_metrics(
+        self,
+        label_name: str,
+        section_title: str,
+        metrics: list[dict[str, Any]],
+    ) -> None:
+        """Add a responsive KPI metric grid section item."""
+        self.add_content(
+            label_name,
+            section_title,
+            {"type": "metrics", "metrics": list(metrics)},
+        )
+
     def add_html(
         self,
         label_name: str,
@@ -220,6 +233,10 @@ def merge_reports(
             report_type = "classification"
         elif "Topic" in h1_text:
             report_type = "topic_modeling"
+        elif "Wordcloud" in h1_text:
+            report_type = "wordclouds"
+        elif "Comparison" in h1_text:
+            report_type = "comparison"
         else:
             report_type = ""
         reports.append(
