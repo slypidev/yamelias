@@ -1,0 +1,388 @@
+"""Pydantic v2 YAML configuration loader, env-var expansion, and pre-flight validator."""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
+
+from yamelias.core.errors import ConfigError
+
+_ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
+_CV_NO_RANDOM_STATE = {"group_kfold", "leave_one_out", "time_series_split"}
+
+
+def expand_env_vars(value: Any, *, origin: str = "") -> Any:
+    """Recursively expand ``${VAR}`` and ``${VAR:-default}`` placeholders."""
+    if isinstance(value, str):
+        def _replace(match: re.Match[str]) -> str:
+            var_name, default_value = match.group(1), match.group(2)
+            env_value = os.environ.get(var_name)
+            if env_value is not None and env_value != "":
+                return env_value
+            if default_value is not None:
+                return default_value
+            raise ConfigError(
+                code="YAM-CFG-002",
+                origin=origin or var_name,
+                cause=f"Required environment variable '{var_name}' is not set.",
+                hint=f"Export '{var_name}' in your shell or provide a default like '${{{var_name}:-value}}'.",
+            )
+
+        return _ENV_VAR_PATTERN.sub(_replace, value)
+    if isinstance(value, list):
+        return [expand_env_vars(item, origin=f"{origin}[{idx}]") for idx, item in enumerate(value)]
+    if isinstance(value, dict):
+        return {
+            key: expand_env_vars(val, origin=f"{origin}.{key}" if origin else str(key))
+            for key, val in value.items()
+        }
+    return value
+
+
+def _check_literal_passwords(raw: Any, origin: str = "") -> None:
+    """Reject literal plaintext password values in YAML configs."""
+    if isinstance(raw, dict):
+        for key, val in raw.items():
+            path = f"{origin}.{key}" if origin else str(key)
+            if str(key).lower() == "password" and isinstance(val, str):
+                stripped = val.strip()
+                if stripped and not _ENV_VAR_PATTERN.fullmatch(stripped):
+                    raise ConfigError(
+                        code="YAM-CFG-003",
+                        origin=path,
+                        cause="Literal plaintext password detected in YAML configuration.",
+                        hint="Use an environment variable placeholder such as '${YAMELIAS_DB_PASSWORD}'.",
+                    )
+            else:
+                _check_literal_passwords(val, path)
+    elif isinstance(raw, list):
+        for idx, item in enumerate(raw):
+            _check_literal_passwords(item, f"{origin}[{idx}]")
+
+
+def _default_n_jobs() -> int:
+    return min(2, os.cpu_count() or 1)
+
+
+class RuntimeConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    n_jobs: int = Field(default_factory=_default_n_jobs, ge=1)
+    random_state: int = 42
+    experiments_dir: str = "experiments"
+
+
+class StorageConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    backend: Literal["sqlite", "parquet", "mysql"] = "sqlite"
+    path: str = "experiments/yamelias_corpus.db"
+    table: str = "corpus"
+    write_mode: Literal["replace", "append"] = "replace"
+    chunk_size: int = Field(default=5000, ge=100)
+    host: str = "localhost"
+    port: int = Field(default=3306, ge=1, le=65535)
+    name: str = "yamelias_corpus"
+    user: str = "yamelias"
+    password: SecretStr | None = None
+
+    @model_validator(mode="after")
+    def _validate_mysql_requirements(self) -> StorageConfig:
+        if self.backend == "mysql" and self.password is None:
+            raise ValueError("MySQL storage backend requires 'password' (via ${ENV_VAR}).")
+        return self
+
+
+class DatasetCleaningConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    lowercase: bool = True
+    remove_stopwords: bool = True
+    keep_negations: bool = True
+    filter_english: bool = True
+    preserve_emojis: bool = True
+    clean_n: bool = True
+    clean_t: bool = True
+    clean_links: bool = True
+    fix_contractions: bool = True
+    remove_whitespace: bool = True
+    custom_stopwords: bool = False
+    separate_hashtags_mentions: bool = True
+    strip_hashtags_mentions_from_text: bool = False
+    generate_report: bool = False
+    report_max_rows: int = Field(default=2000, ge=10)
+    prepare_dataset: bool = True
+
+
+class DatasetVariablesConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    title_column: str | None = "title"
+    content_text_column: str = "content_text"
+    label_column: str = "label"
+    date_column: str | None = None
+    stopwords: list[str] = Field(default_factory=list)
+
+
+class DatasetPrepareConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    dropna: bool = True
+    drop_duplicates: bool = True
+    drop_cols: list[str] = Field(default_factory=list)
+    mapping_data: dict[str, dict[str, str]] = Field(default_factory=dict)
+    unmapped_label_policy: Literal["error", "drop"] = "error"
+    reduce_to_cols: list[str] = Field(default_factory=list)
+    drop_duplicates_on_col: list[str] = Field(default_factory=list)
+
+
+class DatasetReportConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    unique_cols: list[str] = Field(default_factory=list)
+
+
+class DatasetEntryConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    file: str
+    source_name: str | None = None
+    config: DatasetCleaningConfig = Field(default_factory=DatasetCleaningConfig)
+    variables: DatasetVariablesConfig = Field(default_factory=DatasetVariablesConfig)
+    prepare: DatasetPrepareConfig = Field(default_factory=DatasetPrepareConfig)
+    report: DatasetReportConfig = Field(default_factory=DatasetReportConfig)
+
+
+class PreprocessingConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = False
+    deduplicate_across_datasets: bool = True
+    datasets: list[DatasetEntryConfig] = Field(default_factory=list)
+
+
+class TopicOptionsConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    filter_dtm: bool = False
+    dtm_filter_no_below: int = Field(default=2, ge=1)
+    dtm_filter_no_above: float = Field(default=0.5, gt=0.0, le=1.0)
+    lda_model_rush: bool = True
+    lda_model_rush_topic_range: list[int] = Field(default_factory=lambda: [2, 3, 4])
+
+    @model_validator(mode="after")
+    def _validate_topic_range(self) -> TopicOptionsConfig:
+        if self.lda_model_rush and len(self.lda_model_rush_topic_range) < 2:
+            raise ValueError("lda_model_rush_topic_range must contain at least 2 topic counts.")
+        if any(k < 1 for k in self.lda_model_rush_topic_range):
+            raise ValueError("All topic counts in lda_model_rush_topic_range must be >= 1.")
+        return self
+
+
+class TopicModelingConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = False
+    elements: int = Field(default=5000, ge=2)
+    title_column: str | None = "title"
+    content_column: str = "content"
+    label_column: str = "label"
+    options: TopicOptionsConfig = Field(default_factory=TopicOptionsConfig)
+
+
+class SearchConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    method: Literal["grid", "randomized"] = "randomized"
+    parameters: dict[str, Any] = Field(default_factory=dict)
+
+
+class CVConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    method: str = "stratified_kfold"
+    parameters: dict[str, Any] = Field(default_factory=lambda: {"n_splits": 5, "shuffle": True})
+
+    @model_validator(mode="after")
+    def _validate_cv_parameters(self) -> CVConfig:
+        if "random_state" in self.parameters and self.parameters["random_state"] is not None:
+            if self.method in _CV_NO_RANDOM_STATE:
+                raise ValueError(
+                    f"CV method '{self.method}' does not accept 'random_state'."
+                )
+            if self.parameters.get("shuffle") is False:
+                raise ValueError("CV 'random_state' cannot be set when 'shuffle' is False.")
+        return self
+
+
+class ModelSpecConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    name: str
+    class_name: str = Field(alias="class")
+    parameters: dict[str, list[Any]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_sklearn_compatibility(self) -> ModelSpecConfig:
+        params = self.parameters
+        if self.class_name == "SVC":
+            kernels = params.get("clf__kernel", [])
+            if "precomputed" in kernels:
+                raise ValueError("SVC kernel='precomputed' is incompatible with text feature matrices.")
+        if self.class_name == "AdaBoostClassifier":
+            algs = params.get("clf__algorithm", [])
+            if "SAMME.R" in algs:
+                raise ValueError("AdaBoostClassifier algorithm='SAMME.R' was removed in scikit-learn 1.6+.")
+        if self.class_name == "DummyClassifier":
+            strategies = params.get("clf__strategy", [])
+            if "constant" in strategies and "clf__constant" not in params:
+                raise ValueError("DummyClassifier strategy='constant' requires 'clf__constant' parameter.")
+        if self.class_name == "LogisticRegression" and "clf__multi_class" in params:
+            raise ValueError("LogisticRegression parameter 'clf__multi_class' is deprecated/removed in scikit-learn 1.7+.")
+        return self
+
+
+class VectorizerSpecConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    parameters: dict[str, list[Any]] = Field(default_factory=dict)
+    needs_dense: list[str] = Field(default_factory=list)
+    incompatible_models: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_model_ids_to_str(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            copied = dict(data)
+            for field in ("needs_dense", "incompatible_models"):
+                if isinstance(copied.get(field), list):
+                    copied[field] = [str(item) for item in copied[field]]
+            return copied
+        return data
+
+
+class ClassificationConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = False
+    title_column: str | None = "title"
+    content_column: str = "content"
+    label_column: str = "label"
+    elements: int = Field(default=5000, ge=4)
+    test_size: float = Field(default=0.2, gt=0.0, lt=1.0)
+    balance_scope: Literal["train_only", "full_corpus"] = "train_only"
+    search: SearchConfig = Field(default_factory=SearchConfig)
+    cv: CVConfig = Field(default_factory=CVConfig)
+    models: dict[str, ModelSpecConfig] = Field(default_factory=dict)
+    vectorizers: dict[str, VectorizerSpecConfig] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_numeric_model_keys(cls, data: Any) -> Any:
+        if isinstance(data, dict) and isinstance(data.get("models"), dict):
+            copied = dict(data)
+            copied["models"] = {str(k): v for k, v in copied["models"].items()}
+            return copied
+        return data
+
+
+class PipelineConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+    storage: StorageConfig = Field(default_factory=StorageConfig)
+    labels: dict[str, str] = Field(default_factory=dict)
+    preprocessing: PreprocessingConfig = Field(default_factory=PreprocessingConfig)
+    topic_modeling: TopicModelingConfig = Field(default_factory=TopicModelingConfig)
+    classification: ClassificationConfig = Field(default_factory=ClassificationConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_legacy_database_section(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "database" in data and "storage" not in data:
+            copied = dict(data)
+            db = dict(copied.pop("database") or {})
+            db.setdefault("backend", "mysql")
+            copied["storage"] = db
+            return copied
+        return data
+
+
+def _format_pydantic_error(exc: ValidationError) -> ConfigError:
+    first = exc.errors()[0]
+    origin = ".".join(str(loc) for loc in first.get("loc", ())) or "root"
+    cause = first.get("msg", str(exc))
+    return ConfigError(
+        code="YAM-CFG-001",
+        origin=origin,
+        cause=cause,
+        hint="Run 'yamelias validate <config.yml>' after fixing the field shown in origin.",
+    )
+
+
+def load_and_validate_config(
+    yaml_path: str | Path,
+    *,
+    check_files: bool = False,
+) -> PipelineConfig:
+    """Load UTF-8 YAML, block literal passwords, expand env vars, and validate schema."""
+    path = Path(yaml_path)
+    if not path.exists():
+        raise ConfigError(
+            code="YAM-CFG-004",
+            origin=str(path),
+            cause=f"Configuration file not found: {path}",
+            hint="Verify the path passed to yamelias.",
+        )
+
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ConfigError(
+            code="YAM-CFG-005",
+            origin=str(path),
+            cause=f"Invalid YAML syntax: {exc}",
+            hint="Fix the YAML indentation or syntax error before running.",
+        ) from exc
+
+    if not isinstance(raw, dict):
+        raise ConfigError(
+            code="YAM-CFG-001",
+            origin=str(path),
+            cause="Root of configuration YAML must be a mapping/dictionary.",
+        )
+
+    _check_literal_passwords(raw)
+    expanded = expand_env_vars(raw)
+
+    try:
+        config = PipelineConfig.model_validate(expanded)
+    except ValidationError as exc:
+        raise _format_pydantic_error(exc) from exc
+
+    if check_files and config.preprocessing.enabled:
+        for idx, ds in enumerate(config.preprocessing.datasets):
+            ds_path = Path(ds.file)
+            if not ds_path.exists():
+                raise ConfigError(
+                    code="YAM-CFG-006",
+                    origin=f"preprocessing.datasets[{idx}].file",
+                    cause=f"Dataset file not found: {ds.file}",
+                    hint="Place the dataset at the configured path or update the YAML.",
+                )
+
+    return config
+
+
+def redact_config(config: PipelineConfig) -> dict[str, Any]:
+    """Return a JSON-safe config dict with all secret fields masked."""
+    data = config.model_dump(mode="json")
+    storage = data.get("storage")
+    if isinstance(storage, dict) and storage.get("password") is not None:
+        storage["password"] = "***"
+    return data

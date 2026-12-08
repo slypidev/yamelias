@@ -67,9 +67,12 @@ all = [
     "yamelias[mysql,preprocessing,topic,classification]",
 ]
 
+[project.scripts]
+yamelias = "yamelias.cli.main:cli"
+
 [tool.setuptools.packages.find]
-where = ["."]
-include = ["steps*", "utils*"]
+where = ["src"]
+include = ["yamelias*"]
 
 [tool.pytest.ini_options]
 addopts = "-m 'not heavy'"
