@@ -147,13 +147,30 @@ def clean_text_pipeline(
     extra_stopwords: Iterable[str] = (),
     base_stopwords: Iterable[str] | None = None,
     detect_language: bool = True,
+    plugin_registry: object | None = None,
 ) -> str:
-    """Apply canonical cleaning order, returning empty string for NaN or filtered-out rows."""
+    """Apply canonical cleaning order or an explicit YAML transform sequence."""
     if text is None or (isinstance(text, float) and text != text):
         return ""
     value = str(text)
     if not value.strip():
         return ""
+
+    if config.transforms is not None:
+        from yamelias.preprocessing.registry import TransformContext, apply_transform_sequence
+
+        ctx = TransformContext(
+            config=config,
+            extra_stopwords=tuple(extra_stopwords),
+            base_stopwords=base_stopwords,
+            detect_language=detect_language,
+        )
+        return apply_transform_sequence(
+            value,
+            config.transforms,
+            ctx,
+            plugin_registry=plugin_registry,  # type: ignore[arg-type]
+        )
 
     # 1. Strip URLs, emails, and mentions/hashtags (optional) BEFORE language detection.
     if config.clean_links:

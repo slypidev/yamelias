@@ -11,13 +11,15 @@ from yamelias.core.config import (
     DatasetVariablesConfig,
     PreprocessingConfig,
 )
-from yamelias.core.errors import DataError
+from yamelias.core.errors import ConfigError, DataError
+from yamelias.core.plugins import PluginRegistry, PluginSpec
 from yamelias.preprocessing.io import read_input_file
 from yamelias.preprocessing.pipeline import (
     preprocess_dataset,
     profile_dataset,
     run_preprocessing,
 )
+from yamelias.preprocessing.registry import list_builtin_transforms
 from yamelias.preprocessing.transforms import clean_text_pipeline, normalized_text_hash
 
 
@@ -260,6 +262,32 @@ class TestPreprocessingOverhaul(unittest.TestCase):
             detect_language=False,
         )
         self.assertIn("not", cleaned.split())
+
+    def test_composable_transforms_registry_with_plugin_and_unknown_rejection(self):
+        self.assertIn("lowercase", list_builtin_transforms())
+        registry = PluginRegistry()
+        registry.register(
+            PluginSpec(
+                name="redact_covid",
+                kind="preprocessor",
+                factory=lambda text: text.replace("covid", "[topic]"),
+                version="0.1.0",
+            )
+        )
+        cfg = DatasetCleaningConfig(
+            transforms=["strip_urls_and_emails", "lowercase", "redact_covid", "collapse_whitespace"]
+        )
+        out = clean_text_pipeline(
+            "COVID update at https://example.com  now",
+            cfg,
+            plugin_registry=registry,
+        )
+        self.assertEqual(out, "[topic] update at now")
+
+        bad_cfg = DatasetCleaningConfig(transforms=["lowercase", "nonexistent_step"])
+        with self.assertRaises(ConfigError) as ctx:
+            clean_text_pipeline("hello", bad_cfg, plugin_registry=registry)
+        self.assertEqual(ctx.exception.code, "YAM-CFG-010")
 
 
 if __name__ == "__main__":

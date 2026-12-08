@@ -95,6 +95,7 @@ def preprocess_dataset(
     entry: DatasetEntryConfig,
     *,
     detect_language: bool = True,
+    plugin_registry: object | None = None,
 ) -> pd.DataFrame:
     """Prepare and clean one dataset into the canonical yamelias corpus schema."""
     work = prepare_dataset(df, entry) if entry.config.prepare_dataset else df.copy()
@@ -124,6 +125,7 @@ def preprocess_dataset(
             clean_cfg,
             extra_stopwords=vars_cfg.stopwords,
             detect_language=detect_language,
+            plugin_registry=plugin_registry,
         )
         for val in work[content_col]
     ]
@@ -134,6 +136,7 @@ def preprocess_dataset(
                 clean_cfg,
                 extra_stopwords=vars_cfg.stopwords,
                 detect_language=detect_language,
+                plugin_registry=plugin_registry,
             )
             for val in work[title_col]
         ]
@@ -196,6 +199,7 @@ def run_preprocessing(
     *,
     detect_language: bool = True,
     random_state: int = 42,
+    plugin_registry: object | None = None,
 ) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
     """Run preprocessing across all datasets with post-cleaning cross-dataset dedup."""
     frames: list[pd.DataFrame] = []
@@ -213,7 +217,12 @@ def run_preprocessing(
                 random_state=random_state,
             )
 
-        cleaned_df = preprocess_dataset(raw_df, entry, detect_language=detect_language)
+        cleaned_df = preprocess_dataset(
+            raw_df,
+            entry,
+            detect_language=detect_language,
+            plugin_registry=plugin_registry,
+        )
         frames.append(cleaned_df)
 
         if entry.config.generate_report:
