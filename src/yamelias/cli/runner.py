@@ -181,11 +181,38 @@ def run_pipeline(
             html_p, _ = rep.render()
             summary["reports"].append(str(html_p))
 
-    if (run_topic or run_cls) and corpus_df is None:
+    if (run_topic or run_cls or cfg.wordclouds.enabled) and corpus_df is None:
         corpus_df = storage.read()
         summary["corpus_rows"] = len(corpus_df)
 
     input_hash = sha256_dataframe(corpus_df) if corpus_df is not None else None
+
+    if cfg.wordclouds.enabled and corpus_df is not None and only_stage in (None, "preprocessing", "topic_modeling"):
+        from yamelias.report.wordclouds import build_wordcloud_html_widget, generate_wordclouds
+
+        wc_dir = run_dir / "artifacts" / "wordclouds"
+        wc_artifacts = generate_wordclouds(
+            corpus_df,
+            cfg.wordclouds,
+            output_dir=wc_dir,
+            random_state=cfg.runtime.random_state,
+        )
+        if wc_artifacts:
+            wc_rep = ReportEngine(title="Wordclouds Report", output_dir=wc_dir)
+            for art in wc_artifacts:
+                artifacts_map[f"wordcloud:{art.name}"] = art.sha256
+                wc_rep.add_label(art.label, hide_label_badge=False)
+                wc_rep.add_section(art.label, "Wordcloud")
+                wc_rep.add_html(
+                    art.label,
+                    "Wordcloud",
+                    build_wordcloud_html_widget(art),
+                    use_iframe=False,
+                    trusted=True,
+                )
+            wc_html, _ = wc_rep.render()
+            summary["reports"].append(str(wc_html))
+            summary["wordclouds"] = [str(art.image_path) for art in wc_artifacts]
 
     # Stages 2 & 3: Topic Modeling and Classification (concurrent only when n_jobs >= 2)
     if (

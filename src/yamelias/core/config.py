@@ -331,6 +331,21 @@ class ClassificationConfig(BaseModel):
         return self
 
 
+class WordcloudConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = False
+    per_label: bool = True
+    corpus_wide: bool = True
+    text_column: str = "content"
+    label_column: str = "label"
+    max_words: int = Field(default=100, ge=5, le=1000)
+    width: int = Field(default=800, ge=100, le=2400)
+    height: int = Field(default=400, ge=100, le=1600)
+    background_color: str = "white"
+    colormap: str = "viridis"
+
+
 class PipelineConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -341,6 +356,7 @@ class PipelineConfig(BaseModel):
     preprocessing: PreprocessingConfig = Field(default_factory=PreprocessingConfig)
     topic_modeling: TopicModelingConfig = Field(default_factory=TopicModelingConfig)
     classification: ClassificationConfig = Field(default_factory=ClassificationConfig)
+    wordclouds: WordcloudConfig = Field(default_factory=WordcloudConfig)
 
     @model_validator(mode="before")
     @classmethod
