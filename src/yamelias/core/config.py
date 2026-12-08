@@ -14,6 +14,7 @@ from yamelias.core.errors import ConfigError
 
 _ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
 _CV_NO_RANDOM_STATE = {"group_kfold", "leave_one_out", "time_series_split"}
+_CV_NO_SHUFFLE = {"group_kfold", "leave_one_out", "time_series_split", "repeated_stratified_kfold"}
 
 
 def expand_env_vars(value: Any, *, origin: str = "") -> Any:
@@ -220,14 +221,30 @@ class CVConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_cv_parameters(self) -> CVConfig:
+        if "parameters" not in self.model_fields_set and self.method in _CV_NO_SHUFFLE:
+            if self.method == "leave_one_out":
+                self.parameters = {}
+            else:
+                self.parameters = {"n_splits": 5}
+        if "shuffle" in self.parameters and self.method in _CV_NO_SHUFFLE:
+            raise ValueError(f"CV method '{self.method}' does not accept 'shuffle'.")
         if "random_state" in self.parameters and self.parameters["random_state"] is not None:
             if self.method in _CV_NO_RANDOM_STATE:
                 raise ValueError(
                     f"CV method '{self.method}' does not accept 'random_state'."
                 )
-            if self.parameters.get("shuffle") is False:
+            if self.method != "repeated_stratified_kfold" and self.parameters.get("shuffle") is False:
                 raise ValueError("CV 'random_state' cannot be set when 'shuffle' is False.")
         return self
+
+
+class SplitConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    strategy: Literal["stratified", "temporal"] = "stratified"
+    date_column: str = "published_at"
+    cutoff_date: str | None = None
+    missing_date_policy: Literal["drop", "error"] = "error"
 
 
 class ModelSpecConfig(BaseModel):
@@ -286,6 +303,7 @@ class ClassificationConfig(BaseModel):
     elements: int = Field(default=5000, ge=4)
     test_size: float = Field(default=0.2, gt=0.0, lt=1.0)
     balance_scope: Literal["train_only", "full_corpus"] = "train_only"
+    split: SplitConfig = Field(default_factory=SplitConfig)
     search: SearchConfig = Field(default_factory=SearchConfig)
     cv: CVConfig = Field(default_factory=CVConfig)
     models: dict[str, ModelSpecConfig] = Field(default_factory=dict)
@@ -299,6 +317,15 @@ class ClassificationConfig(BaseModel):
             copied["models"] = {str(k): v for k, v in copied["models"].items()}
             return copied
         return data
+
+    @model_validator(mode="after")
+    def _validate_split_and_cv_alignment(self) -> ClassificationConfig:
+        if self.cv.method == "time_series_split" and self.split.strategy != "temporal":
+            raise ValueError(
+                "CV method 'time_series_split' requires classification.split.strategy='temporal' "
+                "so training rows remain chronologically ordered."
+            )
+        return self
 
 
 class PipelineConfig(BaseModel):

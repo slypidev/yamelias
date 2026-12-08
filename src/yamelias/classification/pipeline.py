@@ -49,7 +49,7 @@ from yamelias.core.config import (
 )
 from yamelias.core.errors import ConfigError, DataError, StepExecutionError
 from yamelias.core.manifest import sha256_file
-from yamelias.core.splitting import split_train_test_leak_free
+from yamelias.core.splitting import split_train_test_leak_free, split_train_test_temporal
 
 
 class DenseTransformer(BaseEstimator, TransformerMixin):
@@ -157,6 +157,10 @@ def build_cv_splitter(cv_cfg: CVConfig, *, random_state: int) -> Any:
         )
     cls, supports_rs = entry
     kwargs = copy.deepcopy(cv_cfg.parameters)
+    if cls in (GroupKFold, LeaveOneOut, TimeSeriesSplit, RepeatedStratifiedKFold):
+        kwargs.pop("shuffle", None)
+    if cls is LeaveOneOut:
+        kwargs.pop("n_splits", None)
     if supports_rs:
         if cls is RepeatedStratifiedKFold:
             kwargs.setdefault("random_state", random_state)
@@ -236,16 +240,31 @@ def run_classification(
     output_dir: str | Path,
 ) -> ClassificationRunResult:
     """Run leak-free classification search, persist models + SHA-256 + results.csv."""
-    split = split_train_test_leak_free(
-        df,
-        title_column=config.title_column,
-        content_column=config.content_column,
-        label_column=config.label_column,
-        test_size=config.test_size,
-        random_state=runtime.random_state,
-        balance_scope=config.balance_scope,
-        max_elements=config.elements,
-    )
+    if config.split.strategy == "temporal":
+        split = split_train_test_temporal(
+            df,
+            title_column=config.title_column,
+            content_column=config.content_column,
+            label_column=config.label_column,
+            date_column=config.split.date_column,
+            cutoff_date=config.split.cutoff_date,
+            test_size=config.test_size,
+            missing_date_policy=config.split.missing_date_policy,
+            random_state=runtime.random_state,
+            balance_scope=config.balance_scope,
+            max_elements=config.elements,
+        )
+    else:
+        split = split_train_test_leak_free(
+            df,
+            title_column=config.title_column,
+            content_column=config.content_column,
+            label_column=config.label_column,
+            test_size=config.test_size,
+            random_state=runtime.random_state,
+            balance_scope=config.balance_scope,
+            max_elements=config.elements,
+        )
 
     num_classes = len(split.label_encoder.classes_)
     cv_splitter = build_cv_splitter(config.cv, random_state=runtime.random_state)
