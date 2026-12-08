@@ -1,3 +1,9 @@
+<p align="center">
+  <img src="docs/assets/yamelias_icon.jpg" alt="yamelias icon" width="140" />
+</p>
+
+<h1 align="center">yamelias</h1>
+
 ## Minimum requirements
 
 `yamelias` requires Python 3.12+ and is designed to facilitate preprocessing, topic modeling, and classification model creation from text.

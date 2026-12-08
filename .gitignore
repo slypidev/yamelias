@@ -47,3 +47,7 @@ models/*
 .mypy_cache/
 .coverage
 htmlcov/
+
+# Local planning/task scratch
+odd/
+
