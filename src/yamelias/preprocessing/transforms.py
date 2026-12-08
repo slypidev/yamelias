@@ -1,0 +1,199 @@
+"""Atomic, single-responsibility text-cleaning transforms."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from functools import lru_cache
+from typing import Iterable
+
+from yamelias.core.config import DatasetCleaningConfig
+
+_URL_RE = re.compile(
+    r"(?:https?://\S+|www\.\S+|pic\.twitter\.com/\S+|t\.co/\S+)",
+    re.IGNORECASE,
+)
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_HASHTAG_RE = re.compile(r"#[A-Za-z0-9_]+")
+_MENTION_RE = re.compile(r"@[A-Za-z0-9_]+")
+_WHITESPACE_RE = re.compile(r"\s+")
+_ASCII_ALLOWED_RE = re.compile(r"^[A-Za-z0-9' ]$")
+
+NEGATION_WORDS: frozenset[str] = frozenset(
+    {"no", "not", "nor", "never", "neither", "cannot", "n't"}
+)
+
+
+def extract_hashtags(text: str) -> list[str]:
+    return _HASHTAG_RE.findall(text)
+
+
+def extract_mentions(text: str) -> list[str]:
+    return _MENTION_RE.findall(text)
+
+
+def strip_urls_and_emails(text: str) -> str:
+    text = _URL_RE.sub(" ", text)
+    return _EMAIL_RE.sub(" ", text)
+
+
+def strip_mentions(text: str) -> str:
+    return _MENTION_RE.sub(" ", text)
+
+
+def strip_hashtags(text: str) -> str:
+    return _HASHTAG_RE.sub(" ", text)
+
+
+def replace_newlines_and_tabs(text: str, *, clean_n: bool = True, clean_t: bool = True) -> str:
+    if clean_n:
+        text = text.replace("\r", " ").replace("\n", " ")
+    if clean_t:
+        text = text.replace("\t", " ")
+    return text
+
+
+def _is_emoji_char(ch: str) -> bool:
+    try:
+        import emoji
+
+        return bool(emoji.is_emoji(ch))
+    except Exception:
+        return ord(ch) >= 0x1F300
+
+
+def normalize_characters(text: str, *, preserve_emojis: bool = True) -> str:
+    """Replace non-alphanumeric punctuation with spaces so words never glue together."""
+    out: list[str] = []
+    for ch in text:
+        if _ASCII_ALLOWED_RE.match(ch):
+            out.append(ch)
+        elif preserve_emojis and _is_emoji_char(ch):
+            out.append(f" {ch} ")
+        else:
+            out.append(" ")
+    return "".join(out)
+
+
+def is_english_text(text: str) -> bool:
+    """Detect whether cleaned text is English (short/numeric strings default to True)."""
+    letters = [ch for ch in text if ch.isalpha()]
+    if len(letters) < 4:
+        return True
+    try:
+        from langdetect import DetectorFactory, LangDetectException, detect
+
+        DetectorFactory.seed = 0
+        return detect(text) == "en"
+    except LangDetectException:
+        return True
+    except Exception:
+        return True
+
+
+def fix_contractions_text(text: str) -> str:
+    try:
+        import contractions
+
+        return contractions.fix(text)
+    except Exception:
+        return text
+
+
+@lru_cache(maxsize=1)
+def get_base_english_stopwords() -> frozenset[str]:
+    """Lazily load NLTK English stopwords without downloading at module import time."""
+    import nltk
+
+    try:
+        nltk.data.find("corpora/stopwords")
+    except LookupError:
+        nltk.download("stopwords", quiet=True)
+    from nltk.corpus import stopwords
+
+    return frozenset(stopwords.words("english"))
+
+
+def remove_stopwords_text(
+    text: str,
+    *,
+    base_stopwords: Iterable[str] | None = None,
+    extra_stopwords: Iterable[str] = (),
+    extend_with_extra: bool = False,
+    keep_negations: bool = True,
+) -> str:
+    stop_set = set(get_base_english_stopwords() if base_stopwords is None else base_stopwords)
+    if extend_with_extra:
+        stop_set.update(w.strip().lower() for w in extra_stopwords if str(w).strip())
+    if keep_negations:
+        stop_set -= NEGATION_WORDS
+    return " ".join(tok for tok in text.split() if tok.lower() not in stop_set)
+
+
+def collapse_whitespace(text: str) -> str:
+    return _WHITESPACE_RE.sub(" ", text).strip()
+
+
+def normalized_text_hash(title: str | None, content: str | None) -> str:
+    """Return deterministic SHA-256 over normalized title + content for deduplication."""
+    joined = collapse_whitespace(f"{title or ''} {content or ''}").lower()
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()
+
+
+def clean_text_pipeline(
+    text: object,
+    config: DatasetCleaningConfig,
+    *,
+    extra_stopwords: Iterable[str] = (),
+    base_stopwords: Iterable[str] | None = None,
+    detect_language: bool = True,
+) -> str:
+    """Apply canonical cleaning order, returning empty string for NaN or filtered-out rows."""
+    if text is None or (isinstance(text, float) and text != text):
+        return ""
+    value = str(text)
+    if not value.strip():
+        return ""
+
+    # 1. Strip URLs, emails, and mentions/hashtags (optional) BEFORE language detection.
+    if config.clean_links:
+        value = strip_urls_and_emails(value)
+    if config.strip_hashtags_mentions_from_text:
+        value = strip_mentions(strip_hashtags(value))
+
+    # 2. Replace newlines/tabs with spaces.
+    value = replace_newlines_and_tabs(value, clean_n=config.clean_n, clean_t=config.clean_t)
+
+    # 3. Language check runs on URL-free raw text before punctuation stripping.
+    if config.filter_english and detect_language:
+        lang_probe = strip_mentions(value)
+        if not is_english_text(lang_probe):
+            return ""
+
+    # 4. Character normalization (space replacement, optional emoji preservation).
+    if config.filter_english:
+        value = normalize_characters(value, preserve_emojis=config.preserve_emojis)
+
+    # 5. Lowercase.
+    if config.lowercase:
+        value = value.lower()
+
+    # 6. Contractions.
+    if config.fix_contractions:
+        value = fix_contractions_text(value)
+
+    # 7. Stopwords (additive custom list + optional negation preservation).
+    if config.remove_stopwords:
+        value = remove_stopwords_text(
+            value,
+            base_stopwords=base_stopwords,
+            extra_stopwords=extra_stopwords,
+            extend_with_extra=config.custom_stopwords,
+            keep_negations=config.keep_negations,
+        )
+
+    # 8. Collapse whitespace LAST.
+    if config.remove_whitespace:
+        value = collapse_whitespace(value)
+
+    return value

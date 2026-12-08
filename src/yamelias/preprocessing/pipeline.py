@@ -1,0 +1,243 @@
+"""Dataset preparation, multi-dataset preprocessing, and thermal-safe profiling."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+from yamelias.core.config import DatasetEntryConfig, PreprocessingConfig
+from yamelias.core.errors import DataError
+from yamelias.preprocessing.io import read_input_file
+from yamelias.preprocessing.transforms import (
+    clean_text_pipeline,
+    extract_hashtags,
+    extract_mentions,
+    normalized_text_hash,
+)
+
+
+def _merge_unique_tokens(first: list[str], second: list[str]) -> str:
+    seen: dict[str, None] = {}
+    for tok in (*first, *second):
+        seen.setdefault(tok, None)
+    return " ".join(seen.keys())
+
+
+def prepare_dataset(df: pd.DataFrame, entry: DatasetEntryConfig) -> pd.DataFrame:
+    """Prepare raw DataFrame without mutating the caller's DataFrame."""
+    work = df.copy()
+    prep = entry.prepare
+    vars_cfg = entry.variables
+
+    # 1. Explicit drop_cols (fixes P11 AttributeError).
+    if prep.drop_cols:
+        work = work.drop(columns=[c for c in prep.drop_cols if c in work.columns])
+
+    # 2. Reduce to requested columns while preserving optional date_column.
+    if prep.reduce_to_cols:
+        keep = [c for c in prep.reduce_to_cols if c in work.columns]
+        if vars_cfg.date_column and vars_cfg.date_column in work.columns and vars_cfg.date_column not in keep:
+            keep.append(vars_cfg.date_column)
+        work = work.loc[:, keep].copy()
+
+    # 3. Validate required columns exist.
+    required_cols = [vars_cfg.content_text_column, vars_cfg.label_column]
+    if vars_cfg.title_column:
+        required_cols.append(vars_cfg.title_column)
+    missing_cols = [c for c in required_cols if c not in work.columns]
+    if missing_cols:
+        raise DataError(
+            code="YAM-DAT-003",
+            origin=entry.file,
+            cause=f"Missing required column(s): {missing_cols}.",
+            hint=f"Available columns: {list(work.columns)}.",
+        )
+
+    # 4. Drop NaNs ONLY on required columns (fixes P10).
+    if prep.dropna:
+        work = work.dropna(subset=required_cols).copy()
+
+    # 5. Case-insensitive label mapping with strict unmapped validation (fixes P6).
+    for col, raw_map in prep.mapping_data.items():
+        if col not in work.columns:
+            continue
+        norm_map = {str(k).strip().lower(): v for k, v in raw_map.items()}
+        normalized_series = work[col].astype(str).str.strip().str.lower()
+        unmapped_mask = ~normalized_series.isin(norm_map)
+        if unmapped_mask.any():
+            unmapped_vals = sorted(work.loc[unmapped_mask, col].astype(str).unique().tolist())
+            if prep.unmapped_label_policy == "error":
+                raise DataError(
+                    code="YAM-DAT-002",
+                    origin=f"{entry.file}:{col}",
+                    cause=f"Unmapped label value(s) found ({int(unmapped_mask.sum())} rows): {unmapped_vals[:10]}",
+                    hint="Add the missing mappings under prepare.mapping_data or set unmapped_label_policy: drop.",
+                )
+            work = work.loc[~unmapped_mask].copy()
+            normalized_series = normalized_series.loc[~unmapped_mask]
+        work[col] = normalized_series.map(norm_map)
+
+    # 6. Tuple-pair deduplication (fixes P9).
+    if prep.drop_duplicates_on_col:
+        valid_subset = [c for c in prep.drop_duplicates_on_col if c in work.columns]
+        if valid_subset:
+            work = work.drop_duplicates(subset=valid_subset).copy()
+    elif prep.drop_duplicates:
+        work = work.drop_duplicates().copy()
+
+    return work.reset_index(drop=True)
+
+
+def preprocess_dataset(
+    df: pd.DataFrame,
+    entry: DatasetEntryConfig,
+    *,
+    detect_language: bool = True,
+) -> pd.DataFrame:
+    """Prepare and clean one dataset into the canonical yamelias corpus schema."""
+    work = prepare_dataset(df, entry) if entry.config.prepare_dataset else df.copy()
+    vars_cfg = entry.variables
+    clean_cfg = entry.config
+
+    title_col = vars_cfg.title_column if (vars_cfg.title_column and vars_cfg.title_column in work.columns) else None
+    content_col = vars_cfg.content_text_column
+    label_col = vars_cfg.label_column
+
+    # Extract & merge hashtags/mentions across BOTH title and content (fixes P16).
+    if clean_cfg.separate_hashtags_mentions:
+        hashtags_list: list[str] = []
+        mentions_list: list[str] = []
+        titles_raw = work[title_col].fillna("").astype(str) if title_col else [""] * len(work)
+        contents_raw = work[content_col].fillna("").astype(str)
+        for t_raw, c_raw in zip(titles_raw, contents_raw):
+            hashtags_list.append(_merge_unique_tokens(extract_hashtags(t_raw), extract_hashtags(c_raw)))
+            mentions_list.append(_merge_unique_tokens(extract_mentions(t_raw), extract_mentions(c_raw)))
+    else:
+        hashtags_list = [""] * len(work)
+        mentions_list = [""] * len(work)
+
+    cleaned_content = [
+        clean_text_pipeline(
+            val,
+            clean_cfg,
+            extra_stopwords=vars_cfg.stopwords,
+            detect_language=detect_language,
+        )
+        for val in work[content_col]
+    ]
+    if title_col:
+        cleaned_title = [
+            clean_text_pipeline(
+                val,
+                clean_cfg,
+                extra_stopwords=vars_cfg.stopwords,
+                detect_language=detect_language,
+            )
+            for val in work[title_col]
+        ]
+    else:
+        cleaned_title = [""] * len(work)
+
+    source_name = entry.source_name or Path(entry.file).stem
+    result_dict: dict[str, Any] = {
+        "title": cleaned_title,
+        "content": cleaned_content,
+        "label": work[label_col].astype(str).tolist(),
+        "hashtags": hashtags_list,
+        "mentions": mentions_list,
+        "source_dataset": [source_name] * len(work),
+    }
+    if vars_cfg.date_column and vars_cfg.date_column in work.columns:
+        result_dict["published_at"] = work[vars_cfg.date_column].tolist()
+
+    out = pd.DataFrame(result_dict)
+    # Drop rows whose cleaned content became empty.
+    non_empty = out["content"].str.strip().ne("")
+    return out.loc[non_empty].reset_index(drop=True)
+
+
+def profile_dataset(
+    df: pd.DataFrame,
+    *,
+    text_column: str,
+    label_column: str,
+    max_rows: int = 2000,
+    random_state: int = 42,
+) -> dict[str, Any]:
+    """Thermal-safe dataset profiler (sampled, list-accumulated, pandas-3 safe)."""
+    total_rows = len(df)
+    sample = (
+        df.sample(n=max_rows, random_state=random_state)
+        if total_rows > max_rows
+        else df
+    )
+    texts = sample[text_column].dropna().astype(str) if text_column in sample.columns else pd.Series(dtype=str)
+    word_counts = texts.str.split().str.len()
+    label_counts = (
+        sample[label_column].astype(str).value_counts().to_dict()
+        if label_column in sample.columns
+        else {}
+    )
+    return {
+        "total_rows": total_rows,
+        "sampled_rows": len(sample),
+        "null_text_rows": int(sample[text_column].isna().sum()) if text_column in sample.columns else 0,
+        "avg_word_count": round(float(word_counts.mean()), 2) if len(word_counts) else 0.0,
+        "label_distribution": label_counts,
+    }
+
+
+def run_preprocessing(
+    config: PreprocessingConfig,
+    *,
+    detect_language: bool = True,
+    random_state: int = 42,
+) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
+    """Run preprocessing across all datasets with post-cleaning cross-dataset dedup."""
+    frames: list[pd.DataFrame] = []
+    profiles: list[dict[str, Any]] = []
+
+    for entry in config.datasets:
+        raw_df = read_input_file(entry.file)
+        before_profile = None
+        if entry.config.generate_report:
+            before_profile = profile_dataset(
+                raw_df,
+                text_column=entry.variables.content_text_column,
+                label_column=entry.variables.label_column,
+                max_rows=entry.config.report_max_rows,
+                random_state=random_state,
+            )
+
+        cleaned_df = preprocess_dataset(raw_df, entry, detect_language=detect_language)
+        frames.append(cleaned_df)
+
+        if entry.config.generate_report:
+            after_profile = profile_dataset(
+                cleaned_df,
+                text_column="content",
+                label_column="label",
+                max_rows=entry.config.report_max_rows,
+                random_state=random_state,
+            )
+            profiles.append(
+                {
+                    "source": entry.source_name or Path(entry.file).stem,
+                    "before": before_profile,
+                    "after": after_profile,
+                }
+            )
+
+    if not frames:
+        return pd.DataFrame(columns=["title", "content", "label", "hashtags", "mentions", "source_dataset"]), profiles
+
+    combined = pd.concat(frames, ignore_index=True)
+
+    # Post-cleaning normalized-hash deduplication across ALL datasets (closes leakage hole).
+    if config.deduplicate_across_datasets and len(combined) > 0:
+        hashes = [normalized_text_hash(t, c) for t, c in zip(combined["title"], combined["content"])]
+        combined = combined.loc[~pd.Series(hashes).duplicated().to_numpy()].reset_index(drop=True)
+
+    return combined, profiles
