@@ -47,10 +47,12 @@ if __name__ == '__main__':
             sys.exit(1)
 
     env = jinja2.Environment(
-        loader=jinja2.FileSystemLoader('.')
+        loader=jinja2.FileSystemLoader(str(Path(__file__).resolve().parent)),
+        autoescape=jinja2.select_autoescape(enabled_extensions=('html', 'htm', 'j2', 'xml')),
     )
     merged_reports_template = env.get_template(template_path)
     html = merged_reports_template.render(reports=reports)
 
-    with open(output_path + f'merged_report_{datetime.today().strftime("%Y-%m-%d_%H-%M-%S")}' + '.html', 'w', encoding='utf-8') as f:
+    out_file = merged_reports_save_dir / f'merged_report_{datetime.today().strftime("%Y-%m-%d_%H-%M-%S")}.html'
+    with open(out_file, 'w', encoding='utf-8') as f:
         f.write(html)

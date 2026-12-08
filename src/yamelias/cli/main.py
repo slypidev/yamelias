@@ -41,5 +41,38 @@ def validate_cmd(config_path: str, check_files: bool) -> None:
     )
 
 
+@cli.command("run")
+@click.argument("config_path", type=click.Path(exists=False))
+def run_cmd(config_path: str) -> None:
+    """Validate and execute all enabled pipeline stages."""
+    from yamelias.cli.runner import run_pipeline
+
+    try:
+        result = run_pipeline(config_path)
+    except YameliasError as exc:
+        click.echo(str(exc), err=True)
+        sys.exit(1)
+
+    click.echo(
+        f"Completed {result['run_id']} ({result['corpus_rows']} corpus rows). "
+        f"Manifest: {result['manifest']}"
+    )
+
+
+@cli.command("merge-reports")
+@click.argument("report_paths", nargs=-1, required=True)
+@click.option("--output-dir", default="merged_reports", show_default=True)
+def merge_reports_cmd(report_paths: tuple[str, ...], output_dir: str) -> None:
+    """Merge standalone HTML reports into a sandboxed unified viewer."""
+    from yamelias.report.engine import merge_reports
+
+    try:
+        out_path = merge_reports(list(report_paths), output_dir=output_dir)
+    except YameliasError as exc:
+        click.echo(str(exc), err=True)
+        sys.exit(1)
+    click.echo(f"Merged report written to {out_path}")
+
+
 if __name__ == "__main__":
     cli()

@@ -387,7 +387,7 @@
                     {% endif %}
             >
                 <div class="label-toggle-left">
-                    {% if hide_label_badge %}
+                    {% if not label.hide_label_badge %}
                         <span class="label-badge">Label</span>
                     {% endif %}
 
@@ -460,7 +460,8 @@
                                         {% if item.use_iframe | default(false) %}
                                             <div class="html-block">
                                                 <iframe
-                                                        srcdoc="{{ item.data | e }}"
+                                                        sandbox="allow-scripts"
+                                                        srcdoc="{{ item.data }}"
                                                         height="{{ item.height | default(600) }}"
                                                         title="{{ item.title | default('Embedded content') }}"
                                                 ></iframe>

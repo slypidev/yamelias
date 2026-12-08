@@ -253,7 +253,7 @@
 <div class="main-wrapper">
     <div class="main-content">
         {% if reports %}
-            <iframe id="report-frame" class="report-frame" srcdoc="{{ reports[0].content | tojson }}"></iframe>
+            <iframe id="report-frame" class="report-frame" sandbox="allow-scripts" srcdoc="{{ reports[0].content }}"></iframe>
         {% else %}
             <div class="empty-state">
                 <div class="empty-state-icon">📄</div>

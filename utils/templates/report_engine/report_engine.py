@@ -1,7 +1,10 @@
 # Based on templates/report.html.j2
+import uuid
 from datetime import datetime
+from pathlib import Path
 
 import jinja2
+from markupsafe import Markup
 
 
 class ReportEngine(object):
@@ -21,7 +24,9 @@ class ReportEngine(object):
         self.title = title
         self.template_path = template_path
         self.date = datetime.today().strftime('%Y-%m-%d_%H-%M-%S')
-        self.output_path = output_path + f'report_{self.date}.html'
+        out_dir = Path(output_path)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self.output_path = str(out_dir / f'report_{self.date}_{uuid.uuid4().hex[:6]}.html')
         self.labels = {}
         super().__init__()
 
@@ -127,7 +132,7 @@ class ReportEngine(object):
         """
         self.add_content(label_name, section_title, {
             'type': 'html',
-            'data': data,
+            'data': Markup(data) if not use_iframe else data,
             'use_iframe': use_iframe,
             'height': height,
             'title': title,
@@ -193,8 +198,14 @@ class ReportEngine(object):
         None
             Writes HTML file to output_path.
         """
-        env = jinja2.Environment(loader=jinja2.FileSystemLoader('.'))
-        template = env.get_template(self.template_path)
+        template_file = Path(self.template_path)
+        search_root = template_file.parent if template_file.is_absolute() else Path(__file__).resolve().parents[3]
+        template_name = template_file.name if template_file.is_absolute() else self.template_path
+        env = jinja2.Environment(
+            loader=jinja2.FileSystemLoader(str(search_root)),
+            autoescape=jinja2.select_autoescape(enabled_extensions=('html', 'htm', 'j2', 'xml')),
+        )
+        template = env.get_template(template_name)
         html = template.render(
             report_title=self.title,
             report_date=self.date,
