@@ -20,8 +20,10 @@ import joblib
 import numpy as np
 import pandas as pd
 
+from pydantic import ValidationError
+
 from yamelias.core.config import DatasetCleaningConfig, PluginsConfig
-from yamelias.core.errors import DataError, PluginError, StepExecutionError
+from yamelias.core.errors import ConfigError, DataError, PluginError, StepExecutionError
 from yamelias.core.plugins import PluginRegistry
 from yamelias.preprocessing.io import read_input_file
 from yamelias.preprocessing.registry import list_builtin_transforms
@@ -203,7 +205,14 @@ def load_manifest_plugin_registry(
     raw_plugins = (manifest.get("config") or {}).get("plugins")
     if not isinstance(raw_plugins, dict):
         return None
-    plugins_cfg = PluginsConfig.model_validate(raw_plugins)
+    try:
+        plugins_cfg = PluginsConfig.model_validate(raw_plugins)
+    except ValidationError as exc:
+        raise ConfigError(
+            code="YAM-CFG-001",
+            origin="manifest.config.plugins",
+            cause=f"Invalid plugins configuration in manifest: {exc.errors()[0].get('msg', str(exc))}",
+        ) from exc
     if not plugins_cfg.enabled and not plugins_cfg.required:
         return None
 

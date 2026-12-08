@@ -359,6 +359,7 @@ class WordcloudConfig(BaseModel):
 _COLAB_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 _COLAB_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _COLAB_EXTRA_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_COLAB_DRIVE_ROOT_RE = re.compile(r"^[A-Za-z0-9._/ -]+$")
 
 
 class ColabConfig(BaseModel):
@@ -369,7 +370,7 @@ class ColabConfig(BaseModel):
     accelerator: Literal["cpu", "gpu", "tpu"] = "gpu"
     extras: list[str] = Field(default_factory=lambda: ["optuna", "embeddings"])
     token_secret_name: str = "YAMELIAS_GH_TOKEN"
-    command_prefix: list[str] = Field(default_factory=list)
+    drive_root: str | None = None
 
     @model_validator(mode="after")
     def _validate_colab_security(self) -> ColabConfig:
@@ -387,6 +388,21 @@ class ColabConfig(BaseModel):
         for extra in self.extras:
             if not _COLAB_EXTRA_RE.fullmatch(extra):
                 raise ValueError(f"Invalid extra name '{extra}' in colab.extras.")
+        if self.drive_root is not None:
+            cleaned = self.drive_root.strip().rstrip("/")
+            parts = [p for p in cleaned.split("/") if p]
+            if (
+                not cleaned
+                or cleaned.startswith("/")
+                or "\\" in cleaned
+                or not _COLAB_DRIVE_ROOT_RE.fullmatch(cleaned)
+                or any(p in {".", ".."} for p in parts)
+            ):
+                raise ValueError(
+                    f"Unsafe Google Drive path '{self.drive_root}' in colab.drive_root. "
+                    "Use a clean relative path such as 'MyDrive/yamelias'."
+                )
+            self.drive_root = "/".join(parts)
         return self
 
 

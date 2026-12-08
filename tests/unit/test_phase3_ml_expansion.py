@@ -17,7 +17,11 @@ from click.testing import CliRunner
 
 from yamelias.cli.main import cli
 from yamelias.classification.pipeline import run_classification
-from yamelias.classification.predict import predict_file, predict_texts
+from yamelias.classification.predict import (
+    load_manifest_plugin_registry,
+    predict_file,
+    predict_texts,
+)
 from yamelias.classification.search import OptunaSearchRunner
 from yamelias.classification.vectorizers import SentenceTransformerVectorizer
 from yamelias.core.config import (
@@ -33,7 +37,7 @@ from yamelias.core.config import (
     TopicOptionsConfig,
     VectorizerSpecConfig,
 )
-from yamelias.core.errors import PluginError, StepExecutionError
+from yamelias.core.errors import ConfigError, PluginError, StepExecutionError
 from yamelias.core.manifest import sha256_file, write_manifest
 from yamelias.core.plugins import PluginRegistry, PluginSpec
 from yamelias.topic.pipeline import run_topic_modeling
@@ -377,6 +381,16 @@ class TestPhase3MLExpansion(unittest.TestCase):
                 )
             self.assertEqual(cli_res.exit_code, 0, cli_res.output)
             self.assertIn('"predicted_label":"real"', cli_res.output)
+
+            # Malformed manifest plugins block raises structured ConfigError (not raw ValidationError)
+            bad_manifest = run_dir / "bad_manifest.json"
+            bad_manifest.write_text(
+                '{"config": {"plugins": {"enabled": "not-a-list"}}}',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError) as cfg_err:
+                load_manifest_plugin_registry(model_file, manifest_path=bad_manifest)
+            self.assertEqual(cfg_err.exception.code, "YAM-CFG-001")
 
 
 if __name__ == "__main__":

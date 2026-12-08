@@ -65,6 +65,43 @@ def generate_colab_notebook(
     """
     extras_suffix = f"[{','.join(colab_config.extras)}]" if colab_config.extras else ""
     install_target = f".{extras_suffix}"
+    drive_base = f"/content/drive/{colab_config.drive_root}" if colab_config.drive_root else None
+
+    cells: list[dict[str, Any]] = []
+
+    intro_lines = [
+        f"# yamelias — Private Colab Runner (`{stage}`)",
+        "",
+        "- Store a **fine-grained read-only** GitHub PAT in Colab Secrets under "
+        f"`{colab_config.token_secret_name}` (or enter it interactively when prompted).",
+        (
+            f"- Models, manifests, wordclouds, and reports persist directly to Google Drive at "
+            f"`{drive_base}/experiments` (zero local disk usage)."
+            if drive_base
+            else (
+                f"- Upload `{bundled_config_name}`"
+                + (f" and `{snapshot_name}`" if snapshot_name else "")
+                + " into `/content` (or run via your connected `colab-mcp` browser session)."
+            )
+        ),
+        "- Clear cell outputs before saving this notebook to Google Drive.",
+    ]
+    cells.append(_md_cell(intro_lines))
+
+    if drive_base:
+        drive_lines = [
+            "from pathlib import Path",
+            "from google.colab import drive",
+            "",
+            "drive.mount('/content/drive')",
+            f"DRIVE_BASE = Path({drive_base!r})",
+            f"BUNDLE_DIR = DRIVE_BASE / 'bundles' / {stage!r}",
+            "EXP_DIR = DRIVE_BASE / 'experiments'",
+            "BUNDLE_DIR.mkdir(parents=True, exist_ok=True)",
+            "EXP_DIR.mkdir(parents=True, exist_ok=True)",
+            "print(f'Google Drive mounted. Models & reports will save to: {EXP_DIR}')",
+        ]
+        cells.append(_code_cell(drive_lines))
 
     clone_lines = [
         "import getpass, os, stat, subprocess, tempfile",
@@ -107,41 +144,58 @@ def generate_colab_notebook(
         "",
         f"subprocess.run(['pip', 'install', '-q', '-e', {install_target!r}], cwd=str(REPO_DIR), check=True)",
     ]
+    cells.append(_code_cell(clone_lines))
 
-    run_lines = [
-        "import subprocess",
-        "from pathlib import Path",
-        "",
-        f"BUNDLE_CONFIG = Path('/content') / {bundled_config_name!r}",
-        "if not BUNDLE_CONFIG.exists():",
-        f"    raise FileNotFoundError(f'Upload {bundled_config_name} (and snapshot if required) to /content first.')",
-        "",
-        f"subprocess.run(['yamelias', 'run', str(BUNDLE_CONFIG), '--only', {stage!r}], check=True)",
-    ]
-
-    pack_outputs_lines = [
-        "import zipfile",
-        "from pathlib import Path",
-        "",
-        f"OUT_ZIP = Path('/content') / 'yamelias_{stage}_outputs.zip'",
-        "EXP_DIR = Path('/content/experiments')",
-        "with zipfile.ZipFile(OUT_ZIP, 'w', compression=zipfile.ZIP_DEFLATED) as zf:",
-        "    for item in EXP_DIR.rglob('*'):",
-        "        if item.is_file() and item.name != '.env' and not item.name.endswith('.key'):",
-        "            zf.write(item, item.relative_to(EXP_DIR.parent))",
-        "print(f'Packed outputs to {OUT_ZIP}')",
-    ]
-
-    intro_lines = [
-        f"# yamelias — Private Colab Runner (`{stage}`)",
-        "",
-        "- Store a **fine-grained read-only** GitHub PAT in Colab Secrets under "
-        f"`{colab_config.token_secret_name}` (or enter it interactively when prompted).",
-        f"- Upload `{bundled_config_name}`"
-        + (f" and `{snapshot_name}`" if snapshot_name else "")
-        + " into `/content` (or run via your connected `colab-mcp` browser session).",
-        "- Clear cell outputs before saving this notebook to Google Drive.",
-    ]
+    if drive_base:
+        run_lines = [
+            "import subprocess",
+            "from pathlib import Path",
+            "",
+            f"DRIVE_CONFIG = Path({drive_base!r}) / 'bundles' / {stage!r} / {bundled_config_name!r}",
+            f"LOCAL_CONFIG = Path('/content') / {bundled_config_name!r}",
+            "BUNDLE_CONFIG = DRIVE_CONFIG if DRIVE_CONFIG.exists() else LOCAL_CONFIG",
+            "if not BUNDLE_CONFIG.exists():",
+            f"    raise FileNotFoundError(f'Upload {bundled_config_name} (and snapshot) to {{DRIVE_CONFIG.parent}} or /content first.')",
+            "",
+            f"subprocess.run(['yamelias', 'run', str(BUNDLE_CONFIG), '--only', {stage!r}], check=True)",
+        ]
+        cells.append(_code_cell(run_lines))
+        cells.append(
+            _code_cell(
+                [
+                    "from pathlib import Path",
+                    "",
+                    f"EXP_DIR = Path({drive_base!r}) / 'experiments'",
+                    "runs = sorted(p.name for p in EXP_DIR.glob('run_*') if p.is_dir())",
+                    "print(f'Persisted {len(runs)} run(s) on Google Drive under {EXP_DIR}:', runs[-5:])",
+                ]
+            )
+        )
+    else:
+        run_lines = [
+            "import subprocess",
+            "from pathlib import Path",
+            "",
+            f"BUNDLE_CONFIG = Path('/content') / {bundled_config_name!r}",
+            "if not BUNDLE_CONFIG.exists():",
+            f"    raise FileNotFoundError(f'Upload {bundled_config_name} (and snapshot if required) to /content first.')",
+            "",
+            f"subprocess.run(['yamelias', 'run', str(BUNDLE_CONFIG), '--only', {stage!r}], check=True)",
+        ]
+        cells.append(_code_cell(run_lines))
+        pack_outputs_lines = [
+            "import zipfile",
+            "from pathlib import Path",
+            "",
+            f"OUT_ZIP = Path('/content') / 'yamelias_{stage}_outputs.zip'",
+            "EXP_DIR = Path('/content/experiments')",
+            "with zipfile.ZipFile(OUT_ZIP, 'w', compression=zipfile.ZIP_DEFLATED) as zf:",
+            "    for item in EXP_DIR.rglob('*'):",
+            "        if item.is_file() and item.name != '.env' and not item.name.endswith('.key'):",
+            "            zf.write(item, item.relative_to(EXP_DIR.parent))",
+            "print(f'Packed outputs to {OUT_ZIP}')",
+        ]
+        cells.append(_code_cell(pack_outputs_lines))
 
     metadata: dict[str, Any] = {
         "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
@@ -156,12 +210,7 @@ def generate_colab_notebook(
         "nbformat": 4,
         "nbformat_minor": 5,
         "metadata": metadata,
-        "cells": [
-            _md_cell(intro_lines),
-            _code_cell(clone_lines),
-            _code_cell(run_lines),
-            _code_cell(pack_outputs_lines),
-        ],
+        "cells": cells,
     }
 
 
@@ -208,13 +257,20 @@ class ColabStepRunner:
             snapshot_path = bundle_dir / "corpus_snapshot.parquet"
             existing_df.to_parquet(snapshot_path, index=False)
 
+        drive_base = f"/content/drive/{colab_cfg.drive_root}" if colab_cfg.drive_root else None
         redacted = redact_config(cfg)
         redacted["storage"] = {
             "backend": "parquet",
-            "path": "/content/corpus_snapshot.parquet",
+            "path": (
+                f"{drive_base}/bundles/{stage}/corpus_snapshot.parquet"
+                if drive_base
+                else "/content/corpus_snapshot.parquet"
+            ),
             "write_mode": "replace",
         }
-        redacted["runtime"]["experiments_dir"] = "/content/experiments"
+        redacted["runtime"]["experiments_dir"] = (
+            f"{drive_base}/experiments" if drive_base else "/content/experiments"
+        )
 
         bundled_cfg_path = bundle_dir / "bundle_config.yml"
         bundled_cfg_path.write_text(
@@ -249,6 +305,7 @@ class ColabStepRunner:
                     "accelerator": colab_cfg.accelerator,
                     "repo_url": colab_cfg.repo_url,
                     "branch": colab_cfg.branch,
+                    "drive_root": colab_cfg.drive_root,
                     "files_sha256": files_sha,
                 },
                 indent=2,
