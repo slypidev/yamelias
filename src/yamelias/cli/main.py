@@ -81,6 +81,25 @@ def merge_reports_cmd(report_paths: tuple[str, ...], output_dir: str) -> None:
     click.echo(f"Merged report written to {out_path}")
 
 
+@cli.command("compare-runs")
+@click.argument("run_a", type=click.Path(exists=False))
+@click.argument("run_b", type=click.Path(exists=False))
+@click.option("--output-dir", default="merged_reports", show_default=True)
+def compare_runs_cmd(run_a: str, run_b: str, output_dir: str) -> None:
+    """Compare two experiment runs side by side (metrics, config diff, hashes)."""
+    from yamelias.report.comparator import compare_runs
+
+    try:
+        res = compare_runs(run_a, run_b, output_dir=output_dir)
+    except YameliasError as exc:
+        click.echo(str(exc), err=True)
+        sys.exit(1)
+    click.echo(
+        f"Comparison written to {res.html_path} (JSON: {res.json_path}; "
+        f"same_input_hash={res.same_input_hash}, config_diffs={len(res.config_diffs)})."
+    )
+
+
 @cli.command("predict")
 @click.option("--model", "model_path", required=True, type=click.Path(exists=False), help="Path to trained .joblib model (must match trusted manifest SHA-256).")
 @click.option("--manifest", "manifest_path", default=None, type=click.Path(exists=False), help="Path to trusted run manifest.json for SHA-256 integrity verification.")

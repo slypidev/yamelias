@@ -43,10 +43,15 @@ def classify_cli(config_path: str) -> None:
     _run_single_stage(config_path, "classification")
 
 
-@click.command("yamelias-report")
+@click.group("yamelias-report")
+def report_cli() -> None:
+    """Merge standalone HTML reports or compare two experiment runs."""
+
+
+@report_cli.command("merge")
 @click.argument("report_paths", nargs=-1, required=True)
 @click.option("--output-dir", default="merged_reports", show_default=True)
-def report_cli(report_paths: tuple[str, ...], output_dir: str) -> None:
+def report_merge_cmd(report_paths: tuple[str, ...], output_dir: str) -> None:
     """Merge standalone HTML reports into a sandboxed unified viewer."""
     from yamelias.report.engine import merge_reports
 
@@ -56,3 +61,22 @@ def report_cli(report_paths: tuple[str, ...], output_dir: str) -> None:
         click.echo(str(exc), err=True)
         sys.exit(1)
     click.echo(f"Merged report written to {out_path}")
+
+
+@report_cli.command("compare")
+@click.argument("run_a", type=click.Path(exists=False))
+@click.argument("run_b", type=click.Path(exists=False))
+@click.option("--output-dir", default="merged_reports", show_default=True)
+def report_compare_cmd(run_a: str, run_b: str, output_dir: str) -> None:
+    """Compare two experiment run directories (metrics, config diff, input hashes)."""
+    from yamelias.report.comparator import compare_runs
+
+    try:
+        res = compare_runs(run_a, run_b, output_dir=output_dir)
+    except YameliasError as exc:
+        click.echo(str(exc), err=True)
+        sys.exit(1)
+    click.echo(
+        f"Comparison written to {res.html_path} (JSON: {res.json_path}; "
+        f"same_input_hash={res.same_input_hash}, config_diffs={len(res.config_diffs)})."
+    )
