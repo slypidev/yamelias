@@ -1,0 +1,167 @@
+"""Modular LDA topic modeling with lazy NLP loading and corrected perplexity selection."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any
+
+import pandas as pd
+
+from yamelias.core.config import RuntimeConfig, TopicModelingConfig
+from yamelias.core.errors import DataError, StepExecutionError
+from yamelias.core.nlp import get_spacy_nlp
+from yamelias.core.splitting import undersample_balanced
+
+
+@dataclass
+class TopicLabelSummary:
+    label: str
+    best_num_topics: int
+    best_coherence: float
+    best_log_perplexity: float
+    best_perplexity: float
+    trials: list[dict[str, Any]]
+    top_terms: list[tuple[int, str]]
+    pyldavis_html: str | None = None
+
+
+def select_best_lda_result(trials: list[dict[str, Any]]) -> dict[str, Any]:
+    """Pick the best LDA trial: highest coherence, breaking ties by higher log_perplexity.
+
+    Gensim's ``log_perplexity`` is negative (closer to 0 means lower real perplexity
+    ``exp(-log_perplexity)``), so ``max`` over ``(coherence, log_perplexity)`` is correct.
+    """
+    if not trials:
+        raise StepExecutionError(
+            code="YAM-RUN-001",
+            origin="topic_modeling",
+            cause="No LDA trials were produced to select from.",
+        )
+    return max(trials, key=lambda item: (float(item["coherence"]), float(item["log_perplexity"])))
+
+
+def _tokenize_documents(texts: list[str], *, use_spacy: bool = True) -> list[list[str]]:
+    if not use_spacy:
+        return [str(t).split() for t in texts if str(t).strip()]
+    nlp = get_spacy_nlp()
+    tokenized: list[list[str]] = []
+    for doc in nlp.pipe(texts, batch_size=64):
+        tokens = [
+            tok.text if tok.text.startswith("#") else tok.lemma_
+            for tok in doc
+            if not tok.is_space and tok.text.strip()
+        ]
+        if tokens:
+            tokenized.append(tokens)
+    return tokenized
+
+
+def run_topic_modeling(
+    df: pd.DataFrame,
+    config: TopicModelingConfig,
+    runtime: RuntimeConfig,
+    *,
+    use_spacy: bool = True,
+    render_pyldavis: bool = True,
+) -> list[TopicLabelSummary]:
+    """Run Gensim LDA topic rush per label using configured columns."""
+    from gensim import corpora
+    from gensim.models import CoherenceModel, LdaModel
+
+    if config.content_column not in df.columns or config.label_column not in df.columns:
+        raise DataError(
+            code="YAM-DAT-003",
+            origin="topic_modeling",
+            cause=f"Required columns '{config.content_column}' and '{config.label_column}' missing.",
+        )
+
+    topic_range = list(config.options.lda_model_rush_topic_range)
+    if len(topic_range) < 2:
+        raise StepExecutionError(
+            code="YAM-RUN-002",
+            origin="topic_modeling.options.lda_model_rush_topic_range",
+            cause="lda_model_rush_topic_range must include at least 2 topic counts.",
+        )
+
+    balanced = undersample_balanced(
+        df,
+        label_column=config.label_column,
+        max_elements=config.elements,
+        random_state=runtime.random_state,
+    )
+
+    summaries: list[TopicLabelSummary] = []
+    for label_val, group in balanced.groupby(config.label_column, sort=True):
+        texts = group[config.content_column].dropna().astype(str).tolist()
+        tokenized = _tokenize_documents(texts, use_spacy=use_spacy)
+        if not tokenized:
+            continue
+
+        dictionary = corpora.Dictionary(tokenized)
+        if config.options.filter_dtm:
+            dictionary.filter_extremes(
+                no_below=config.options.dtm_filter_no_below,
+                no_above=config.options.dtm_filter_no_above,
+            )
+        corpus = [dictionary.doc2bow(doc) for doc in tokenized]
+        if len(dictionary) == 0 or not corpus:
+            continue
+
+        trials: list[dict[str, Any]] = []
+        models_by_k: dict[int, LdaModel] = {}
+        for k in topic_range:
+            lda = LdaModel(
+                corpus=corpus,
+                id2word=dictionary,
+                num_topics=k,
+                random_state=runtime.random_state,
+                passes=5,
+            )
+            log_perp = float(lda.log_perplexity(corpus))
+            coherence_model = CoherenceModel(
+                model=lda,
+                texts=tokenized,
+                dictionary=dictionary,
+                coherence="c_v",
+                processes=1,
+            )
+            coherence = float(coherence_model.get_coherence())
+            trials.append(
+                {
+                    "num_topics": k,
+                    "coherence": coherence,
+                    "log_perplexity": log_perp,
+                    "perplexity": float(math.exp(-log_perp)),
+                }
+            )
+            models_by_k[k] = lda
+
+        best = select_best_lda_result(trials)
+        best_model = models_by_k[int(best["num_topics"])]
+
+        vis_html: str | None = None
+        if render_pyldavis:
+            try:
+                import pyLDAvis
+                import pyLDAvis.gensim_models
+
+                vis = pyLDAvis.gensim_models.prepare(best_model, corpus, dictionary, mds="mmds")
+                vis_html = pyLDAvis.prepared_data_to_html(vis)
+            except Exception:
+                vis_html = None
+
+        summaries.append(
+            TopicLabelSummary(
+                label=str(label_val),
+                best_num_topics=int(best["num_topics"]),
+                best_coherence=float(best["coherence"]),
+                best_log_perplexity=float(best["log_perplexity"]),
+                best_perplexity=float(best["perplexity"]),
+                trials=trials,
+                top_terms=best_model.print_topics(num_words=8),
+                pyldavis_html=vis_html,
+            )
+        )
+
+    return summaries

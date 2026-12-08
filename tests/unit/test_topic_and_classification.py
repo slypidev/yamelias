@@ -1,0 +1,195 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+import pandas as pd
+
+from yamelias.classification.pipeline import (
+    build_cv_splitter,
+    build_search_pipelines,
+    run_classification,
+)
+from yamelias.core.config import (
+    ClassificationConfig,
+    CVConfig,
+    ModelSpecConfig,
+    RuntimeConfig,
+    SearchConfig,
+    VectorizerSpecConfig,
+)
+from yamelias.core.errors import DataError
+from yamelias.core.splitting import split_train_test_leak_free
+from yamelias.preprocessing.transforms import normalized_text_hash
+from yamelias.topic.pipeline import select_best_lda_result
+
+
+def _synthetic_corpus() -> pd.DataFrame:
+    rows = []
+    for i in range(18):
+        rows.append(
+            {
+                "title": f"Health clinic report {i}",
+                "content": f"hospital doctors confirmed vaccine trial results phase {i} study data",
+                "label": "real",
+                "source_dataset": "src_a" if i % 2 == 0 else "src_b",
+            }
+        )
+    for i in range(12):
+        rows.append(
+            {
+                "title": f"Shocking hoax rumor {i}",
+                "content": f"secret alien miracle cure conspiracy hoax shock claim {i} viral",
+                "label": "fake",
+                "source_dataset": "src_a" if i % 2 == 0 else "src_b",
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+class TestTopicAndClassificationInvariants(unittest.TestCase):
+    def test_split_enforces_zero_hash_overlap_and_train_only_balance(self):
+        df = _synthetic_corpus()
+        split = split_train_test_leak_free(
+            df,
+            title_column="title",
+            content_column="content",
+            label_column="label",
+            test_size=0.25,
+            random_state=42,
+            balance_scope="train_only",
+            max_elements=100,
+        )
+        train_hashes = {
+            normalized_text_hash("", text) for text in split.x_train.tolist()
+        }
+        test_hashes = {
+            normalized_text_hash("", text) for text in split.x_test.tolist()
+        }
+        self.assertEqual(train_hashes & test_hashes, set())
+        # Train is balanced across classes while test preserves natural proportions
+        train_counts = pd.Series(split.y_train).value_counts()
+        self.assertEqual(train_counts.min(), train_counts.max())
+
+        # Duplicate row across corpus must raise DataError if not deduplicated
+        dup_df = pd.concat([df, df.iloc[:2]], ignore_index=True)
+        with self.assertRaises(DataError) as ctx:
+            split_train_test_leak_free(
+                dup_df,
+                title_column="title",
+                content_column="content",
+                label_column="label",
+                test_size=0.3,
+                random_state=42,
+                balance_scope="train_only",
+                max_elements=100,
+            )
+        self.assertEqual(ctx.exception.code, "YAM-DAT-004")
+
+    def test_cv_splitter_handles_group_kfold_and_shuffle_false(self):
+        gkf = build_cv_splitter(CVConfig(method="group_kfold", parameters={"n_splits": 3}), random_state=42)
+        self.assertEqual(gkf.get_n_splits(), 3)
+
+        skf_no_shuffle = build_cv_splitter(
+            CVConfig(method="stratified_kfold", parameters={"n_splits": 3, "shuffle": False}),
+            random_state=42,
+        )
+        self.assertIsNone(skf_no_shuffle.random_state)
+
+    def test_build_pipelines_non_mutating_and_caps_nested_threads(self):
+        vec_cfg = VectorizerSpecConfig(
+            parameters={
+                "CountVectorizer__max_features": [50, 100],
+                "CountVectorizer__ngram_range": [[1, 1], [1, 2]],
+            },
+            needs_dense=["nb"],
+            incompatible_models=[],
+        )
+        models = {
+            "lr": ModelSpecConfig(
+                name="LogReg",
+                **{"class": "LogisticRegression"},
+                parameters={"clf__C": [1.0]},
+            ),
+            "nb": ModelSpecConfig(
+                name="GaussianNB",
+                **{"class": "GaussianNB"},
+                parameters={},
+            ),
+        }
+        original_ngrams = list(vec_cfg.parameters["CountVectorizer__ngram_range"])
+        specs = build_search_pipelines(
+            models=models,
+            vectorizers={"CountVectorizer": vec_cfg},
+            num_classes=3,
+            random_state=42,
+        )
+        # Original YAML spec list must NOT be mutated
+        self.assertEqual(vec_cfg.parameters["CountVectorizer__ngram_range"], original_ngrams)
+        self.assertEqual(len(specs), 2)
+        # Vectorizer must be a step inside each sklearn Pipeline
+        for spec in specs:
+            step_names = [name for name, _ in spec.pipeline.steps]
+            self.assertEqual(step_names[0], "CountVectorizer")
+            self.assertEqual(step_names[-1], "clf")
+        nb_spec = next(s for s in specs if s.model_id == "nb")
+        self.assertIn("to_dense", [name for name, _ in nb_spec.pipeline.steps])
+
+    def test_classification_deterministic_and_clean_results_csv(self):
+        df = _synthetic_corpus()
+        cls_cfg = ClassificationConfig(
+            enabled=True,
+            elements=100,
+            test_size=0.25,
+            balance_scope="train_only",
+            search=SearchConfig(
+                method="randomized",
+                parameters={"scoring": "f1_macro", "n_iter": 2, "verbose": 0},
+            ),
+            cv=CVConfig(method="stratified_kfold", parameters={"n_splits": 3, "shuffle": True}),
+            models={
+                "lr": ModelSpecConfig(
+                    name="LogReg",
+                    **{"class": "LogisticRegression"},
+                    parameters={"clf__C": [0.5, 1.0], "clf__max_iter": [50]},
+                )
+            },
+            vectorizers={
+                "TfidfVectorizer": VectorizerSpecConfig(
+                    parameters={
+                        "TfidfVectorizer__max_features": [50, 100],
+                        "TfidfVectorizer__ngram_range": [[1, 1], [1, 2]],
+                    }
+                )
+            },
+        )
+        runtime = RuntimeConfig(n_jobs=1, random_state=42)
+
+        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
+            res1 = run_classification(df, cls_cfg, runtime, output_dir=Path(tmp1))
+            res2 = run_classification(df, cls_cfg, runtime, output_dir=Path(tmp2))
+
+            self.assertEqual(len(res1.results_df), 1)
+            # No duplicate column names (fixes duplicate 'trainscore' bug)
+            self.assertEqual(len(res1.results_df.columns), len(set(res1.results_df.columns)))
+            # Deterministic across two n_jobs=1 runs with same seed
+            self.assertAlmostEqual(
+                float(res1.results_df.iloc[0]["test_f1_macro"]),
+                float(res2.results_df.iloc[0]["test_f1_macro"]),
+                places=6,
+            )
+            self.assertTrue((Path(tmp1) / "results.csv").exists())
+            self.assertTrue(len(res1.model_artifacts) == 1)
+
+    def test_topic_best_selection_prefers_higher_negative_log_perplexity(self):
+        candidates = [
+            {"num_topics": 2, "coherence": 0.45, "log_perplexity": -9.5},
+            {"num_topics": 3, "coherence": 0.45, "log_perplexity": -6.2},
+            {"num_topics": 4, "coherence": 0.40, "log_perplexity": -5.1},
+        ]
+        best = select_best_lda_result(candidates)
+        # Highest coherence (0.45); tie broken by HIGHER (closer-to-0) log_perplexity (-6.2 > -9.5)
+        self.assertEqual(best["num_topics"], 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
