@@ -74,6 +74,49 @@ def merge_reports_cmd(report_paths: tuple[str, ...], output_dir: str) -> None:
     click.echo(f"Merged report written to {out_path}")
 
 
+@cli.command("predict")
+@click.option("--model", "model_path", required=True, type=click.Path(exists=False), help="Path to trained .joblib model.")
+@click.option("--manifest", "manifest_path", default=None, type=click.Path(exists=False), help="Path to run manifest.json.")
+@click.option("--text", "texts", multiple=True, help="One or more texts to classify inline.")
+@click.option("--input", "input_path", default=None, type=click.Path(exists=False), help="Input CSV/JSON/Parquet/Excel file.")
+@click.option("--text-column", default="content", show_default=True)
+@click.option("--title-column", default=None)
+@click.option("--output", "output_path", default=None, type=click.Path(exists=False), help="Optional output file path.")
+def predict_cmd(
+    model_path: str,
+    manifest_path: str | None,
+    texts: tuple[str, ...],
+    input_path: str | None,
+    text_column: str,
+    title_column: str | None,
+    output_path: str | None,
+) -> None:
+    """Run SHA-256-verified inference with a trained yamelias model."""
+    from yamelias.classification.predict import predict_file, predict_texts
+
+    if not texts and not input_path:
+        click.echo("Provide either --text '...' or --input <file>.", err=True)
+        sys.exit(1)
+    try:
+        if texts:
+            df = predict_texts(list(texts), model_path=model_path, manifest_path=manifest_path)
+            click.echo(df.to_json(orient="records", force_ascii=False))
+        else:
+            assert input_path is not None
+            df = predict_file(
+                input_path,
+                model_path=model_path,
+                text_column=text_column,
+                title_column=title_column,
+                manifest_path=manifest_path,
+                output_path=output_path,
+            )
+            click.echo(f"Predicted {len(df)} rows." + (f" Saved to {output_path}" if output_path else ""))
+    except YameliasError as exc:
+        click.echo(str(exc), err=True)
+        sys.exit(1)
+
+
 @cli.group("plugins")
 def plugins_group() -> None:
     """Inspect installed yamelias plugins without executing them."""

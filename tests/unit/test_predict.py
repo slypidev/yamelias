@@ -1,0 +1,125 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import pandas as pd
+
+from yamelias.classification.pipeline import run_classification
+from yamelias.classification.predict import predict_file, predict_texts, verify_and_load_model
+from yamelias.core.config import (
+    ClassificationConfig,
+    CVConfig,
+    ModelSpecConfig,
+    PipelineConfig,
+    RuntimeConfig,
+    SearchConfig,
+    VectorizerSpecConfig,
+)
+from yamelias.core.errors import StepExecutionError
+from yamelias.core.manifest import write_manifest
+
+
+def _train_temp_model(run_dir: Path) -> tuple[Path, Path]:
+    rows = []
+    for i in range(12):
+        rows.append(
+            {
+                "title": f"Hospital report {i}",
+                "content": f"doctors confirmed clinical vaccine trial study {i}",
+                "label": "real",
+            }
+        )
+        rows.append(
+            {
+                "title": f"Alien hoax {i}",
+                "content": f"secret miracle conspiracy alien shock rumor {i}",
+                "label": "fake",
+            }
+        )
+    df = pd.DataFrame(rows)
+    cls_cfg = ClassificationConfig(
+        enabled=True,
+        elements=100,
+        test_size=0.25,
+        search=SearchConfig(method="grid", parameters={"scoring": "f1_macro"}),
+        cv=CVConfig(method="stratified_kfold", parameters={"n_splits": 3, "shuffle": True}),
+        models={
+            "lr": ModelSpecConfig(
+                name="LogReg",
+                **{"class": "LogisticRegression"},
+                parameters={"clf__C": [1.0], "clf__max_iter": [50]},
+            )
+        },
+        vectorizers={"TfidfVectorizer": VectorizerSpecConfig(parameters={"TfidfVectorizer__max_features": [50]})},
+    )
+    cls_dir = run_dir / "classification"
+    res = run_classification(df, cls_cfg, RuntimeConfig(n_jobs=1, random_state=42), output_dir=cls_dir)
+    slug, info = next(iter(res.model_artifacts.items()))
+    manifest_path = write_manifest(
+        run_dir,
+        config=PipelineConfig(),
+        artifacts={f"model:{slug}": info["sha256"]},
+        model_metadata={"label_classes": res.label_classes},
+    )
+    return Path(info["path"]), manifest_path
+
+
+class TestVerifiedPredict(unittest.TestCase):
+    def test_verified_predict_texts_and_file_decodes_labels_and_confidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            model_path, manifest_path = _train_temp_model(run_dir)
+
+            preds = predict_texts(
+                [
+                    "doctors confirmed clinical vaccine study",
+                    "secret alien miracle conspiracy hoax",
+                ],
+                model_path=model_path,
+                manifest_path=manifest_path,
+            )
+            self.assertEqual(len(preds), 2)
+            self.assertEqual(preds["predicted_label"].tolist(), ["real", "fake"])
+            self.assertIn("confidence", preds.columns)
+            self.assertTrue((preds["confidence"] > 0.5).all())
+
+            in_csv = run_dir / "unseen.csv"
+            out_csv = run_dir / "preds.csv"
+            pd.DataFrame({"content": ["clinical vaccine trial doctors"]}).to_csv(in_csv, index=False)
+            file_preds = predict_file(
+                in_csv,
+                model_path=model_path,
+                text_column="content",
+                output_path=out_csv,
+            )
+            self.assertTrue(out_csv.exists())
+            self.assertEqual(file_preds["predicted_label"].tolist(), ["real"])
+
+    def test_tampered_joblib_blocked_before_joblib_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            model_path, manifest_path = _train_temp_model(run_dir)
+            # Tamper with pickle bytes
+            with model_path.open("ab") as fh:
+                fh.write(b"TAMPERED")
+
+            with patch("yamelias.classification.predict.joblib.load") as mock_load:
+                with self.assertRaises(StepExecutionError) as ctx:
+                    verify_and_load_model(model_path, manifest_path=manifest_path)
+                self.assertEqual(ctx.exception.code, "YAM-RUN-006")
+                mock_load.assert_not_called()
+
+    def test_missing_manifest_rejected_before_joblib_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_model = Path(tmp) / "unregistered.joblib"
+            fake_model.write_bytes(b"not-a-pickle")
+            with patch("yamelias.classification.predict.joblib.load") as mock_load:
+                with self.assertRaises(StepExecutionError) as ctx:
+                    verify_and_load_model(fake_model)
+                self.assertEqual(ctx.exception.code, "YAM-RUN-006")
+                mock_load.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
