@@ -52,6 +52,39 @@ class TestReportSecurityAndRendering(unittest.TestCase):
             self.assertNotIn('srcdoc=""<style>', merged_html)
             self.assertIn("&lt;h1&gt;Classification Report&lt;/h1&gt;", merged_html)
 
+    def test_merge_reports_blocks_onclick_injection_and_handles_duplicate_stems(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d1 = Path(tmp) / "run1"
+            d2 = Path(tmp) / "run2"
+            d1.mkdir()
+            d2.mkdir()
+            # Legal Windows filename attempting JS injection via single quote
+            malicious = d1 / "a');alert(document.domain);('.html"
+            dup1 = d1 / "same.html"
+            dup2 = d2 / "same.html"
+            for p, body in (
+                (malicious, "<h1>Classification Report</h1><p>one</p>"),
+                (dup1, "<h1>Preprocessing Report</h1><p>first</p>"),
+                (dup2, "<h1>Preprocessing Report</h1><p>second</p>"),
+            ):
+                p.write_text(f"<!DOCTYPE html><html><body>{body}</body></html>", encoding="utf-8")
+
+            prev_cwd = os.getcwd()
+            try:
+                # Also verifies package-relative template loading outside repo CWD
+                os.chdir(tmp)
+                merged_path = merge_reports([malicious, dup1, dup2], output_dir=tmp)
+            finally:
+                os.chdir(prev_cwd)
+
+            html = merged_path.read_text(encoding="utf-8")
+            self.assertNotIn("switchReport('", html)
+            self.assertIn('data-idx="0" onclick="switchReport(Number(this.dataset.idx), this)"', html)
+            self.assertIn('data-idx="1" onclick="switchReport(Number(this.dataset.idx), this)"', html)
+            self.assertIn('data-idx="2" onclick="switchReport(Number(this.dataset.idx), this)"', html)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.resources
 import json
 import uuid
 from datetime import datetime
@@ -17,8 +18,10 @@ from yamelias.core.errors import StepExecutionError
 
 
 def _default_templates_dir() -> Path:
-    """Resolve the repository templates directory independent of current working directory."""
-    # src/yamelias/report/engine.py -> repo root is 3 levels up from src/
+    """Resolve packaged templates first, independent of current working directory."""
+    pkg_templates = Path(str(importlib.resources.files("yamelias.report") / "templates"))
+    if pkg_templates.is_dir():
+        return pkg_templates
     candidates = [
         Path(__file__).resolve().parents[3] / "templates",
         Path.cwd() / "templates",

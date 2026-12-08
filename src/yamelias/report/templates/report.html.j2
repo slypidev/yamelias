@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+    <title>{{ report_title | default("Report") }}</title>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=DM+Serif+Display:ital@0;1&family=DM+Mono:wght@400;500&family=DM+Sans:wght@300;400;500&display=swap');
+
+        :root {
+            --bg: #f7f5f0;
+            --surface: #ffffff;
+            --border: #e2ddd6;
+            --accent: #2d6a4f;
+            --accent2: #74c69d;
+            --text: #1a1a1a;
+            --muted: #6b7280;
+            --header-bg: #1a2e22;
+            --label-header-bg: #f0f9f4;
+        }
+
+        *, *::before, *::after {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            font-family: 'DM Sans', sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            font-size: 15px;
+            line-height: 1.6;
+        }
+
+
+        .report-header {
+            background: var(--header-bg);
+            color: #f0ede6;
+            padding: 3rem 4rem 2.5rem;
+            position: relative;
+            overflow: hidden;
+        }
+
+        .report-header::after {
+            content: '';
+            position: absolute;
+            bottom: 0;
+            left: 0;
+            right: 0;
+            height: 4px;
+            background: linear-gradient(90deg, var(--accent), var(--accent2), transparent);
+        }
+
+        .report-header h1 {
+            font-family: 'DM Serif Display', serif;
+            font-size: 2.6rem;
+            font-weight: 400;
+            letter-spacing: -0.5px;
+            line-height: 1.2;
+        }
+
+        .report-header .meta {
+            margin-top: 0.5rem;
+            font-size: 0.82rem;
+            color: #9db8a8;
+            font-family: 'DM Mono', monospace;
+            letter-spacing: 0.04em;
+        }
+
+
+        .container {
+            max-width: 1100px;
+            margin: 0 auto;
+            padding: 2.5rem 2rem 4rem;
+        }
+
+        .label-card {
+            border: 2px solid var(--accent);
+            border-radius: 12px;
+            margin-bottom: 2rem;
+            overflow: hidden;
+            box-shadow: 0 2px 12px rgba(45, 106, 79, 0.08);
+            transition: box-shadow 0.2s;
+        }
+
+        .label-card:hover {
+            box-shadow: 0 6px 24px rgba(45, 106, 79, 0.13);
+        }
+
+        .label-toggle {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 1.1rem 1.6rem;
+            background: var(--label-header-bg);
+            border: none;
+            width: 100%;
+            text-align: left;
+            cursor: pointer;
+            user-select: none;
+            transition: background 0.15s;
+        }
+
+        .label-toggle:hover {
+            background: #e6f4ec;
+        }
+
+        .label-toggle-left {
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+        }
+
+        .label-badge {
+            font-family: 'DM Mono', monospace;
+            font-size: 0.72rem;
+            font-weight: 500;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            color: var(--surface);
+            background: var(--accent);
+            padding: 0.2rem 0.6rem;
+            border-radius: 4px;
+        }
+
+        .label-toggle h2 {
+            font-family: 'DM Serif Display', serif;
+            font-size: 1.3rem;
+            font-weight: 400;
+            color: var(--header-bg);
+        }
+
+        .label-toggle-icon {
+            width: 30px;
+            height: 30px;
+            border-radius: 50%;
+            border: 1.5px solid var(--accent);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: var(--accent);
+            flex-shrink: 0;
+            font-size: 1rem;
+            transition: transform 0.25s;
+        }
+
+        .label-toggle[aria-expanded="false"] .label-toggle-icon {
+            transform: rotate(-90deg);
+        }
+
+        .label-body {
+            padding: 1.25rem 1.5rem 1.5rem;
+            background: var(--surface);
+            border-top: 2px solid var(--accent);
+        }
+
+        .label-body.hidden {
+            display: none;
+        }
+
+        .section-card {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            margin-bottom: 1rem;
+            overflow: hidden;
+            box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
+            transition: box-shadow 0.2s;
+        }
+
+        .section-card:last-child {
+            margin-bottom: 0;
+        }
+
+        .section-card:hover {
+            box-shadow: 0 3px 12px rgba(0, 0, 0, 0.07);
+        }
+
+        .section-toggle {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 0.85rem 1.25rem;
+            cursor: pointer;
+            user-select: none;
+            background: var(--surface);
+            border: none;
+            width: 100%;
+            text-align: left;
+            transition: background 0.15s;
+        }
+
+        .section-toggle:hover {
+            background: #faf9f6;
+        }
+
+        .section-toggle h3 {
+            font-family: 'DM Sans', sans-serif;
+            font-size: 0.95rem;
+            font-weight: 500;
+            color: var(--text);
+        }
+
+        .toggle-icon {
+            width: 24px;
+            height: 24px;
+            border-radius: 50%;
+            border: 1.5px solid var(--border);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: var(--muted);
+            flex-shrink: 0;
+            font-size: 0.8rem;
+            transition: transform 0.25s;
+        }
+
+        .section-toggle[aria-expanded="false"] .toggle-icon {
+            transform: rotate(-90deg);
+        }
+
+        .section-body {
+            padding: 0 1.25rem 1.25rem;
+            border-top: 1px solid var(--border);
+            animation: fadeIn 0.2s ease;
+        }
+
+        .section-body.hidden {
+            display: none;
+        }
+
+        .section-card.always-open .section-toggle {
+            cursor: default;
+        }
+
+        .section-card.always-open .toggle-icon {
+            display: none;
+        }
+
+        @keyframes fadeIn {
+            from {
+                opacity: 0;
+                transform: translateY(-4px);
+            }
+            to {
+                opacity: 1;
+                transform: none;
+            }
+        }
+
+        .table-wrapper {
+            overflow-x: auto;
+            margin-top: 1rem;
+            border-radius: 6px;
+            border: 1px solid var(--border);
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 0.875rem;
+        }
+
+        thead tr {
+            background: var(--header-bg);
+            color: #d8ede2;
+        }
+
+        thead th {
+            padding: 0.6rem 1rem;
+            text-align: left;
+            font-family: 'DM Mono', monospace;
+            font-size: 0.76rem;
+            font-weight: 500;
+            letter-spacing: 0.05em;
+            white-space: nowrap;
+        }
+
+        tbody tr {
+            border-bottom: 1px solid var(--border);
+            transition: background 0.12s;
+        }
+
+        tbody tr:last-child {
+            border-bottom: none;
+        }
+
+        tbody tr:hover {
+            background: #f7faf8;
+        }
+
+        tbody td {
+            padding: 0.55rem 1rem;
+            color: var(--text);
+            vertical-align: top;
+        }
+
+        tbody td:first-child {
+            font-family: 'DM Mono', monospace;
+            font-size: 0.82rem;
+            color: var(--muted);
+        }
+
+        .image-block {
+            margin-top: 1rem;
+            text-align: center;
+        }
+
+        .image-block img {
+            max-width: 100%;
+            border-radius: 6px;
+            border: 1px solid var(--border);
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+        }
+
+        .image-legend {
+            margin-top: 0.5rem;
+            font-size: 0.82rem;
+            color: var(--muted);
+            font-style: italic;
+        }
+
+        .html-block {
+            margin-top: 1rem;
+            border-radius: 6px;
+            overflow: hidden;
+            border: 1px solid var(--border);
+        }
+
+        .html-block iframe {
+            width: 100%;
+            border: none;
+            display: block;
+        }
+
+        .html-block-inline {
+            margin-top: 1rem;
+        }
+
+        .section-description {
+            margin-top: 1rem;
+            color: var(--muted);
+            font-size: 0.875rem;
+            line-height: 1.7;
+        }
+
+        .empty-state {
+            margin-top: 1rem;
+            padding: 0.75rem 1rem;
+            background: #fafaf9;
+            border: 1px dashed var(--border);
+            border-radius: 6px;
+            color: #9ca3af;
+            font-size: 0.84rem;
+            font-style: italic;
+        }
+
+        .content-item + .content-item {
+            margin-top: 1.5rem;
+            padding-top: 1.5rem;
+            border-top: 1px dashed var(--border);
+        }
+    </style>
+</head>
+<body>
+
+<header class="report-header">
+    <h1>{{ report_title | default("Untitled Report") }}</h1>
+    <p class="meta">
+        {%- if report_date %}{{ report_date }}{% endif %}
+    </p>
+</header>
+
+<main class="container">
+    {% for label in labels %}
+        {% set label_collapsible = label.collapsible | default(true) %}
+        {% set label_collapsed   = label.collapsed   | default(false) %}
+
+        <div class="label-card">
+
+            <button
+                    class="label-toggle"
+                    {% if label_collapsible %}
+                    onclick="toggleSection(this)"
+                    aria-expanded="{{ 'false' if label_collapsed else 'true' }}"
+                    {% endif %}
+            >
+                <div class="label-toggle-left">
+                    {% if not label.hide_label_badge %}
+                        <span class="label-badge">Label</span>
+                    {% endif %}
+
+                    <h2>{{ label.name }}</h2>
+                </div>
+                {% if label_collapsible %}
+                    <span class="label-toggle-icon">▾</span>
+                {% endif %}
+            </button>
+
+            <div class="label-body {% if label_collapsible and label_collapsed %}hidden{% endif %}">
+
+                {% for section in label.sections %}
+                    {% set collapsible = section.collapsible | default(true) %}
+                    {% set collapsed   = section.collapsed   | default(false) %}
+
+                    <div class="section-card {% if not collapsible %}always-open{% endif %}">
+
+                        <button
+                                class="section-toggle"
+                                {% if collapsible %}
+                                onclick="toggleSection(this)"
+                                aria-expanded="{{ 'false' if collapsed else 'true' }}"
+                                {% endif %}
+                        >
+                            <h3>{{ section.title }}</h3>
+                            {% if collapsible %}<span class="toggle-icon">▾</span>{% endif %}
+                        </button>
+
+                        <div class="section-body {% if collapsible and collapsed %}hidden{% endif %}">
+
+                            {% if section.description %}
+                                <p class="section-description">{{ section.description }}</p>
+                            {% endif %}
+
+                            {% for item in section.content %}
+                                <div class="content-item">
+
+                                    {% if item.type == "table" %}
+                                        <div class="table-wrapper">
+                                            <table>
+                                                <thead>
+                                                <tr>
+                                                    {% for col in item.columns %}
+                                                        <th>{{ col }}</th>{% endfor %}
+                                                </tr>
+                                                </thead>
+                                                <tbody>
+                                                {% for row in item.rows %}
+                                                    <tr>{% for col in item.columns %}
+                                                        <td>{{ row[col] }}</td>{% endfor %}</tr>
+                                                {% endfor %}
+                                                </tbody>
+                                            </table>
+                                        </div>
+
+                                    {% elif item.type == "text" %}
+                                        <p class="text-block">{{ item.data }}</p>
+
+                                    {% elif item.type == "image" %}
+                                        <div class="image-block">
+                                            <img
+                                                    src="data:{{ item.mime | default('image/png') }};base64,{{ item.data }}"
+                                                    alt="{{ item.legend | default('Figure') }}"
+                                            />
+                                            {% if item.legend %}<p class="image-legend">{{ item.legend }}</p>{% endif %}
+                                        </div>
+
+                                    {% elif item.type == "html" %}
+                                        {% if item.use_iframe | default(false) %}
+                                            <div class="html-block">
+                                                <iframe
+                                                        sandbox="allow-scripts"
+                                                        srcdoc="{{ item.data }}"
+                                                        height="{{ item.height | default(600) }}"
+                                                        title="{{ item.title | default('Embedded content') }}"
+                                                ></iframe>
+                                            </div>
+                                        {% else %}
+                                            <div class="html-block-inline">{{ item.data }}</div>
+                                        {% endif %}
+
+                                    {% endif %}
+
+                                </div>
+                            {% else %}
+                                <p class="empty-state">No content available for this section.</p>
+                            {% endfor %}
+
+                        </div>
+                    </div>
+
+                {% else %}
+                    <p class="empty-state">No sections defined for this label.</p>
+                {% endfor %}
+
+            </div>
+        </div>
+
+    {% endfor %}
+</main>
+
+<script>
+    function toggleSection(btn) {
+        const expanded = btn.getAttribute('aria-expanded') === 'true';
+        btn.setAttribute('aria-expanded', !expanded);
+        btn.nextElementSibling.classList.toggle('hidden', expanded);
+    }
+</script>
+</body>
+</html>

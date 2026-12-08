@@ -89,11 +89,59 @@ class TestTopicAndClassificationInvariants(unittest.TestCase):
         gkf = build_cv_splitter(CVConfig(method="group_kfold", parameters={"n_splits": 3}), random_state=42)
         self.assertEqual(gkf.get_n_splits(), 3)
 
+        # Blocker #2 regression: omitting 'shuffle' uses sklearn's default False without crashing
+        skf_default = build_cv_splitter(
+            CVConfig(method="stratified_kfold", parameters={"n_splits": 5}),
+            random_state=42,
+        )
+        self.assertFalse(skf_default.shuffle)
+        self.assertIsNone(skf_default.random_state)
+
         skf_no_shuffle = build_cv_splitter(
             CVConfig(method="stratified_kfold", parameters={"n_splits": 3, "shuffle": False}),
             random_state=42,
         )
         self.assertIsNone(skf_no_shuffle.random_state)
+
+    def test_group_kfold_runs_with_source_groups_and_wraps_single_class_error(self):
+        df = _synthetic_corpus()
+        # Give 3 distinct source_dataset groups so n_splits=2 works cleanly
+        df["source_dataset"] = [f"grp_{i % 3}" for i in range(len(df))]
+        cls_cfg = ClassificationConfig(
+            enabled=True,
+            elements=100,
+            test_size=0.25,
+            balance_scope="train_only",
+            search=SearchConfig(method="grid", parameters={"scoring": "f1_macro", "n_jobs": 16}),
+            cv=CVConfig(method="group_kfold", parameters={"n_splits": 2}),
+            models={
+                "lr": ModelSpecConfig(
+                    name="LogReg",
+                    **{"class": "LogisticRegression"},
+                    parameters={"clf__C": [1.0], "clf__max_iter": [50]},
+                )
+            },
+            vectorizers={
+                "TfidfVectorizer": VectorizerSpecConfig(
+                    parameters={"TfidfVectorizer__max_features": [50]}
+                )
+            },
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            res = run_classification(df, cls_cfg, RuntimeConfig(n_jobs=1, random_state=42), output_dir=Path(tmp))
+            self.assertEqual(len(res.results_df), 1)
+
+        # Single-class corpus raises clean DataError YAM-DAT-005
+        one_class = df.copy()
+        one_class["label"] = "real"
+        with self.assertRaises(DataError) as ctx:
+            split_train_test_leak_free(
+                one_class,
+                title_column="title",
+                content_column="content",
+                label_column="label",
+            )
+        self.assertEqual(ctx.exception.code, "YAM-DAT-005")
 
     def test_build_pipelines_non_mutating_and_caps_nested_threads(self):
         vec_cfg = VectorizerSpecConfig(

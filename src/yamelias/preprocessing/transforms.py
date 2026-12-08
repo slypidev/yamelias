@@ -170,7 +170,8 @@ def clean_text_pipeline(
         if not is_english_text(lang_probe):
             return ""
 
-    # 4. Character normalization (space replacement, optional emoji preservation).
+    # 4. Normalize curly apostrophes before character filtering so contractions like "don’t" survive.
+    value = value.replace("\u2019", "'").replace("\u2018", "'").replace("\u02bc", "'")
     if config.filter_english:
         value = normalize_characters(value, preserve_emojis=config.preserve_emojis)
 

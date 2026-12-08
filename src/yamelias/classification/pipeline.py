@@ -47,7 +47,7 @@ from yamelias.core.config import (
     RuntimeConfig,
     VectorizerSpecConfig,
 )
-from yamelias.core.errors import ConfigError, StepExecutionError
+from yamelias.core.errors import ConfigError, DataError, StepExecutionError
 from yamelias.core.manifest import sha256_file
 from yamelias.core.splitting import split_train_test_leak_free
 
@@ -103,11 +103,12 @@ def _make_model(class_name: str, *, num_classes: int, random_state: int) -> Base
         from xgboost import XGBClassifier
 
         objective = "binary:logistic" if num_classes <= 2 else "multi:softprob"
+        eval_metric = "logloss" if num_classes <= 2 else "mlogloss"
         return XGBClassifier(
             objective=objective,
             n_jobs=1,
             random_state=random_state,
-            eval_metric="logloss",
+            eval_metric=eval_metric,
         )
     if class_name == "LGBMClassifier":
         from lightgbm import LGBMClassifier
@@ -157,10 +158,9 @@ def build_cv_splitter(cv_cfg: CVConfig, *, random_state: int) -> Any:
     cls, supports_rs = entry
     kwargs = copy.deepcopy(cv_cfg.parameters)
     if supports_rs:
-        shuffle = kwargs.get("shuffle", True)
         if cls is RepeatedStratifiedKFold:
             kwargs.setdefault("random_state", random_state)
-        elif shuffle:
+        elif kwargs.get("shuffle", False) is True:
             kwargs.setdefault("random_state", random_state)
         else:
             kwargs.pop("random_state", None)
@@ -264,9 +264,29 @@ def run_classification(
 
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    n_jobs = int(config.search.parameters.get("n_jobs", runtime.n_jobs))
-    if n_jobs < 1:
-        n_jobs = runtime.n_jobs
+    requested_jobs = int(config.search.parameters.get("n_jobs", runtime.n_jobs))
+    n_jobs = runtime.n_jobs if requested_jobs < 1 else min(requested_jobs, runtime.n_jobs)
+
+    needs_groups = config.cv.method in {"group_kfold", "stratified_group_kfold"}
+    fit_kwargs: dict[str, Any] = {}
+    if needs_groups:
+        if split.train_groups is None:
+            raise DataError(
+                code="YAM-DAT-005",
+                origin="classification.cv",
+                cause=f"CV method '{config.cv.method}' requires a 'source_dataset' column for groups.",
+                hint="Run preprocessing so 'source_dataset' is populated, or choose a non-grouped CV method.",
+            )
+        unique_groups = len(set(split.train_groups.tolist()))
+        n_splits = int(config.cv.parameters.get("n_splits", 5))
+        if unique_groups < n_splits:
+            raise DataError(
+                code="YAM-DAT-005",
+                origin="classification.cv",
+                cause=f"CV method '{config.cv.method}' needs at least {n_splits} groups; found {unique_groups}.",
+                hint="Lower cv.parameters.n_splits or include more source datasets.",
+            )
+        fit_kwargs["groups"] = split.train_groups
 
     records: list[dict[str, Any]] = []
     artifacts: dict[str, dict[str, str]] = {}
@@ -296,7 +316,7 @@ def run_classification(
             )
 
         t0 = time.perf_counter()
-        searcher.fit(split.x_train, split.y_train)
+        searcher.fit(split.x_train, split.y_train, **fit_kwargs)
         elapsed = round(time.perf_counter() - t0, 4)
 
         best_model = searcher.best_estimator_

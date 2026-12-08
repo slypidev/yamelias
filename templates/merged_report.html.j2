@@ -225,7 +225,7 @@
     <div class="sidebar-group-label sidebar-group-label-preprocessing">Preprocessing</div>
     {% for report in reports %}
         {% if report.report_type == "preprocessing" %}
-            <a class="sidebar-item" onclick="switchReport('{{ report.title }}', this)">
+            <a class="sidebar-item" data-idx="{{ loop.index0 }}" onclick="switchReport(Number(this.dataset.idx), this)">
                 <span>{{ report.title }}</span>
             </a>
         {% endif %}
@@ -234,7 +234,7 @@
     <div class="sidebar-group-label sidebar-group-label-topic_modeling">Topic Modeling</div>
     {% for report in reports %}
         {% if report.report_type == "topic_modeling" %}
-            <a class="sidebar-item" onclick="switchReport('{{ report.title }}', this)">
+            <a class="sidebar-item" data-idx="{{ loop.index0 }}" onclick="switchReport(Number(this.dataset.idx), this)">
                 <span>{{ report.title }}</span>
             </a>
         {% endif %}
@@ -243,7 +243,7 @@
     <div class="sidebar-group-label sidebar-group-label-classification">Classification</div>
     {% for report in reports %}
         {% if report.report_type == "classification" %}
-            <a class="sidebar-item" onclick="switchReport('{{ report.title }}', this)">
+            <a class="sidebar-item" data-idx="{{ loop.index0 }}" onclick="switchReport(Number(this.dataset.idx), this)">
                 <span>{{ report.title }}</span>
             </a>
         {% endif %}
@@ -273,8 +273,9 @@
         {% endfor %}
     ];
 
-    function switchReport(title, el) {
-        const report = reports.find(r => r.title === title);
+    function switchReport(idx, el) {
+        const report = reports[idx];
+        if (!report) return;
         document.getElementById('report-frame').srcdoc = report.content;
         document.querySelectorAll('.sidebar-item').forEach(item => item.classList.remove('active'));
         el.classList.add('active');

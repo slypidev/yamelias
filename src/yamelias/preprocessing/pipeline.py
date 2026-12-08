@@ -153,8 +153,10 @@ def preprocess_dataset(
         result_dict["published_at"] = work[vars_cfg.date_column].tolist()
 
     out = pd.DataFrame(result_dict)
+    if out.empty:
+        return out.reset_index(drop=True)
     # Drop rows whose cleaned content became empty.
-    non_empty = out["content"].str.strip().ne("")
+    non_empty = out["content"].astype(str).str.strip().ne("")
     return out.loc[non_empty].reset_index(drop=True)
 
 

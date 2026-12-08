@@ -224,6 +224,43 @@ class TestPreprocessingOverhaul(unittest.TestCase):
                 read_input_file(bad)
             self.assertEqual(ctx.exception.code, "YAM-DAT-001")
 
+    def test_empty_after_drop_and_curly_apostrophe_negation(self):
+        # Blocker #3 regression: dropping all rows must return empty DataFrame cleanly
+        raw = pd.DataFrame(
+            {"title": ["t1"], "content_text": ["hello"], "class": ["UnknownLabel"]}
+        )
+        entry = DatasetEntryConfig(
+            file="inline.csv",
+            config=DatasetCleaningConfig(filter_english=False, remove_stopwords=False),
+            variables=DatasetVariablesConfig(
+                title_column="title",
+                content_text_column="content_text",
+                label_column="class",
+            ),
+            prepare=DatasetPrepareConfig(
+                mapping_data={"class": {"real": "real", "fake": "fake"}},
+                unmapped_label_policy="drop",
+            ),
+        )
+        empty_out = preprocess_dataset(raw, entry, detect_language=False)
+        self.assertTrue(empty_out.empty)
+
+        # Minor fix regression: curly apostrophe don’t preserves negation 'not'
+        cfg = DatasetCleaningConfig(
+            filter_english=True,
+            lowercase=True,
+            fix_contractions=True,
+            remove_stopwords=True,
+            keep_negations=True,
+        )
+        cleaned = clean_text_pipeline(
+            "I don\u2019t like this movie",
+            cfg,
+            base_stopwords={"i", "do", "this", "not"},
+            detect_language=False,
+        )
+        self.assertIn("not", cleaned.split())
+
 
 if __name__ == "__main__":
     unittest.main()

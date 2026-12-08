@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -132,7 +131,7 @@ def run_topic_modeling(
                     "num_topics": k,
                     "coherence": coherence,
                     "log_perplexity": log_perp,
-                    "perplexity": float(math.exp(-log_perp)),
+                    "perplexity": float(2.0 ** (-log_perp)),
                 }
             )
             models_by_k[k] = lda

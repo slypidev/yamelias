@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import LabelEncoder
 
 from yamelias.core.errors import DataError
 from yamelias.preprocessing.transforms import normalized_text_hash
@@ -20,9 +18,10 @@ class SplitBundle:
     x_test: pd.Series
     y_train: np.ndarray
     y_test: np.ndarray
-    label_encoder: LabelEncoder
+    label_encoder: Any
     train_indices: np.ndarray
     test_indices: np.ndarray
+    train_groups: np.ndarray | None = None
 
 
 def undersample_balanced(
@@ -107,16 +106,43 @@ def split_train_test_leak_free(
         )
         texts = compose_text_series(work, title_column=title_column, content_column=content_column)
 
+    from sklearn.model_selection import train_test_split
+    from sklearn.preprocessing import LabelEncoder
+
     encoder = LabelEncoder()
     y_all = encoder.fit_transform(work[label_column].astype(str))
-    indices = np.arange(len(work))
+    if len(encoder.classes_) < 2:
+        raise DataError(
+            code="YAM-DAT-005",
+            origin=label_column,
+            cause=f"Classification requires at least 2 distinct classes; found {list(encoder.classes_)}.",
+            hint="Check label mapping and dataset filtering so multiple classes remain.",
+        )
 
-    idx_train, idx_test = train_test_split(
-        indices,
-        test_size=test_size,
-        random_state=random_state,
-        stratify=y_all,
-    )
+    class_counts = pd.Series(y_all).value_counts()
+    if int(class_counts.min()) < 2:
+        raise DataError(
+            code="YAM-DAT-005",
+            origin=label_column,
+            cause="At least one class has fewer than 2 samples and cannot be stratified.",
+            hint="Remove ultra-rare classes or collect more samples before classification.",
+        )
+
+    indices = np.arange(len(work))
+    try:
+        idx_train, idx_test = train_test_split(
+            indices,
+            test_size=test_size,
+            random_state=random_state,
+            stratify=y_all,
+        )
+    except ValueError as exc:
+        raise DataError(
+            code="YAM-DAT-005",
+            origin="splitting",
+            cause=f"Stratified train/test split failed: {exc}",
+            hint="Adjust classification.test_size or ensure every class has enough samples.",
+        ) from exc
 
     if balance_scope == "train_only":
         train_df = work.iloc[idx_train].copy()
@@ -133,6 +159,11 @@ def split_train_test_leak_free(
     x_test = texts.iloc[idx_test].reset_index(drop=True)
     y_train = y_all[idx_train]
     y_test = y_all[idx_test]
+    train_groups = (
+        work["source_dataset"].iloc[idx_train].astype(str).to_numpy()
+        if "source_dataset" in work.columns
+        else None
+    )
 
     # Final hard ML invariant: zero normalized-text overlap between train and test.
     train_hashes = {normalized_text_hash("", t) for t in x_train.tolist()}
@@ -153,4 +184,5 @@ def split_train_test_leak_free(
         label_encoder=encoder,
         train_indices=idx_train,
         test_indices=idx_test,
+        train_groups=train_groups,
     )
