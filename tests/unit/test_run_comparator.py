@@ -35,13 +35,54 @@ def _make_fake_run(
 
 
 class TestRunComparator(unittest.TestCase):
-    def test_diff_configs_redacts_sensitive_keys_and_reports_changes(self):
+    def test_diff_configs_redacts_sensitive_keys_and_preserves_nlp_token_keys(self):
         diffs = diff_configs(
-            {"runtime": {"n_jobs": 1}, "storage": {"password": "secretA"}},
-            {"runtime": {"n_jobs": 2}, "storage": {"password": "secretB"}},
+            {
+                "runtime": {"n_jobs": 1},
+                "storage": {"password": "secretA"},
+                "auth": {"api_key": "keyA", "access_token": "tokA"},
+                "items": [{"api_key": "AAA", "name": "keep"}],
+                "classification": {
+                    "param_grid": {
+                        "TfidfVectorizer__token_pattern": r"(?u)\b\w\w+\b",
+                        "max_tokens": 500,
+                        "tokenizer": "default",
+                    }
+                },
+            },
+            {
+                "runtime": {"n_jobs": 2},
+                "storage": {"password": "secretB"},
+                "auth": {"api_key": "keyB", "access_token": "tokB"},
+                "items": [{"api_key": "BBB", "name": "keep"}],
+                "classification": {
+                    "param_grid": {
+                        "TfidfVectorizer__token_pattern": r"(?u)\b\w{3,}\b",
+                        "max_tokens": 1000,
+                        "tokenizer": "custom",
+                    }
+                },
+            },
         )
         keys = [d["key"] for d in diffs]
-        self.assertEqual(keys, ["runtime.n_jobs"])
+        self.assertEqual(
+            keys,
+            [
+                "classification.param_grid.TfidfVectorizer__token_pattern",
+                "classification.param_grid.max_tokens",
+                "classification.param_grid.tokenizer",
+                "runtime.n_jobs",
+            ],
+        )
+        # Ensure nested secrets inside lists are redacted even when sibling list values differ
+        list_diffs = diff_configs(
+            {"items": [{"api_key": "AAA", "name": "v1"}]},
+            {"items": [{"api_key": "BBB", "name": "v2"}]},
+        )
+        self.assertEqual(len(list_diffs), 1)
+        self.assertNotIn("AAA", list_diffs[0]["run_a"])
+        self.assertNotIn("BBB", list_diffs[0]["run_b"])
+        self.assertIn("***REDACTED***", list_diffs[0]["run_a"])
 
     def test_compare_runs_computes_metric_deltas_config_diffs_and_cli_commands(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -132,6 +173,38 @@ class TestRunComparator(unittest.TestCase):
             with self.assertRaises(DataError) as ctx:
                 compare_runs(root / "empty_a", root / "empty_b", output_dir=root / "out")
             self.assertEqual(ctx.exception.code, "YAM-DAT-007")
+
+    def test_compare_runs_malformed_plugins_and_corrupt_results_csv_raise_data_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_a = _make_fake_run(
+                root / "run_a",
+                input_hash="h1",
+                n_jobs=1,
+                rows=[{"vectorizer": "Tfidf", "model_id": "lr", "test_f1_macro": 0.8}],
+            )
+            run_b = _make_fake_run(
+                root / "run_b",
+                input_hash="h1",
+                n_jobs=1,
+                rows=[{"vectorizer": "Tfidf", "model_id": "lr", "test_f1_macro": 0.8}],
+            )
+            # Non-dict manifest['plugins'] -> YAM-DAT-007
+            man_path = run_a / "manifest.json"
+            payload = json.loads(man_path.read_text(encoding="utf-8"))
+            payload["plugins"] = ["bad-list"]
+            man_path.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaises(DataError) as ctx1:
+                compare_runs(run_a, run_b, output_dir=root / "out1")
+            self.assertEqual(ctx1.exception.code, "YAM-DAT-007")
+
+            # Restore valid plugins, corrupt results.csv -> YAM-DAT-007
+            payload["plugins"] = {}
+            man_path.write_text(json.dumps(payload), encoding="utf-8")
+            (run_b / "classification" / "results.csv").write_bytes(b"\xff\xfe\x00\x00")
+            with self.assertRaises(DataError) as ctx2:
+                compare_runs(run_a, run_b, output_dir=root / "out2")
+            self.assertEqual(ctx2.exception.code, "YAM-DAT-007")
 
 
 if __name__ == "__main__":

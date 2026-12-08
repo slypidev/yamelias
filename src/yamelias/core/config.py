@@ -397,10 +397,11 @@ class ColabConfig(BaseModel):
                 or "\\" in cleaned
                 or not _COLAB_DRIVE_ROOT_RE.fullmatch(cleaned)
                 or any(p in {".", ".."} for p in parts)
+                or parts[0] not in {"MyDrive", "Shared drives"}
             ):
                 raise ValueError(
-                    f"Unsafe Google Drive path '{self.drive_root}' in colab.drive_root. "
-                    "Use a clean relative path such as 'MyDrive/yamelias'."
+                    f"Unsafe or non-persistent Google Drive path '{self.drive_root}' in colab.drive_root. "
+                    "Use a relative path rooted at 'MyDrive/...' or 'Shared drives/...'."
                 )
             self.drive_root = "/".join(parts)
         return self

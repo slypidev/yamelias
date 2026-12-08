@@ -33,8 +33,12 @@ class TestColabRunner(unittest.TestCase):
             ColabConfig(drive_root="../escape")
         with self.assertRaises(ValidationError):
             ColabConfig(drive_root="/absolute/path")
+        with self.assertRaises(ValidationError):
+            ColabConfig(drive_root="not_drive/yamelias")
         valid_drive = ColabConfig(drive_root="MyDrive/yamelias/")
         self.assertEqual(valid_drive.drive_root, "MyDrive/yamelias")
+        valid_shared = ColabConfig(drive_root="Shared drives/Research/yamelias/")
+        self.assertEqual(valid_shared.drive_root, "Shared drives/Research/yamelias")
 
     def test_pack_step_bundle_redacts_secrets_and_generates_clean_nbformat_v4(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -170,11 +174,19 @@ class TestColabRunner(unittest.TestCase):
                 "/content/drive/MyDrive/yamelias/bundles/classification/corpus_snapshot.parquet",
             )
             nb = json.loads(bundle.notebook_path.read_text(encoding="utf-8"))
+            md_src = "\n".join(
+                "".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "markdown"
+            )
             joined_src = "\n".join(
                 "".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"
             )
             self.assertIn("drive.mount('/content/drive')", joined_src)
             self.assertIn("/content/drive/MyDrive/yamelias", joined_src)
+            # Regression: Drive intro cell must keep upload instructions & run cell must sync /content fallback into Drive
+            self.assertIn("Upload `bundle_config.yml` and `corpus_snapshot.parquet`", md_src)
+            self.assertIn("shutil.copy2(LOCAL_CONFIG, DRIVE_CONFIG)", joined_src)
+            self.assertIn("shutil.copy2(LOCAL_SNAP, DRIVE_SNAP)", joined_src)
+            self.assertIn("if not DRIVE_SNAP.exists():", joined_src)
 
 
 if __name__ == "__main__":

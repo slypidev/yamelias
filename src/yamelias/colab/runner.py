@@ -75,14 +75,23 @@ def generate_colab_notebook(
         "- Store a **fine-grained read-only** GitHub PAT in Colab Secrets under "
         f"`{colab_config.token_secret_name}` (or enter it interactively when prompted).",
         (
-            f"- Models, manifests, wordclouds, and reports persist directly to Google Drive at "
-            f"`{drive_base}/experiments` (zero local disk usage)."
+            f"- Upload `{bundled_config_name}`"
+            + (f" and `{snapshot_name}`" if snapshot_name else "")
+            + f" into `{drive_base}/bundles/{stage}/` (or `/content`, which the run cell syncs into Drive automatically)."
             if drive_base
             else (
                 f"- Upload `{bundled_config_name}`"
                 + (f" and `{snapshot_name}`" if snapshot_name else "")
                 + " into `/content` (or run via your connected `colab-mcp` browser session)."
             )
+        ),
+        *(
+            [
+                f"- Models, manifests, wordclouds, and reports persist directly to Google Drive at "
+                f"`{drive_base}/experiments` (zero local disk usage)."
+            ]
+            if drive_base
+            else []
         ),
         "- Clear cell outputs before saving this notebook to Google Drive.",
     ]
@@ -148,16 +157,37 @@ def generate_colab_notebook(
 
     if drive_base:
         run_lines = [
-            "import subprocess",
+            "import shutil, subprocess",
             "from pathlib import Path",
             "",
-            f"DRIVE_CONFIG = Path({drive_base!r}) / 'bundles' / {stage!r} / {bundled_config_name!r}",
+            f"BUNDLE_DIR = Path({drive_base!r}) / 'bundles' / {stage!r}",
+            "BUNDLE_DIR.mkdir(parents=True, exist_ok=True)",
+            f"DRIVE_CONFIG = BUNDLE_DIR / {bundled_config_name!r}",
             f"LOCAL_CONFIG = Path('/content') / {bundled_config_name!r}",
-            "BUNDLE_CONFIG = DRIVE_CONFIG if DRIVE_CONFIG.exists() else LOCAL_CONFIG",
-            "if not BUNDLE_CONFIG.exists():",
-            f"    raise FileNotFoundError(f'Upload {bundled_config_name} (and snapshot) to {{DRIVE_CONFIG.parent}} or /content first.')",
+            "if not DRIVE_CONFIG.exists() and LOCAL_CONFIG.exists():",
+            "    shutil.copy2(LOCAL_CONFIG, DRIVE_CONFIG)",
+            *(
+                [
+                    f"DRIVE_SNAP = BUNDLE_DIR / {snapshot_name!r}",
+                    f"LOCAL_SNAP = Path('/content') / {snapshot_name!r}",
+                    "if not DRIVE_SNAP.exists() and LOCAL_SNAP.exists():",
+                    "    shutil.copy2(LOCAL_SNAP, DRIVE_SNAP)",
+                ]
+                if snapshot_name
+                else []
+            ),
+            "if not DRIVE_CONFIG.exists():",
+            f"    raise FileNotFoundError(f'Upload {bundled_config_name} (and snapshot) to {{BUNDLE_DIR}} or /content first.')",
+            *(
+                [
+                    "if not DRIVE_SNAP.exists():",
+                    f"    raise FileNotFoundError(f'Upload {snapshot_name} to {{BUNDLE_DIR}} or /content first.')",
+                ]
+                if snapshot_name
+                else []
+            ),
             "",
-            f"subprocess.run(['yamelias', 'run', str(BUNDLE_CONFIG), '--only', {stage!r}], check=True)",
+            f"subprocess.run(['yamelias', 'run', str(DRIVE_CONFIG), '--only', {stage!r}], check=True)",
         ]
         cells.append(_code_cell(run_lines))
         cells.append(

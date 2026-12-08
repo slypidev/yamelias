@@ -14,7 +14,20 @@ import pandas as pd
 from yamelias.core.errors import DataError
 from yamelias.report.engine import ReportEngine
 
-_SENSITIVE_KEY_TOKENS = ("password", "secret", "token", "api_key", "apikey")
+_EXACT_SENSITIVE_KEYS = frozenset(
+    {
+        "password",
+        "passwd",
+        "secret",
+        "api_key",
+        "apikey",
+        "token",
+        "access_token",
+        "auth_token",
+        "refresh_token",
+    }
+)
+_SENSITIVE_KEY_SUFFIXES = ("_password", "_passwd", "_secret", "_api_key", "_apikey", "_token")
 
 
 @dataclass(frozen=True)
@@ -29,8 +42,23 @@ class RunComparisonResult:
 
 
 def _is_sensitive_key(key_path: str) -> bool:
-    lowered = key_path.lower()
-    return any(tok in lowered for tok in _SENSITIVE_KEY_TOKENS)
+    last_seg = key_path.rsplit(".", 1)[-1].lower()
+    # Strip sklearn pipeline prefix (e.g. 'TfidfVectorizer__token_pattern' -> 'token_pattern')
+    leaf = last_seg.rsplit("__", 1)[-1]
+    if leaf in _EXACT_SENSITIVE_KEYS:
+        return True
+    return leaf.endswith(_SENSITIVE_KEY_SUFFIXES)
+
+
+def _sanitize_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            k: ("***REDACTED***" if _is_sensitive_key(str(k)) else _sanitize_value(v))
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize_value(item) for item in value]
+    return value
 
 
 def _load_run_manifest(run_dir: Path) -> dict[str, Any]:
@@ -69,9 +97,9 @@ def _flatten_dict(value: Any, prefix: str = "") -> dict[str, Any]:
             if isinstance(item, dict):
                 out.update(_flatten_dict(item, full_key))
             else:
-                out[full_key] = item
+                out[full_key] = _sanitize_value(item)
     elif prefix and not _is_sensitive_key(prefix):
-        out[prefix] = value
+        out[prefix] = _sanitize_value(value)
     return out
 
 
@@ -105,8 +133,12 @@ def _load_classification_results(run_dir: Path) -> pd.DataFrame:
         return pd.DataFrame()
     try:
         return pd.read_csv(csv_path, encoding="utf-8")
-    except Exception:
-        return pd.DataFrame()
+    except Exception as exc:
+        raise DataError(
+            code="YAM-DAT-007",
+            origin=str(csv_path),
+            cause=f"Could not parse classification results CSV: {exc}",
+        ) from exc
 
 
 def _safe_float(val: Any) -> float | None:
@@ -287,8 +319,17 @@ def compare_runs(
             "Identical redacted configurations.",
         )
 
-    plugins_a = man_a.get("plugins") or {}
-    plugins_b = man_b.get("plugins") or {}
+    raw_plugins_a = man_a.get("plugins")
+    raw_plugins_b = man_b.get("plugins")
+    for origin_dir, raw_p in ((dir_a, raw_plugins_a), (dir_b, raw_plugins_b)):
+        if raw_p is not None and not isinstance(raw_p, dict):
+            raise DataError(
+                code="YAM-DAT-007",
+                origin=str(origin_dir / "manifest.json"),
+                cause=f"Manifest 'plugins' field must be an object, got {type(raw_p).__name__}.",
+            )
+    plugins_a = raw_plugins_a or {}
+    plugins_b = raw_plugins_b or {}
     all_plugins = sorted(set(plugins_a) | set(plugins_b))
     if all_plugins:
         rep.add_section("Configuration & Plugins", "Active Plugins")

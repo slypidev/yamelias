@@ -76,8 +76,9 @@ To run heavy Optuna, embedding, or multi-model searches on Google Colab **withou
    ```bash
    yamelias colab pack pipeline.yml --stage classification --output-dir colab_bundle
    ```
-3. In Google Colab, add a **fine-grained read-only** GitHub PAT for your private repo under **Colab Secrets** (sidebar key icon) named `YAMELIAS_GH_TOKEN` and toggle **Notebook access** on.
-4. Open `colab_bundle/run_classification_colab.ipynb` in Colab (or run it directly through your connected `colab-mcp` session). The notebook mounts Google Drive, clones via an ephemeral `GIT_ASKPASS` helper (`-c credential.helper=`), runs `yamelias run --only classification`, and writes all `.joblib` models, `manifest.json`, wordclouds, and HTML/JSON reports straight to `/content/drive/MyDrive/yamelias/experiments/`.
+3. Upload `colab_bundle/bundle_config.yml` and `colab_bundle/corpus_snapshot.parquet` to your Google Drive folder `MyDrive/yamelias/bundles/classification/` (or to Colab's `/content/`, which the notebook automatically copies into Drive before running).
+4. In Google Colab, add a **fine-grained read-only** GitHub PAT for your private repo under **Colab Secrets** (sidebar key icon) named `YAMELIAS_GH_TOKEN` and toggle **Notebook access** on.
+5. Open `colab_bundle/run_classification_colab.ipynb` in Colab (or run it directly through your connected `colab-mcp` session). The notebook mounts Google Drive, clones via an ephemeral `GIT_ASKPASS` helper (`-c credential.helper=`), runs `yamelias run --only classification`, and writes all `.joblib` models, `manifest.json`, wordclouds, and HTML/JSON reports straight to `/content/drive/MyDrive/yamelias/experiments/`.
 
 > Clear cell outputs before saving notebooks to Google Drive. Never embed tokens in `colab.repo_url`.
 
@@ -256,8 +257,8 @@ colab:
 | `yamelias predict --model <m.joblib> (--text '...' \| --input <file>)` | SHA-256 verified inference with training cleaning & plugin parity (`--no-clean` to opt out). |
 | `yamelias plugins list` | Inspect installed `yamelias.plugins` entry points safely without importing code. |
 | `yamelias colab pack <config.yml> --stage <stage>` | Generate redacted config, Parquet snapshot, and nbformat v4.5 notebook for Colab / `colab-mcp`. |
-| `yamelias-report merge <r1.html> <r2.html> ...` | Merge standalone HTML reports into a sandboxed viewer (`sandbox="allow-scripts"`). |
-| `yamelias-report compare <run_A> <run_B>` | Compare two runs (metric deltas, redacted config diff, input hashes) as HTML + JSON. |
+| `yamelias-report merge <r1.html> <r2.html> ...` *(or `yamelias merge-reports`)* | Merge standalone HTML reports into a sandboxed viewer (`sandbox="allow-scripts"`). |
+| `yamelias-report compare <run_A> <run_B>` *(or `yamelias compare-runs`)* | Compare two runs (metric deltas, redacted config diff, input hashes) as HTML + JSON. |
 
 ---
 

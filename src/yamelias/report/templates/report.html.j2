@@ -560,6 +560,11 @@
         try { localStorage.setItem("yamelias-theme", next); } catch {}
       });
     }
+    window.addEventListener("message", ev => {
+      if (ev.data && ev.data.type === "yamelias-theme" && (ev.data.theme === "dark" || ev.data.theme === "light")) {
+        document.documentElement.setAttribute("data-theme", ev.data.theme);
+      }
+    });
   })();
 
   // Expand / collapse all sections
