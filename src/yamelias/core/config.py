@@ -75,6 +75,15 @@ class RuntimeConfig(BaseModel):
     n_jobs: int = Field(default_factory=_default_n_jobs, ge=1)
     random_state: int = 42
     experiments_dir: str = "experiments"
+    parallel_stages: bool = False
+
+
+class PluginsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: list[str] = Field(default_factory=list)
+    disabled: list[str] = Field(default_factory=list)
+    required: list[str] = Field(default_factory=list)
 
 
 class StorageConfig(BaseModel):
@@ -117,6 +126,7 @@ class DatasetCleaningConfig(BaseModel):
     generate_report: bool = False
     report_max_rows: int = Field(default=2000, ge=10)
     prepare_dataset: bool = True
+    transforms: list[str] | None = None
 
 
 class DatasetVariablesConfig(BaseModel):
@@ -295,6 +305,7 @@ class PipelineConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+    plugins: PluginsConfig = Field(default_factory=PluginsConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     labels: dict[str, str] = Field(default_factory=dict)
     preprocessing: PreprocessingConfig = Field(default_factory=PreprocessingConfig)

@@ -53,6 +53,8 @@ def write_manifest(
     config: PipelineConfig,
     input_hash: str | None = None,
     artifacts: dict[str, str] | None = None,
+    plugins: dict[str, str] | None = None,
+    model_metadata: dict[str, Any] | None = None,
     extra: dict[str, Any] | None = None,
 ) -> Path:
     """Write a redacted reproducibility manifest.json inside ``run_dir``."""
@@ -67,7 +69,10 @@ def write_manifest(
         "input_hash": input_hash,
         "config": redact_config(config),
         "artifacts": artifacts or {},
+        "plugins": plugins or {},
     }
+    if model_metadata:
+        payload["model_metadata"] = model_metadata
     if extra:
         payload["extra"] = extra
     manifest_path = target_dir / "manifest.json"

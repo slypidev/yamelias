@@ -74,5 +74,24 @@ def merge_reports_cmd(report_paths: tuple[str, ...], output_dir: str) -> None:
     click.echo(f"Merged report written to {out_path}")
 
 
+@cli.group("plugins")
+def plugins_group() -> None:
+    """Inspect installed yamelias plugins without executing them."""
+
+
+@plugins_group.command("list")
+def plugins_list_cmd() -> None:
+    """List installed yamelias.plugins entry points safely (no code loaded)."""
+    from yamelias.core.plugins import PluginRegistry
+
+    items = PluginRegistry.discover_available()
+    if not items:
+        click.echo("No external yamelias plugins installed.")
+        return
+    for item in items:
+        dist = item["distribution"] or "unknown"
+        click.echo(f"{dist}:{item['name']} (v{item['version']})")
+
+
 if __name__ == "__main__":
     cli()
