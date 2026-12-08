@@ -1,4 +1,4 @@
-database: # Database data. Must be created before hand. With the schema found on utils/database/database_script.sql
+database: # Database data. Must be created before hand. With the schema found on src/yamelias/core/sql/schema_mysql.sql
   host: ${YAMELIAS_DB_HOST:-localhost}
   port: ${YAMELIAS_DB_PORT:-3306}
   name: ${YAMELIAS_DB_NAME:-yamelias_corpus}

@@ -10,6 +10,7 @@ from yamelias.classification.predict import predict_file, predict_texts, verify_
 from yamelias.core.config import (
     ClassificationConfig,
     CVConfig,
+    DatasetCleaningConfig,
     ModelSpecConfig,
     PipelineConfig,
     RuntimeConfig,
@@ -20,7 +21,13 @@ from yamelias.core.errors import StepExecutionError
 from yamelias.core.manifest import write_manifest
 
 
-def _train_temp_model(run_dir: Path) -> tuple[Path, Path]:
+def _train_temp_model(
+    run_dir: Path,
+    *,
+    model_class: str = "LogisticRegression",
+    model_params: dict | None = None,
+    cleaning_cfg: DatasetCleaningConfig | None = None,
+) -> tuple[Path, Path]:
     rows = []
     for i in range(12):
         rows.append(
@@ -45,10 +52,10 @@ def _train_temp_model(run_dir: Path) -> tuple[Path, Path]:
         search=SearchConfig(method="grid", parameters={"scoring": "f1_macro"}),
         cv=CVConfig(method="stratified_kfold", parameters={"n_splits": 3, "shuffle": True}),
         models={
-            "lr": ModelSpecConfig(
-                name="LogReg",
-                **{"class": "LogisticRegression"},
-                parameters={"clf__C": [1.0], "clf__max_iter": [50]},
+            "m1": ModelSpecConfig(
+                name=model_class,
+                **{"class": model_class},
+                parameters=model_params if model_params is not None else {"clf__C": [1.0], "clf__max_iter": [50]},
             )
         },
         vectorizers={"TfidfVectorizer": VectorizerSpecConfig(parameters={"TfidfVectorizer__max_features": [50]})},
@@ -56,11 +63,14 @@ def _train_temp_model(run_dir: Path) -> tuple[Path, Path]:
     cls_dir = run_dir / "classification"
     res = run_classification(df, cls_cfg, RuntimeConfig(n_jobs=1, random_state=42), output_dir=cls_dir)
     slug, info = next(iter(res.model_artifacts.items()))
+    meta = {"label_classes": res.label_classes}
+    if cleaning_cfg is not None:
+        meta["cleaning_config"] = cleaning_cfg.model_dump(mode="json")
     manifest_path = write_manifest(
         run_dir,
         config=PipelineConfig(),
         artifacts={f"model:{slug}": info["sha256"]},
-        model_metadata={"label_classes": res.label_classes},
+        model_metadata=meta,
     )
     return Path(info["path"]), manifest_path
 
@@ -119,6 +129,42 @@ class TestVerifiedPredict(unittest.TestCase):
                     verify_and_load_model(fake_model)
                 self.assertEqual(ctx.exception.code, "YAM-RUN-006")
                 mock_load.assert_not_called()
+
+    def test_predict_applies_training_cleaning_handles_linear_svc_and_rejects_empty_bad_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            clean_cfg = DatasetCleaningConfig(
+                filter_english=True,
+                clean_links=True,
+                lowercase=True,
+                remove_stopwords=False,
+            )
+            model_path, manifest_path = _train_temp_model(
+                run_dir,
+                model_class="LinearSVC",
+                model_params={"clf__C": [1.0]},
+                cleaning_cfg=clean_cfg,
+            )
+
+            # Blocker 1 + non-predict_proba regression:
+            # Raw messy text is cleaned via manifest's cleaning_config before model.predict,
+            # and LinearSVC (no predict_proba) still emits consistent 'confidence' column (None).
+            preds = predict_texts(
+                [
+                    "BREAKING!! https://t.co/spam DOCTORS confirmed clinical vaccine study!!!",
+                    "SHOCK!! www.hoax.test SECRET alien miracle conspiracy hoax!!!",
+                ],
+                model_path=model_path,
+                manifest_path=manifest_path,
+            )
+            self.assertEqual(preds["predicted_label"].tolist(), ["real", "fake"])
+            self.assertIn("confidence", preds.columns)
+            self.assertTrue(preds["confidence"].isna().all())
+
+            # Empty input must STILL verify model and fail on missing/bad model path
+            with self.assertRaises(StepExecutionError) as ctx:
+                predict_texts([], model_path=run_dir / "does_not_exist.joblib")
+            self.assertEqual(ctx.exception.code, "YAM-RUN-006")
 
 
 if __name__ == "__main__":

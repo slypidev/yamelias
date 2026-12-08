@@ -102,6 +102,15 @@ def preprocess_dataset(
     vars_cfg = entry.variables
     clean_cfg = entry.config
 
+    # Pre-validate custom transform names once up front (catches typos even if work is empty).
+    if clean_cfg.transforms is not None:
+        from yamelias.preprocessing.registry import validate_transform_sequence
+
+        validate_transform_sequence(
+            clean_cfg.transforms,
+            plugin_registry=plugin_registry,  # type: ignore[arg-type]
+        )
+
     title_col = vars_cfg.title_column if (vars_cfg.title_column and vars_cfg.title_column in work.columns) else None
     content_col = vars_cfg.content_text_column
     label_col = vars_cfg.label_column

@@ -66,7 +66,15 @@ class PluginRegistry:
                 origin=spec.name,
                 cause=f"Plugin '{spec.name}' factory must be callable.",
             )
-        self._plugins[(spec.kind, spec.name)] = spec
+        key = (spec.kind, spec.name)
+        if key in self._plugins:
+            raise PluginError(
+                code="YAM-PLG-003",
+                origin=f"{spec.kind}:{spec.name}",
+                cause=f"Duplicate plugin registration for '{spec.kind}:{spec.name}'.",
+                hint="Disable one of the colliding plugins under plugins.disabled or qualify by distribution:name.",
+            )
+        self._plugins[key] = spec
 
     def get(self, kind: str, name: str) -> PluginSpec:
         spec = self._plugins.get((kind, name))
@@ -83,7 +91,7 @@ class PluginRegistry:
         return [spec for (k, _), spec in sorted(self._plugins.items()) if k == kind]
 
     def active_versions(self) -> dict[str, str]:
-        return {spec.name: spec.version for spec in self._plugins.values()}
+        return {f"{spec.kind}:{spec.name}": spec.version for spec in self._plugins.values()}
 
     @staticmethod
     def discover_available(entry_points: Iterable[Any] | None = None) -> list[dict[str, str]]:
@@ -115,10 +123,12 @@ class PluginRegistry:
             else list(importlib.metadata.entry_points(group=PLUGIN_ENTRY_POINT_GROUP))
         )
         loaded: list[PluginSpec] = []
+        loaded_ep_names: set[str] = set()
 
         for ep in eps:
             ep_name = str(ep.name)
             dist_name = _entry_point_dist_name(ep)
+            ep_origin = f"{dist_name}:{ep_name}" if dist_name else ep_name
 
             # Security invariant: disabled overrides enabled; check allowlist BEFORE .load().
             if _matches_selector(ep_name, dist_name, config.disabled):
@@ -126,20 +136,39 @@ class PluginRegistry:
             if not _matches_selector(ep_name, dist_name, config.enabled):
                 continue
 
-            obj = ep.load()
-            spec = obj() if callable(obj) and not isinstance(obj, PluginSpec) else obj
+            try:
+                obj = ep.load()
+                spec = obj() if callable(obj) and not isinstance(obj, PluginSpec) else obj
+            except PluginError:
+                raise
+            except Exception as exc:
+                raise PluginError(
+                    code="YAM-PLG-004",
+                    origin=ep_origin,
+                    cause=f"Failed to load plugin '{ep_origin}': {exc}",
+                    hint="Verify the plugin package dependencies and entry point definition.",
+                ) from exc
+
             if not isinstance(spec, PluginSpec):
                 raise PluginError(
                     code="YAM-PLG-002",
-                    origin=f"{dist_name}:{ep_name}" if dist_name else ep_name,
+                    origin=ep_origin,
                     cause="Entry point did not return a PluginSpec instance.",
                     hint="Return a yamelias.core.plugins.PluginSpec from your plugin entry point.",
                 )
+            if spec.name != ep_name:
+                raise PluginError(
+                    code="YAM-PLG-002",
+                    origin=ep_origin,
+                    cause=f"Plugin self-reported name '{spec.name}' does not match entry point name '{ep_name}'.",
+                )
             self.register(spec)
             loaded.append(spec)
+            loaded_ep_names.add(ep_name)
+            if dist_name:
+                loaded_ep_names.add(f"{dist_name}:{ep_name}")
 
-        loaded_names = {spec.name for spec in self._plugins.values()}
-        missing = [req for req in config.required if req not in loaded_names]
+        missing = [req for req in config.required if req not in loaded_ep_names]
         if missing:
             raise PluginError(
                 code="YAM-PLG-001",

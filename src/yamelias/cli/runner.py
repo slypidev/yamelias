@@ -171,8 +171,14 @@ def run_pipeline(
 
     input_hash = sha256_dataframe(corpus_df) if corpus_df is not None else None
 
-    # Stages 2 & 3: Topic Modeling and Classification (optionally concurrent with bounded CPU budget)
-    if run_topic and run_cls and cfg.runtime.parallel_stages and corpus_df is not None:
+    # Stages 2 & 3: Topic Modeling and Classification (concurrent only when n_jobs >= 2)
+    if (
+        run_topic
+        and run_cls
+        and cfg.runtime.parallel_stages
+        and cfg.runtime.n_jobs >= 2
+        and corpus_df is not None
+    ):
         per_stage_runtime = cfg.runtime.model_copy(
             update={"n_jobs": max(1, cfg.runtime.n_jobs // 2)}
         )
@@ -210,6 +216,9 @@ def run_pipeline(
             artifacts_map.update(cls_out["artifacts"])
             summary["model_paths"].update(cls_out["model_paths"])
             model_metadata["label_classes"] = cls_out["label_classes"]
+
+    if cfg.preprocessing.datasets:
+        model_metadata["cleaning_config"] = cfg.preprocessing.datasets[0].config.model_dump(mode="json")
 
     manifest_path = write_manifest(
         run_dir,

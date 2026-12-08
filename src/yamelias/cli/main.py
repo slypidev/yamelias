@@ -82,13 +82,14 @@ def merge_reports_cmd(report_paths: tuple[str, ...], output_dir: str) -> None:
 
 
 @cli.command("predict")
-@click.option("--model", "model_path", required=True, type=click.Path(exists=False), help="Path to trained .joblib model.")
-@click.option("--manifest", "manifest_path", default=None, type=click.Path(exists=False), help="Path to run manifest.json.")
+@click.option("--model", "model_path", required=True, type=click.Path(exists=False), help="Path to trained .joblib model (must match trusted manifest SHA-256).")
+@click.option("--manifest", "manifest_path", default=None, type=click.Path(exists=False), help="Path to trusted run manifest.json for SHA-256 integrity verification.")
 @click.option("--text", "texts", multiple=True, help="One or more texts to classify inline.")
 @click.option("--input", "input_path", default=None, type=click.Path(exists=False), help="Input CSV/JSON/Parquet/Excel file.")
 @click.option("--text-column", default="content", show_default=True)
 @click.option("--title-column", default=None)
 @click.option("--output", "output_path", default=None, type=click.Path(exists=False), help="Optional output file path.")
+@click.option("--no-clean", is_flag=True, help="Skip applying the training run's text cleaning config.")
 def predict_cmd(
     model_path: str,
     manifest_path: str | None,
@@ -97,16 +98,30 @@ def predict_cmd(
     text_column: str,
     title_column: str | None,
     output_path: str | None,
+    no_clean: bool,
 ) -> None:
-    """Run SHA-256-verified inference with a trained yamelias model."""
+    """Run integrity-verified inference (applies training cleaning config by default)."""
+    from pathlib import Path
     from yamelias.classification.predict import predict_file, predict_texts
 
     if not texts and not input_path:
         click.echo("Provide either --text '...' or --input <file>.", err=True)
         sys.exit(1)
+    if texts and input_path:
+        click.echo("Pass either --text or --input, not both.", err=True)
+        sys.exit(1)
     try:
         if texts:
-            df = predict_texts(list(texts), model_path=model_path, manifest_path=manifest_path)
+            df = predict_texts(
+                list(texts),
+                model_path=model_path,
+                manifest_path=manifest_path,
+                apply_cleaning=not no_clean,
+            )
+            if output_path:
+                out = Path(output_path)
+                out.parent.mkdir(parents=True, exist_ok=True)
+                df.to_csv(out, index=False, encoding="utf-8")
             click.echo(df.to_json(orient="records", force_ascii=False))
         else:
             assert input_path is not None
@@ -117,6 +132,7 @@ def predict_cmd(
                 title_column=title_column,
                 manifest_path=manifest_path,
                 output_path=output_path,
+                apply_cleaning=not no_clean,
             )
             click.echo(f"Predicted {len(df)} rows." + (f" Saved to {output_path}" if output_path else ""))
     except YameliasError as exc:

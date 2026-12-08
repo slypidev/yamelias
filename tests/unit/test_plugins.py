@@ -55,7 +55,7 @@ class TestPluginRegistry(unittest.TestCase):
         self.assertEqual(len(loaded), 1)
         spec = registry.get("preprocessor", "custom_clean")
         self.assertEqual(spec.factory("foo baz"), "bar baz")
-        self.assertEqual(registry.active_versions(), {"custom_clean": "0.3.0"})
+        self.assertEqual(registry.active_versions(), {"preprocessor:custom_clean": "0.3.0"})
 
     def test_disabled_overrides_enabled_and_required_missing_raises(self):
         good_ep = _FakeEntryPoint(
@@ -93,6 +93,41 @@ class TestPluginRegistry(unittest.TestCase):
             )
             data = json.loads(mpath.read_text(encoding="utf-8"))
             self.assertEqual(data["plugins"], {"custom_clean": "0.3.0"})
+
+    def test_duplicate_plugin_collision_and_load_error_wrapped(self):
+        ep1 = _FakeEntryPoint(
+            "dup_clean",
+            "pkg-1",
+            lambda: PluginSpec(name="dup_clean", kind="preprocessor", factory=lambda x: x),
+        )
+        ep2 = _FakeEntryPoint(
+            "dup_clean",
+            "pkg-2",
+            lambda: PluginSpec(name="dup_clean", kind="preprocessor", factory=lambda x: x),
+        )
+        reg = PluginRegistry()
+        with self.assertRaises(PluginError) as ctx:
+            reg.load_from_entry_points(PluginsConfig(enabled=["dup_clean"]), entry_points=[ep1, ep2])
+        self.assertEqual(ctx.exception.code, "YAM-PLG-003")
+
+        def _broken_import():
+            raise ImportError("missing optional dep")
+
+        broken_ep = _FakeEntryPoint("broken_p", "pkg-3", _broken_import)
+        reg2 = PluginRegistry()
+        with self.assertRaises(PluginError) as ctx2:
+            reg2.load_from_entry_points(PluginsConfig(enabled=["pkg-3:broken_p"]), entry_points=[broken_ep])
+        self.assertEqual(ctx2.exception.code, "YAM-PLG-004")
+
+        spoof_ep = _FakeEntryPoint(
+            "innocent",
+            "pkg-4",
+            lambda: PluginSpec(name="spoofed_target", kind="preprocessor", factory=lambda x: x),
+        )
+        reg3 = PluginRegistry()
+        with self.assertRaises(PluginError) as ctx3:
+            reg3.load_from_entry_points(PluginsConfig(enabled=["pkg-4:innocent"]), entry_points=[spoof_ep])
+        self.assertEqual(ctx3.exception.code, "YAM-PLG-002")
 
 
 if __name__ == "__main__":

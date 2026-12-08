@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Callable, Iterable
 
 from yamelias.core.config import DatasetCleaningConfig
-from yamelias.core.errors import ConfigError
+from yamelias.core.errors import ConfigError, PluginError
 from yamelias.core.plugins import PluginRegistry
 from yamelias.preprocessing import transforms as tx
 
@@ -101,7 +101,19 @@ def resolve_transform(
         plugin_specs = {spec.name: spec for spec in plugin_registry.list_by_kind("preprocessor")}
         if name in plugin_specs:
             fn = plugin_specs[name].factory
-            return lambda text, _ctx, _fn=fn: str(_fn(text))
+
+            def _wrapped_plugin(text: str, _ctx: TransformContext, _fn=fn, _name=name) -> str:
+                try:
+                    res = _fn(text)
+                except Exception as exc:
+                    raise PluginError(
+                        code="YAM-PLG-005",
+                        origin=f"preprocessor:{_name}",
+                        cause=f"Preprocessor plugin '{_name}' raised an error: {exc}",
+                    ) from exc
+                return "" if res is None else str(res)
+
+            return _wrapped_plugin
 
     available = list_builtin_transforms()
     if plugin_registry is not None:
@@ -114,6 +126,15 @@ def resolve_transform(
     )
 
 
+def validate_transform_sequence(
+    transform_names: list[str],
+    *,
+    plugin_registry: PluginRegistry | None = None,
+) -> list[TransformFn]:
+    """Resolve and validate all transform names up front before iterating rows."""
+    return [resolve_transform(name, plugin_registry=plugin_registry) for name in transform_names]
+
+
 def apply_transform_sequence(
     text: str,
     transform_names: list[str],
@@ -122,9 +143,9 @@ def apply_transform_sequence(
     plugin_registry: PluginRegistry | None = None,
 ) -> str:
     """Execute an ordered sequence of registered/plugin transforms, short-circuiting on empty."""
+    resolved = validate_transform_sequence(transform_names, plugin_registry=plugin_registry)
     value = text
-    for name in transform_names:
-        fn = resolve_transform(name, plugin_registry=plugin_registry)
+    for fn in resolved:
         value = fn(value, ctx)
         if not value:
             return ""

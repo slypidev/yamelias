@@ -11,7 +11,7 @@ from yamelias.core.config import (
     DatasetVariablesConfig,
     PreprocessingConfig,
 )
-from yamelias.core.errors import ConfigError, DataError
+from yamelias.core.errors import ConfigError, DataError, PluginError
 from yamelias.core.plugins import PluginRegistry, PluginSpec
 from yamelias.preprocessing.io import read_input_file
 from yamelias.preprocessing.pipeline import (
@@ -288,6 +288,36 @@ class TestPreprocessingOverhaul(unittest.TestCase):
         with self.assertRaises(ConfigError) as ctx:
             clean_text_pipeline("hello", bad_cfg, plugin_registry=registry)
         self.assertEqual(ctx.exception.code, "YAM-CFG-010")
+
+        # Plugin returning None becomes empty string (never literal "None"); raising plugin wraps as YAM-PLG-005
+        registry.register(
+            PluginSpec(name="returns_none", kind="preprocessor", factory=lambda _t: None)
+        )
+        registry.register(
+            PluginSpec(name="explodes", kind="preprocessor", factory=lambda _t: 1 / 0)
+        )
+        none_out = clean_text_pipeline(
+            "hello", DatasetCleaningConfig(transforms=["returns_none"]), plugin_registry=registry
+        )
+        self.assertEqual(none_out, "")
+        with self.assertRaises(PluginError) as pctx:
+            clean_text_pipeline(
+                "hello", DatasetCleaningConfig(transforms=["explodes"]), plugin_registry=registry
+            )
+        self.assertEqual(pctx.exception.code, "YAM-PLG-005")
+
+        # Unknown transform caught up front even on empty DataFrame
+        empty_df = pd.DataFrame({"title": [], "content_text": [], "class": []})
+        empty_entry = DatasetEntryConfig(
+            file="empty.csv",
+            config=DatasetCleaningConfig(transforms=["nonexistent_step"]),
+            variables=DatasetVariablesConfig(
+                title_column="title", content_text_column="content_text", label_column="class"
+            ),
+        )
+        with self.assertRaises(ConfigError) as ectx:
+            preprocess_dataset(empty_df, empty_entry, detect_language=False)
+        self.assertEqual(ectx.exception.code, "YAM-CFG-010")
 
 
 if __name__ == "__main__":
