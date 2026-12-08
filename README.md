@@ -22,7 +22,7 @@ Configure database credentials via environment variables (see `.env.example`) ra
 ## Usage
 To use the program, fill in a YAML configuration file as follows:
 ```yaml
-database: # Database settings. Schema is defined in utils/database/database_script.sql
+database: # Database settings. Schema is defined in src/yamelias/core/sql/schema_mysql.sql
   host: ${YAMELIAS_DB_HOST:-localhost}
   port: ${YAMELIAS_DB_PORT:-3306}
   name: ${YAMELIAS_DB_NAME:-yamelias_corpus}

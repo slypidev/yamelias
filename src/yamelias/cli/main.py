@@ -43,12 +43,19 @@ def validate_cmd(config_path: str, check_files: bool) -> None:
 
 @cli.command("run")
 @click.argument("config_path", type=click.Path(exists=False))
-def run_cmd(config_path: str) -> None:
-    """Validate and execute all enabled pipeline stages."""
+@click.option(
+    "--only",
+    "only_stage",
+    type=click.Choice(["preprocessing", "topic_modeling", "classification"]),
+    default=None,
+    help="Run only a single pipeline stage.",
+)
+def run_cmd(config_path: str, only_stage: str | None) -> None:
+    """Validate and execute all enabled pipeline stages (or one stage with --only)."""
     from yamelias.cli.runner import run_pipeline
 
     try:
-        result = run_pipeline(config_path)
+        result = run_pipeline(config_path, only_stage=only_stage)  # type: ignore[arg-type]
     except YameliasError as exc:
         click.echo(str(exc), err=True)
         sys.exit(1)

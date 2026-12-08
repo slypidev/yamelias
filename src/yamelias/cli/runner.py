@@ -1,43 +1,138 @@
-"""End-to-end pipeline orchestrator with lazy stage imports and manifest recording."""
+"""End-to-end and single-stage pipeline orchestrator with lazy imports and bounded concurrency."""
 
 from __future__ import annotations
 
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from yamelias.core.config import load_and_validate_config
+import pandas as pd
+
+from yamelias.core.config import PipelineConfig, RuntimeConfig, load_and_validate_config
 from yamelias.core.manifest import sha256_dataframe, write_manifest
+from yamelias.core.plugins import PluginRegistry
 from yamelias.core.storage import StorageAdapter
 from yamelias.report.engine import ReportEngine
+
+StageName = Literal["preprocessing", "topic_modeling", "classification"]
+
+
+def _execute_topic_stage(
+    corpus_df: pd.DataFrame,
+    cfg: PipelineConfig,
+    runtime: RuntimeConfig,
+    run_dir: Path,
+    *,
+    use_spacy_topic: bool,
+) -> dict[str, Any]:
+    from yamelias.topic.pipeline import run_topic_modeling
+
+    topic_dir = run_dir / "topic_modeling"
+    topic_dir.mkdir(parents=True, exist_ok=True)
+    topic_summaries = run_topic_modeling(
+        corpus_df.copy(),
+        cfg.topic_modeling,
+        runtime,
+        use_spacy=use_spacy_topic,
+        render_pyldavis=True,
+    )
+    rep = ReportEngine(title="Topic Modeling Report", output_dir=topic_dir)
+    for item in topic_summaries:
+        rep.add_label(item.label, hide_label_badge=False)
+        rep.add_section(item.label, "Best LDA Summary")
+        rep.add_text(
+            item.label,
+            "Best LDA Summary",
+            f"Best K={item.best_num_topics} | Coherence={item.best_coherence:.4f} | "
+            f"Log-Perplexity={item.best_log_perplexity:.4f} (Perplexity={item.best_perplexity:.2f})",
+        )
+        if item.pyldavis_html:
+            rep.add_html(
+                item.label,
+                "Best LDA Summary",
+                item.pyldavis_html,
+                use_iframe=True,
+                title=f"pyLDAvis - {item.label}",
+            )
+    html_p, _ = rep.render()
+    return {"report": str(html_p)}
+
+
+def _execute_classification_stage(
+    corpus_df: pd.DataFrame,
+    cfg: PipelineConfig,
+    runtime: RuntimeConfig,
+    run_dir: Path,
+) -> dict[str, Any]:
+    from yamelias.classification.pipeline import run_classification
+
+    cls_dir = run_dir / "classification"
+    cls_dir.mkdir(parents=True, exist_ok=True)
+    cls_result = run_classification(
+        corpus_df.copy(),
+        cfg.classification,
+        runtime,
+        output_dir=cls_dir,
+    )
+    artifacts = {f"model:{slug}": info["sha256"] for slug, info in cls_result.model_artifacts.items()}
+
+    rep = ReportEngine(title="Classification Report", output_dir=cls_dir)
+    rep.add_label("Model Comparison", hide_label_badge=True)
+    rep.add_section("Model Comparison", "Metrics Table")
+    rep.add_df_as_table("Model Comparison", "Metrics Table", cls_result.results_df)
+    if not cls_result.failures_df.empty:
+        rep.add_section("Model Comparison", "Misclassified Examples")
+        rep.add_df_as_table("Model Comparison", "Misclassified Examples", cls_result.failures_df)
+    html_p, _ = rep.render()
+    return {
+        "report": str(html_p),
+        "artifacts": artifacts,
+        "label_classes": cls_result.label_classes,
+        "model_paths": {slug: info["path"] for slug, info in cls_result.model_artifacts.items()},
+    }
 
 
 def run_pipeline(
     config_path: str | Path,
     *,
+    only_stage: StageName | None = None,
     detect_language: bool = True,
     use_spacy_topic: bool = True,
+    plugin_registry: PluginRegistry | None = None,
 ) -> dict[str, Any]:
-    """Validate and execute all enabled stages in ``config_path``."""
-    cfg = load_and_validate_config(config_path, check_files=True)
-    storage = StorageAdapter(cfg.storage)
+    """Validate and execute enabled stages (or a single ``only_stage``) in ``config_path``."""
+    cfg = load_and_validate_config(
+        config_path,
+        check_files=(only_stage in (None, "preprocessing")),
+    )
+    registry = plugin_registry if plugin_registry is not None else PluginRegistry()
+    if plugin_registry is None:
+        registry.load_from_entry_points(cfg.plugins)
 
+    storage = StorageAdapter(cfg.storage)
     run_id = f"run_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}_{uuid.uuid4().hex[:6]}"
     run_dir = Path(cfg.runtime.experiments_dir) / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
+
+    run_prep = cfg.preprocessing.enabled if only_stage is None else (only_stage == "preprocessing")
+    run_topic = cfg.topic_modeling.enabled if only_stage is None else (only_stage == "topic_modeling")
+    run_cls = cfg.classification.enabled if only_stage is None else (only_stage == "classification")
 
     summary: dict[str, Any] = {
         "run_id": run_id,
         "run_dir": str(run_dir),
         "corpus_rows": 0,
         "reports": [],
+        "model_paths": {},
     }
     artifacts_map: dict[str, str] = {}
-    corpus_df = None
+    model_metadata: dict[str, Any] = {}
+    corpus_df: pd.DataFrame | None = None
 
-    # Stage 1: Preprocessing (lazy import)
-    if cfg.preprocessing.enabled:
+    # Stage 1: Preprocessing
+    if run_prep:
         from yamelias.preprocessing.pipeline import run_preprocessing
 
         prep_dir = run_dir / "preprocessing"
@@ -47,6 +142,7 @@ def run_pipeline(
             cfg.preprocessing,
             detect_language=detect_language,
             random_state=cfg.runtime.random_state,
+            plugin_registry=registry,
         )
         storage.write(corpus_df)
         summary["corpus_rows"] = len(corpus_df)
@@ -69,77 +165,59 @@ def run_pipeline(
             html_p, _ = rep.render()
             summary["reports"].append(str(html_p))
 
-    # Load corpus from storage if needed by downstream enabled stages
-    if (cfg.topic_modeling.enabled or cfg.classification.enabled) and corpus_df is None:
+    if (run_topic or run_cls) and corpus_df is None:
         corpus_df = storage.read()
         summary["corpus_rows"] = len(corpus_df)
 
     input_hash = sha256_dataframe(corpus_df) if corpus_df is not None else None
 
-    # Stage 2: Topic Modeling (lazy import)
-    if cfg.topic_modeling.enabled and corpus_df is not None:
-        from yamelias.topic.pipeline import run_topic_modeling
-
-        topic_dir = run_dir / "topic_modeling"
-        topic_dir.mkdir(parents=True, exist_ok=True)
-        topic_summaries = run_topic_modeling(
-            corpus_df,
-            cfg.topic_modeling,
-            cfg.runtime,
-            use_spacy=use_spacy_topic,
-            render_pyldavis=True,
+    # Stages 2 & 3: Topic Modeling and Classification (optionally concurrent with bounded CPU budget)
+    if run_topic and run_cls and cfg.runtime.parallel_stages and corpus_df is not None:
+        per_stage_runtime = cfg.runtime.model_copy(
+            update={"n_jobs": max(1, cfg.runtime.n_jobs // 2)}
         )
-        rep = ReportEngine(title="Topic Modeling Report", output_dir=topic_dir)
-        for item in topic_summaries:
-            rep.add_label(item.label, hide_label_badge=False)
-            rep.add_section(item.label, "Best LDA Summary")
-            rep.add_text(
-                item.label,
-                "Best LDA Summary",
-                f"Best K={item.best_num_topics} | Coherence={item.best_coherence:.4f} | "
-                f"Log-Perplexity={item.best_log_perplexity:.4f} (Perplexity={item.best_perplexity:.2f})",
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            topic_fut = pool.submit(
+                _execute_topic_stage,
+                corpus_df,
+                cfg,
+                per_stage_runtime,
+                run_dir,
+                use_spacy_topic=use_spacy_topic,
             )
-            if item.pyldavis_html:
-                rep.add_html(
-                    item.label,
-                    "Best LDA Summary",
-                    item.pyldavis_html,
-                    use_iframe=True,
-                    title=f"pyLDAvis - {item.label}",
-                )
-        html_p, _ = rep.render()
-        summary["reports"].append(str(html_p))
-
-    # Stage 3: Classification (lazy import)
-    if cfg.classification.enabled and corpus_df is not None:
-        from yamelias.classification.pipeline import run_classification
-
-        cls_dir = run_dir / "classification"
-        cls_dir.mkdir(parents=True, exist_ok=True)
-        cls_result = run_classification(
-            corpus_df,
-            cfg.classification,
-            cfg.runtime,
-            output_dir=cls_dir,
-        )
-        for slug, info in cls_result.model_artifacts.items():
-            artifacts_map[f"model:{slug}"] = info["sha256"]
-
-        rep = ReportEngine(title="Classification Report", output_dir=cls_dir)
-        rep.add_label("Model Comparison", hide_label_badge=True)
-        rep.add_section("Model Comparison", "Metrics Table")
-        rep.add_df_as_table("Model Comparison", "Metrics Table", cls_result.results_df)
-        if not cls_result.failures_df.empty:
-            rep.add_section("Model Comparison", "Misclassified Examples")
-            rep.add_df_as_table("Model Comparison", "Misclassified Examples", cls_result.failures_df)
-        html_p, _ = rep.render()
-        summary["reports"].append(str(html_p))
+            cls_fut = pool.submit(
+                _execute_classification_stage,
+                corpus_df,
+                cfg,
+                per_stage_runtime,
+                run_dir,
+            )
+            topic_out = topic_fut.result()
+            cls_out = cls_fut.result()
+        summary["reports"].extend([topic_out["report"], cls_out["report"]])
+        artifacts_map.update(cls_out["artifacts"])
+        summary["model_paths"].update(cls_out["model_paths"])
+        model_metadata["label_classes"] = cls_out["label_classes"]
+    else:
+        if run_topic and corpus_df is not None:
+            topic_out = _execute_topic_stage(
+                corpus_df, cfg, cfg.runtime, run_dir, use_spacy_topic=use_spacy_topic
+            )
+            summary["reports"].append(topic_out["report"])
+        if run_cls and corpus_df is not None:
+            cls_out = _execute_classification_stage(corpus_df, cfg, cfg.runtime, run_dir)
+            summary["reports"].append(cls_out["report"])
+            artifacts_map.update(cls_out["artifacts"])
+            summary["model_paths"].update(cls_out["model_paths"])
+            model_metadata["label_classes"] = cls_out["label_classes"]
 
     manifest_path = write_manifest(
         run_dir,
         config=cfg,
         input_hash=input_hash,
         artifacts=artifacts_map,
+        plugins=registry.active_versions(),
+        model_metadata=model_metadata or None,
     )
     summary["manifest"] = str(manifest_path)
     return summary

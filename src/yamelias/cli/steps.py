@@ -1,0 +1,58 @@
+"""Standalone per-step CLI entry points (yamelias-preprocess, -topic, -classify, -report)."""
+
+from __future__ import annotations
+
+import sys
+
+import click
+
+from yamelias.cli.runner import StageName, run_pipeline
+from yamelias.core.errors import YameliasError
+
+
+def _run_single_stage(config_path: str, stage: StageName) -> None:
+    try:
+        result = run_pipeline(config_path, only_stage=stage)
+    except YameliasError as exc:
+        click.echo(str(exc), err=True)
+        sys.exit(1)
+    click.echo(
+        f"[{stage}] Completed {result['run_id']} ({result['corpus_rows']} corpus rows). "
+        f"Manifest: {result['manifest']}"
+    )
+
+
+@click.command("yamelias-preprocess")
+@click.argument("config_path", type=click.Path(exists=False))
+def preprocess_cli(config_path: str) -> None:
+    """Run ONLY the preprocessing stage for CONFIG_PATH."""
+    _run_single_stage(config_path, "preprocessing")
+
+
+@click.command("yamelias-topic")
+@click.argument("config_path", type=click.Path(exists=False))
+def topic_cli(config_path: str) -> None:
+    """Run ONLY the topic modeling stage for CONFIG_PATH."""
+    _run_single_stage(config_path, "topic_modeling")
+
+
+@click.command("yamelias-classify")
+@click.argument("config_path", type=click.Path(exists=False))
+def classify_cli(config_path: str) -> None:
+    """Run ONLY the classification stage for CONFIG_PATH."""
+    _run_single_stage(config_path, "classification")
+
+
+@click.command("yamelias-report")
+@click.argument("report_paths", nargs=-1, required=True)
+@click.option("--output-dir", default="merged_reports", show_default=True)
+def report_cli(report_paths: tuple[str, ...], output_dir: str) -> None:
+    """Merge standalone HTML reports into a sandboxed unified viewer."""
+    from yamelias.report.engine import merge_reports
+
+    try:
+        out_path = merge_reports(list(report_paths), output_dir=output_dir)
+    except YameliasError as exc:
+        click.echo(str(exc), err=True)
+        sys.exit(1)
+    click.echo(f"Merged report written to {out_path}")
