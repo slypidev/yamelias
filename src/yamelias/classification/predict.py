@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import io
 import json
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -20,9 +21,10 @@ import numpy as np
 import pandas as pd
 
 from yamelias.core.config import DatasetCleaningConfig
-from yamelias.core.errors import DataError, StepExecutionError
-from yamelias.core.splitting import compose_text_series
+from yamelias.core.errors import DataError, PluginError, StepExecutionError
+from yamelias.core.plugins import PluginRegistry
 from yamelias.preprocessing.io import read_input_file
+from yamelias.preprocessing.registry import list_builtin_transforms
 from yamelias.preprocessing.transforms import clean_text_pipeline
 
 
@@ -57,12 +59,68 @@ def _extract_cleaning_config(manifest: dict[str, Any]) -> DatasetCleaningConfig 
     return None
 
 
-def verify_and_load_model(
+def _extract_cleaning_extras(manifest: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Extract persisted ``extra_stopwords`` and required preprocessor plugin names."""
+    meta = manifest.get("model_metadata") or {}
+    extra_sw = [str(w) for w in (meta.get("extra_stopwords") or [])]
+    if not extra_sw:
+        cfg = manifest.get("config") or {}
+        datasets = (cfg.get("preprocessing") or {}).get("datasets") or []
+        if datasets and isinstance(datasets[0], dict):
+            vars_cfg = datasets[0].get("variables") or {}
+            extra_sw = [str(w) for w in (vars_cfg.get("stopwords") or [])]
+
+    req_plugins = [str(p) for p in (meta.get("preprocessor_plugins") or [])]
+    return extra_sw, req_plugins
+
+
+def _check_required_preprocessor_plugins(
+    cleaning_cfg: DatasetCleaningConfig | None,
+    required_plugins: list[str],
+    plugin_registry: PluginRegistry | None,
+) -> None:
+    if cleaning_cfg is None:
+        return
+    builtins = set(list_builtin_transforms())
+    custom_in_transforms = [
+        name for name in (cleaning_cfg.transforms or []) if name not in builtins
+    ]
+    needed = sorted(set(custom_in_transforms) | set(required_plugins))
+    if not needed:
+        return
+    if plugin_registry is None:
+        raise PluginError(
+            code="YAM-PLG-006",
+            origin="predict",
+            cause=f"Training run used preprocessor plugin(s) {needed}, but no plugin_registry was supplied.",
+            hint="Pass a PluginRegistry with the required preprocessor plugins or --no-clean if inputs are pre-cleaned.",
+        )
+    available = {spec.name for spec in plugin_registry.list_by_kind("preprocessor")}
+    missing = [name for name in needed if name not in available]
+    if missing:
+        raise PluginError(
+            code="YAM-PLG-006",
+            origin="predict",
+            cause=f"Missing required preprocessor plugin(s) for inference cleaning parity: {missing}.",
+            hint="Enable these plugins in your PluginRegistry or pass --no-clean for pre-cleaned inputs.",
+        )
+
+
+@dataclass(frozen=True)
+class VerifiedModelBundle:
+    model: Any
+    label_classes: list[str]
+    cleaning_config: DatasetCleaningConfig | None = None
+    extra_stopwords: list[str] = field(default_factory=list)
+    required_plugins: list[str] = field(default_factory=list)
+
+
+def load_verified_model_bundle(
     model_path: str | Path,
     *,
     manifest_path: str | Path | None = None,
-) -> tuple[Any, list[str], DatasetCleaningConfig | None]:
-    """Read ``.joblib`` bytes once, verify SHA-256 against ``manifest.json``, then load from memory."""
+) -> VerifiedModelBundle:
+    """Read ``.joblib`` bytes once, verify SHA-256 against ``manifest.json``, and return bundle."""
     m_path = Path(model_path)
     if not m_path.is_file():
         raise StepExecutionError(
@@ -114,7 +172,24 @@ def verify_and_load_model(
     meta = manifest.get("model_metadata") or {}
     label_classes = [str(c) for c in (meta.get("label_classes") or [])]
     cleaning_cfg = _extract_cleaning_config(manifest)
-    return model, label_classes, cleaning_cfg
+    extra_stopwords, required_plugins = _extract_cleaning_extras(manifest)
+    return VerifiedModelBundle(
+        model=model,
+        label_classes=label_classes,
+        cleaning_config=cleaning_cfg,
+        extra_stopwords=extra_stopwords,
+        required_plugins=required_plugins,
+    )
+
+
+def verify_and_load_model(
+    model_path: str | Path,
+    *,
+    manifest_path: str | Path | None = None,
+) -> tuple[Any, list[str], DatasetCleaningConfig | None]:
+    """Read ``.joblib`` bytes once, verify SHA-256 against ``manifest.json``, then load from memory."""
+    bundle = load_verified_model_bundle(model_path, manifest_path=manifest_path)
+    return bundle.model, bundle.label_classes, bundle.cleaning_config
 
 
 def _decode_predictions(raw_preds: np.ndarray, label_classes: list[str]) -> list[str]:
@@ -129,30 +204,14 @@ def _decode_predictions(raw_preds: np.ndarray, label_classes: list[str]) -> list
     return decoded
 
 
-def predict_texts(
-    texts: Sequence[str],
+def _predict_prepared_series(
+    raw_list: list[str],
+    prepared_list: list[str],
     *,
-    model_path: str | Path,
-    manifest_path: str | Path | None = None,
-    apply_cleaning: bool = True,
+    model: Any,
+    label_classes: list[str],
 ) -> pd.DataFrame:
-    """Verify model integrity, apply training cleaning config, and predict labels."""
-    # Always verify & load model BEFORE checking empty input so bad paths never report false success.
-    model, label_classes, cleaning_cfg = verify_and_load_model(
-        model_path, manifest_path=manifest_path
-    )
-    if not texts:
-        return pd.DataFrame(columns=["text", "predicted_label", "confidence"])
-
-    raw_list = [str(t) for t in texts]
-    if apply_cleaning and cleaning_cfg is not None:
-        prepared = [
-            clean_text_pipeline(t, cleaning_cfg, detect_language=False) for t in raw_list
-        ]
-    else:
-        prepared = raw_list
-
-    series = pd.Series(prepared)
+    series = pd.Series(prepared_list)
     raw_preds = np.asarray(model.predict(series))
     decoded = _decode_predictions(raw_preds, label_classes)
 
@@ -173,6 +232,44 @@ def predict_texts(
     return pd.DataFrame(out)
 
 
+def predict_texts(
+    texts: Sequence[str],
+    *,
+    model_path: str | Path,
+    manifest_path: str | Path | None = None,
+    apply_cleaning: bool = True,
+    plugin_registry: PluginRegistry | None = None,
+) -> pd.DataFrame:
+    """Verify model integrity, apply training cleaning config, and predict labels."""
+    # Always verify & load model BEFORE checking empty input so bad paths never report false success.
+    bundle = load_verified_model_bundle(model_path, manifest_path=manifest_path)
+    if apply_cleaning:
+        _check_required_preprocessor_plugins(
+            bundle.cleaning_config, bundle.required_plugins, plugin_registry
+        )
+    if not texts:
+        return pd.DataFrame(columns=["text", "predicted_label", "confidence"])
+
+    raw_list = [str(t) for t in texts]
+    if apply_cleaning and bundle.cleaning_config is not None:
+        prepared = [
+            clean_text_pipeline(
+                t,
+                bundle.cleaning_config,
+                extra_stopwords=bundle.extra_stopwords,
+                detect_language=False,
+                plugin_registry=plugin_registry,
+            )
+            for t in raw_list
+        ]
+    else:
+        prepared = raw_list
+
+    return _predict_prepared_series(
+        raw_list, prepared, model=bundle.model, label_classes=bundle.label_classes
+    )
+
+
 def predict_file(
     input_path: str | Path,
     *,
@@ -182,6 +279,7 @@ def predict_file(
     manifest_path: str | Path | None = None,
     output_path: str | Path | None = None,
     apply_cleaning: bool = True,
+    plugin_registry: PluginRegistry | None = None,
 ) -> pd.DataFrame:
     """Run verified inference on a CSV/Excel/JSON/Parquet dataset and optionally save predictions."""
     df = read_input_file(input_path)
@@ -193,17 +291,62 @@ def predict_file(
             hint=f"Available columns: {list(df.columns)}.",
         )
 
-    texts = compose_text_series(df, title_column=title_column, content_column=text_column).tolist()
-    preds_df = predict_texts(
-        texts,
-        model_path=model_path,
-        manifest_path=manifest_path,
-        apply_cleaning=apply_cleaning,
-    )
+    bundle = load_verified_model_bundle(model_path, manifest_path=manifest_path)
+    if apply_cleaning:
+        _check_required_preprocessor_plugins(
+            bundle.cleaning_config, bundle.required_plugins, plugin_registry
+        )
+
     result = df.reset_index(drop=True).copy()
-    for col in preds_df.columns:
-        if col != "text":
-            result[col] = preds_df[col]
+    if result.empty:
+        for col in ("predicted_label", "confidence"):
+            result[col] = pd.Series(dtype=object)
+    else:
+        raw_content = result[text_column].fillna("").astype(str).tolist()
+        has_title = bool(title_column and title_column in result.columns)
+        raw_title = result[title_column].fillna("").astype(str).tolist() if has_title else None
+
+        if apply_cleaning and bundle.cleaning_config is not None:
+            # Clean title and content separately (matching training preprocessing/pipeline.py).
+            clean_content = [
+                clean_text_pipeline(
+                    c,
+                    bundle.cleaning_config,
+                    extra_stopwords=bundle.extra_stopwords,
+                    detect_language=False,
+                    plugin_registry=plugin_registry,
+                )
+                for c in raw_content
+            ]
+            if raw_title is not None:
+                clean_title = [
+                    clean_text_pipeline(
+                        t,
+                        bundle.cleaning_config,
+                        extra_stopwords=bundle.extra_stopwords,
+                        detect_language=False,
+                        plugin_registry=plugin_registry,
+                    )
+                    for t in raw_title
+                ]
+                prepared = [f"{t} {c}".strip() for t, c in zip(clean_title, clean_content)]
+                raw_combined = [f"{t} {c}".strip() for t, c in zip(raw_title, raw_content)]
+            else:
+                prepared = clean_content
+                raw_combined = raw_content
+        else:
+            if raw_title is not None:
+                raw_combined = [f"{t} {c}".strip() for t, c in zip(raw_title, raw_content)]
+            else:
+                raw_combined = raw_content
+            prepared = raw_combined
+
+        preds_df = _predict_prepared_series(
+            raw_combined, prepared, model=bundle.model, label_classes=bundle.label_classes
+        )
+        for col in preds_df.columns:
+            if col != "text":
+                result[col] = preds_df[col]
 
     if output_path is not None:
         out = Path(output_path)

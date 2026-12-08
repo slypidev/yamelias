@@ -12,6 +12,7 @@ import joblib
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.dummy import DummyClassifier
 from sklearn.ensemble import (
     AdaBoostClassifier,
@@ -40,6 +41,8 @@ from sklearn.pipeline import Pipeline
 from sklearn.svm import LinearSVC, SVC
 from sklearn.tree import DecisionTreeClassifier
 
+from yamelias.classification.search import OptunaSearchRunner, build_halving_searcher
+from yamelias.classification.vectorizers import SentenceTransformerVectorizer
 from yamelias.core.config import (
     ClassificationConfig,
     CVConfig,
@@ -79,10 +82,11 @@ class ClassificationRunResult:
     label_classes: list[str] = field(default_factory=list)
 
 
-VECTORIZER_MAP: dict[str, type[BaseEstimator]] = {
+VECTORIZER_MAP: dict[str, Any] = {
     "TfidfVectorizer": TfidfVectorizer,
     "CountVectorizer": CountVectorizer,
-    "HashingVectorizer": HashingVectorizer,
+    "HashingVectorizer": lambda: HashingVectorizer(alternate_sign=False),
+    "SentenceTransformerVectorizer": SentenceTransformerVectorizer,
 }
 
 CV_MAP: dict[str, tuple[type[Any], bool]] = {
@@ -119,6 +123,10 @@ def _make_model(class_name: str, *, num_classes: int, random_state: int) -> Base
         "KNeighborsClassifier": lambda: KNeighborsClassifier(n_jobs=1),
         "SVC": lambda: SVC(random_state=random_state),
         "LinearSVC": lambda: LinearSVC(random_state=random_state),
+        "CalibratedClassifierCV": lambda: CalibratedClassifierCV(
+            estimator=LinearSVC(random_state=random_state),
+            cv=3,
+        ),
         "DecisionTreeClassifier": lambda: DecisionTreeClassifier(random_state=random_state),
         "RandomForestClassifier": lambda: RandomForestClassifier(n_jobs=1, random_state=random_state),
         "ExtraTreesClassifier": lambda: ExtraTreesClassifier(n_jobs=1, random_state=random_state),
@@ -323,6 +331,27 @@ def run_classification(
                 param_distributions=spec.param_grid,
                 cv=cv_splitter,
                 **search_kwargs,
+            )
+        elif config.search.method in {"halving_grid", "halving_random"}:
+            searcher = build_halving_searcher(
+                config.search.method,
+                estimator=spec.pipeline,
+                param_grid=spec.param_grid,
+                cv=cv_splitter,
+                search_kwargs=search_kwargs,
+                random_state=runtime.random_state,
+            )
+        elif config.search.method == "optuna":
+            optuna_kwargs = copy.deepcopy(config.search.parameters)
+            searcher = OptunaSearchRunner(
+                estimator=spec.pipeline,
+                param_grid=spec.param_grid,
+                cv=cv_splitter,
+                scoring=str(optuna_kwargs.get("scoring", "f1_macro")),
+                n_trials=int(optuna_kwargs.get("n_trials", optuna_kwargs.get("n_iter", 10))),
+                pruner=str(optuna_kwargs.get("pruner", "median")),
+                random_state=int(optuna_kwargs.get("random_state", runtime.random_state)),
+                timeout=optuna_kwargs.get("timeout"),
             )
         else:
             search_kwargs.pop("n_iter", None)

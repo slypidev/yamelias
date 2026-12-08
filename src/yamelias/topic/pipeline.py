@@ -23,6 +23,8 @@ class TopicLabelSummary:
     trials: list[dict[str, Any]]
     top_terms: list[tuple[int, str]]
     pyldavis_html: str | None = None
+    engine: str = "lda"
+    reconstruction_error: float | None = None
 
 
 def select_best_lda_result(trials: list[dict[str, Any]]) -> dict[str, Any]:
@@ -56,6 +58,120 @@ def _tokenize_documents(texts: list[str], *, use_spacy: bool = True) -> list[lis
     return tokenized
 
 
+def _run_nmf_topic_modeling(
+    balanced: pd.DataFrame,
+    config: TopicModelingConfig,
+    runtime: RuntimeConfig,
+    topic_range: list[int],
+    *,
+    use_spacy: bool,
+) -> list[TopicLabelSummary]:
+    """Run sklearn NMF topic modeling per label, selecting K by coherence then reconstruction error."""
+    from gensim import corpora
+    from gensim.models import CoherenceModel
+    from sklearn.decomposition import NMF
+    from sklearn.feature_extraction.text import TfidfVectorizer
+
+    summaries: list[TopicLabelSummary] = []
+    for label_val, group in balanced.groupby(config.label_column, sort=True):
+        texts = group[config.content_column].dropna().astype(str).tolist()
+        tokenized = _tokenize_documents(texts, use_spacy=use_spacy)
+        if not tokenized:
+            continue
+        joined_docs = [" ".join(toks) for toks in tokenized]
+
+        vec_kwargs: dict[str, Any] = {"max_features": config.options.nmf_max_features}
+        if config.options.filter_dtm:
+            vec_kwargs["min_df"] = config.options.dtm_filter_no_below
+            vec_kwargs["max_df"] = config.options.dtm_filter_no_above
+        vectorizer = TfidfVectorizer(**vec_kwargs)
+        try:
+            tfidf_matrix = vectorizer.fit_transform(joined_docs)
+        except ValueError:
+            continue
+
+        feature_names = vectorizer.get_feature_names_out()
+        if len(feature_names) == 0:
+            continue
+
+        dictionary = corpora.Dictionary(tokenized)
+        solver = "mu" if config.options.nmf_beta_loss == "kullback-leibler" else "cd"
+        trials: list[dict[str, Any]] = []
+        top_terms_by_k: dict[int, list[tuple[int, str]]] = {}
+
+        for k in topic_range:
+            if k > min(tfidf_matrix.shape):
+                continue
+            nmf = NMF(
+                n_components=k,
+                random_state=runtime.random_state,
+                init="nndsvda",
+                solver=solver,
+                beta_loss=config.options.nmf_beta_loss,
+                max_iter=300,
+            )
+            nmf.fit(tfidf_matrix)
+            err = float(nmf.reconstruction_err_)
+
+            topic_word_lists: list[list[str]] = []
+            formatted_terms: list[tuple[int, str]] = []
+            n_top = min(8, len(feature_names))
+            for t_idx, weights in enumerate(nmf.components_):
+                top_idx = weights.argsort()[::-1][:n_top]
+                words = [str(feature_names[i]) for i in top_idx if weights[i] > 0]
+                if not words:
+                    words = [str(feature_names[i]) for i in top_idx]
+                topic_word_lists.append(words)
+                expr = " + ".join(f"{weights[i]:.3f}*\"{feature_names[i]}\"" for i in top_idx)
+                formatted_terms.append((t_idx, expr))
+
+            try:
+                coherence_model = CoherenceModel(
+                    topics=topic_word_lists,
+                    texts=tokenized,
+                    dictionary=dictionary,
+                    coherence="c_v",
+                    processes=1,
+                )
+                coherence = float(coherence_model.get_coherence())
+            except Exception:
+                coherence = 0.0
+
+            trials.append(
+                {
+                    "num_topics": k,
+                    "coherence": coherence,
+                    "log_perplexity": -err,
+                    "perplexity": err,
+                    "reconstruction_error": err,
+                }
+            )
+            top_terms_by_k[k] = formatted_terms
+
+        if not trials:
+            continue
+        best = max(
+            trials,
+            key=lambda item: (float(item["coherence"]), -float(item["reconstruction_error"])),
+        )
+        best_k = int(best["num_topics"])
+        summaries.append(
+            TopicLabelSummary(
+                label=str(label_val),
+                best_num_topics=best_k,
+                best_coherence=float(best["coherence"]),
+                best_log_perplexity=float(best["log_perplexity"]),
+                best_perplexity=float(best["perplexity"]),
+                trials=trials,
+                top_terms=top_terms_by_k[best_k],
+                pyldavis_html=None,
+                engine="nmf",
+                reconstruction_error=float(best["reconstruction_error"]),
+            )
+        )
+    return summaries
+
+
 def run_topic_modeling(
     df: pd.DataFrame,
     config: TopicModelingConfig,
@@ -64,10 +180,7 @@ def run_topic_modeling(
     use_spacy: bool = True,
     render_pyldavis: bool = True,
 ) -> list[TopicLabelSummary]:
-    """Run Gensim LDA topic rush per label using configured columns."""
-    from gensim import corpora
-    from gensim.models import CoherenceModel, LdaModel
-
+    """Run Gensim LDA or sklearn NMF topic rush per label using configured columns."""
     if config.content_column not in df.columns or config.label_column not in df.columns:
         raise DataError(
             code="YAM-DAT-003",
@@ -89,6 +202,14 @@ def run_topic_modeling(
         max_elements=config.elements,
         random_state=runtime.random_state,
     )
+
+    if config.engine == "nmf":
+        return _run_nmf_topic_modeling(
+            balanced, config, runtime, topic_range, use_spacy=use_spacy
+        )
+
+    from gensim import corpora
+    from gensim.models import CoherenceModel, LdaModel
 
     summaries: list[TopicLabelSummary] = []
     for label_val, group in balanced.groupby(config.label_column, sort=True):

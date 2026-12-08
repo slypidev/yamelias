@@ -185,6 +185,8 @@ class TopicOptionsConfig(BaseModel):
     dtm_filter_no_above: float = Field(default=0.5, gt=0.0, le=1.0)
     lda_model_rush: bool = True
     lda_model_rush_topic_range: list[int] = Field(default_factory=lambda: [2, 3, 4])
+    nmf_max_features: int = Field(default=2000, ge=10)
+    nmf_beta_loss: Literal["frobenius", "kullback-leibler"] = "frobenius"
 
     @model_validator(mode="after")
     def _validate_topic_range(self) -> TopicOptionsConfig:
@@ -199,6 +201,7 @@ class TopicModelingConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     enabled: bool = False
+    engine: Literal["lda", "nmf"] = "lda"
     elements: int = Field(default=5000, ge=2)
     title_column: str | None = "title"
     content_column: str = "content"
@@ -209,7 +212,7 @@ class TopicModelingConfig(BaseModel):
 class SearchConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    method: Literal["grid", "randomized"] = "randomized"
+    method: Literal["grid", "randomized", "halving_grid", "halving_random", "optuna"] = "randomized"
     parameters: dict[str, Any] = Field(default_factory=dict)
 
 

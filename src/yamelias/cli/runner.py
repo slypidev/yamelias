@@ -41,17 +41,33 @@ def _execute_topic_stage(
     rep = ReportEngine(title="Topic Modeling Report", output_dir=topic_dir)
     for item in topic_summaries:
         rep.add_label(item.label, hide_label_badge=False)
-        rep.add_section(item.label, "Best LDA Summary")
-        rep.add_text(
-            item.label,
-            "Best LDA Summary",
-            f"Best K={item.best_num_topics} | Coherence={item.best_coherence:.4f} | "
-            f"Log-Perplexity={item.best_log_perplexity:.4f} (Perplexity={item.best_perplexity:.2f})",
-        )
+        engine_label = item.engine.upper()
+        section_title = f"Best {engine_label} Summary"
+        rep.add_section(item.label, section_title)
+        if item.engine == "nmf" and item.reconstruction_error is not None:
+            rep.add_text(
+                item.label,
+                section_title,
+                f"Best K={item.best_num_topics} | Coherence={item.best_coherence:.4f} | "
+                f"Reconstruction Error={item.reconstruction_error:.4f}",
+            )
+            rep.add_table(
+                item.label,
+                section_title,
+                columns=["topic_id", "top_terms"],
+                rows=[{"topic_id": tid, "top_terms": terms} for tid, terms in item.top_terms],
+            )
+        else:
+            rep.add_text(
+                item.label,
+                section_title,
+                f"Best K={item.best_num_topics} | Coherence={item.best_coherence:.4f} | "
+                f"Log-Perplexity={item.best_log_perplexity:.4f} (Perplexity={item.best_perplexity:.2f})",
+            )
         if item.pyldavis_html:
             rep.add_html(
                 item.label,
-                "Best LDA Summary",
+                section_title,
                 item.pyldavis_html,
                 use_iframe=True,
                 title=f"pyLDAvis - {item.label}",
@@ -218,7 +234,13 @@ def run_pipeline(
             model_metadata["label_classes"] = cls_out["label_classes"]
 
     if cfg.preprocessing.datasets:
-        model_metadata["cleaning_config"] = cfg.preprocessing.datasets[0].config.model_dump(mode="json")
+        first_ds = cfg.preprocessing.datasets[0]
+        model_metadata["cleaning_config"] = first_ds.config.model_dump(mode="json")
+        if first_ds.variables.stopwords:
+            model_metadata["extra_stopwords"] = list(first_ds.variables.stopwords)
+    prep_plugins = [spec.name for spec in registry.list_by_kind("preprocessor")]
+    if prep_plugins:
+        model_metadata["preprocessor_plugins"] = prep_plugins
 
     manifest_path = write_manifest(
         run_dir,

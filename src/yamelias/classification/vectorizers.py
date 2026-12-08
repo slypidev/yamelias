@@ -1,0 +1,88 @@
+"""Custom sklearn-compatible text vectorizers (including optional SentenceTransformers)."""
+
+from __future__ import annotations
+
+from typing import Any, Callable, Iterable
+
+import numpy as np
+from sklearn.base import BaseEstimator, TransformerMixin
+
+from yamelias.core.errors import StepExecutionError
+
+
+class SentenceTransformerVectorizer(BaseEstimator, TransformerMixin):
+    """Sklearn-compatible dense embedding vectorizer backed by ``sentence-transformers``.
+
+    The underlying transformer model is loaded lazily on first ``transform()`` and
+    excluded from pickled state so saved ``.joblib`` artifacts stay compact.
+    """
+
+    def __init__(
+        self,
+        model_name: str = "all-MiniLM-L6-v2",
+        batch_size: int = 32,
+        normalize_embeddings: bool = True,
+        device: str | None = None,
+        encoder_fn: Callable[[list[str]], np.ndarray] | None = None,
+    ) -> None:
+        self.model_name = model_name
+        self.batch_size = batch_size
+        self.normalize_embeddings = normalize_embeddings
+        self.device = device
+        self.encoder_fn = encoder_fn
+        self._model: Any = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state["_model"] = None
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._model = None
+
+    def _get_model(self) -> Any:
+        if self._model is not None:
+            return self._model
+        try:
+            from sentence_transformers import SentenceTransformer
+        except ImportError as exc:
+            raise StepExecutionError(
+                code="YAM-RUN-007",
+                origin="classification.vectorizers.SentenceTransformerVectorizer",
+                cause="Optional dependency 'sentence-transformers' is not installed.",
+                hint="Install embeddings support with: pip install 'yamelias[embeddings]'",
+            ) from exc
+
+        kwargs: dict[str, Any] = {}
+        if self.device is not None:
+            kwargs["device"] = self.device
+        self._model = SentenceTransformer(self.model_name, **kwargs)
+        return self._model
+
+    def fit(self, X: Iterable[Any], y: Any = None) -> SentenceTransformerVectorizer:
+        return self
+
+    def transform(self, X: Iterable[Any]) -> np.ndarray:
+        texts = ["" if item is None else str(item) for item in X]
+        if not texts:
+            return np.empty((0, 0), dtype=np.float32)
+
+        if self.encoder_fn is not None:
+            arr = np.asarray(self.encoder_fn(texts), dtype=np.float32)
+        else:
+            model = self._get_model()
+            arr = np.asarray(
+                model.encode(
+                    texts,
+                    batch_size=self.batch_size,
+                    normalize_embeddings=self.normalize_embeddings,
+                    show_progress_bar=False,
+                    convert_to_numpy=True,
+                ),
+                dtype=np.float32,
+            )
+
+        if arr.ndim == 1:
+            arr = arr.reshape(-1, 1)
+        return arr
