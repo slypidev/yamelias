@@ -8,10 +8,44 @@ import yaml
 
 from yamelias.cli.runner import run_pipeline
 from yamelias.core.config import WordcloudConfig
+from yamelias.core.errors import StepExecutionError
 from yamelias.report.wordclouds import build_wordcloud_html_widget, generate_wordclouds
 
 
 class TestWordcloudsFeature(unittest.TestCase):
+    def test_unicode_spanish_and_cyrillic_tokens_and_invalid_colormap_error(self):
+        df = pd.DataFrame(
+            {
+                "content": [
+                    "La política española según el señor Núñez",
+                    "наука данные исследование анализ",
+                ],
+                "label": ["es", "ru"],
+            }
+        )
+        cfg = WordcloudConfig(
+            enabled=True,
+            corpus_wide=False,
+            per_label=True,
+            width=200,
+            height=100,
+            max_words=20,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            artifacts = generate_wordclouds(df, cfg, output_dir=Path(tmp), random_state=42)
+            by_label = {art.label: dict(art.top_terms) for art in artifacts}
+            self.assertIn("es", by_label)
+            self.assertIn("ru", by_label)
+            for expected in ("política", "española", "según", "señor", "núñez"):
+                self.assertIn(expected, by_label["es"])
+            for expected in ("наука", "данные", "исследование"):
+                self.assertIn(expected, by_label["ru"])
+
+            bad_cfg = WordcloudConfig(enabled=True, colormap="not_a_real_colormap_xyz")
+            with self.assertRaises(StepExecutionError) as err_ctx:
+                generate_wordclouds(df, bad_cfg, output_dir=Path(tmp))
+            self.assertEqual(err_ctx.exception.code, "YAM-RUN-008")
+
     def test_generate_wordclouds_writes_valid_pngs_and_sanitizes_hostile_labels(self):
         df = pd.DataFrame(
             {

@@ -102,7 +102,11 @@ def predict_cmd(
 ) -> None:
     """Run integrity-verified inference (applies training cleaning config by default)."""
     from pathlib import Path
-    from yamelias.classification.predict import predict_file, predict_texts
+    from yamelias.classification.predict import (
+        load_manifest_plugin_registry,
+        predict_file,
+        predict_texts,
+    )
 
     if not texts and not input_path:
         click.echo("Provide either --text '...' or --input <file>.", err=True)
@@ -111,12 +115,18 @@ def predict_cmd(
         click.echo("Pass either --text or --input, not both.", err=True)
         sys.exit(1)
     try:
+        plugin_registry = (
+            None
+            if no_clean
+            else load_manifest_plugin_registry(model_path, manifest_path=manifest_path)
+        )
         if texts:
             df = predict_texts(
                 list(texts),
                 model_path=model_path,
                 manifest_path=manifest_path,
                 apply_cleaning=not no_clean,
+                plugin_registry=plugin_registry,
             )
             if output_path:
                 out = Path(output_path)
@@ -133,6 +143,7 @@ def predict_cmd(
                 manifest_path=manifest_path,
                 output_path=output_path,
                 apply_cleaning=not no_clean,
+                plugin_registry=plugin_registry,
             )
             click.echo(f"Predicted {len(df)} rows." + (f" Saved to {output_path}" if output_path else ""))
     except YameliasError as exc:
@@ -161,7 +172,7 @@ def plugins_list_cmd() -> None:
 
 @cli.group("colab")
 def colab_group() -> None:
-    """Pack and run pipeline stages on private Google Colab."""
+    """Pack pipeline stages into private Google Colab notebooks (for colab-mcp or Colab UI)."""
 
 
 @colab_group.command("pack")
@@ -174,49 +185,19 @@ def colab_group() -> None:
 )
 @click.option("--output-dir", default="colab_bundle", show_default=True)
 def colab_pack_cmd(config_path: str, stage: str, output_dir: str) -> None:
-    """Pack redacted config, data snapshot, and nbformat v4 notebook for private Colab / colab-mcp."""
+    """Pack redacted config, data snapshot, and nbformat v4.5 notebook for private Colab / colab-mcp."""
     from yamelias.colab.runner import ColabStepRunner
 
     try:
-        cfg = load_and_validate_config(config_path, check_files=False)
-        runner = ColabStepRunner(cfg.colab)
+        runner = ColabStepRunner()
         bundle = runner.pack_step_bundle(config_path, stage=stage, output_dir=output_dir)  # type: ignore[arg-type]
     except YameliasError as exc:
         click.echo(str(exc), err=True)
         sys.exit(1)
     click.echo(
         f"Packed Colab bundle for '{bundle.stage}' at {bundle.bundle_dir} "
-        f"(notebook: {bundle.notebook_path.name})."
+        f"(notebook: {bundle.notebook_path.name}). Open/run it via colab-mcp or Google Colab UI."
     )
-
-
-@colab_group.command("run")
-@click.argument("config_path", type=click.Path(exists=False))
-@click.option(
-    "--stage",
-    type=click.Choice(["preprocessing", "topic_modeling", "classification"]),
-    required=True,
-    help="Pipeline stage to run on Colab.",
-)
-@click.option("--output-dir", default="colab_bundle", show_default=True)
-@click.option("--dry-run", is_flag=True, help="Pack bundle and print CLI commands without executing.")
-def colab_run_cmd(config_path: str, stage: str, output_dir: str, dry_run: bool) -> None:
-    """Pack and execute a stage via google-colab-cli (or --dry-run to inspect commands)."""
-    from yamelias.colab.runner import ColabStepRunner
-
-    try:
-        cfg = load_and_validate_config(config_path, check_files=False)
-        runner = ColabStepRunner(cfg.colab)
-        bundle = runner.pack_step_bundle(config_path, stage=stage, output_dir=output_dir)  # type: ignore[arg-type]
-        result = runner.run_via_cli(bundle, dry_run=dry_run)
-    except YameliasError as exc:
-        click.echo(str(exc), err=True)
-        sys.exit(1)
-    if dry_run:
-        for cmd in result.commands:
-            click.echo("DRY-RUN: " + " ".join(cmd))
-    else:
-        click.echo(f"Colab stage '{result.stage}' completed cleanly from {result.bundle_dir}.")
 
 
 if __name__ == "__main__":

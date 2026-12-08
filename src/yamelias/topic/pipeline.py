@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -11,6 +12,8 @@ from yamelias.core.config import RuntimeConfig, TopicModelingConfig
 from yamelias.core.errors import DataError, StepExecutionError
 from yamelias.core.nlp import get_spacy_nlp
 from yamelias.core.splitting import undersample_balanced
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass
@@ -78,16 +81,22 @@ def _run_nmf_topic_modeling(
         tokenized = _tokenize_documents(texts, use_spacy=use_spacy)
         if not tokenized:
             continue
-        joined_docs = [" ".join(toks) for toks in tokenized]
 
-        vec_kwargs: dict[str, Any] = {"max_features": config.options.nmf_max_features}
+        vec_kwargs: dict[str, Any] = {
+            "max_features": config.options.nmf_max_features,
+            "tokenizer": lambda doc: doc,
+            "preprocessor": lambda doc: doc,
+            "token_pattern": None,
+            "lowercase": False,
+        }
         if config.options.filter_dtm:
             vec_kwargs["min_df"] = config.options.dtm_filter_no_below
             vec_kwargs["max_df"] = config.options.dtm_filter_no_above
         vectorizer = TfidfVectorizer(**vec_kwargs)
         try:
-            tfidf_matrix = vectorizer.fit_transform(joined_docs)
-        except ValueError:
+            tfidf_matrix = vectorizer.fit_transform(tokenized)
+        except ValueError as exc:
+            _LOGGER.warning("Skipping NMF for label '%s': %s", label_val, exc)
             continue
 
         feature_names = vectorizer.get_feature_names_out()
@@ -134,7 +143,8 @@ def _run_nmf_topic_modeling(
                     processes=1,
                 )
                 coherence = float(coherence_model.get_coherence())
-            except Exception:
+            except Exception as exc:
+                _LOGGER.warning("NMF coherence computation failed for label '%s' (k=%d): %s", label_val, k, exc)
                 coherence = 0.0
 
             trials.append(

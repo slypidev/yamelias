@@ -1,3 +1,4 @@
+import datetime as dt
 import tempfile
 import unittest
 from pathlib import Path
@@ -43,6 +44,12 @@ def _dated_corpus() -> pd.DataFrame:
 class TestTemporalSplittingAndTimeAwareCV(unittest.TestCase):
     def test_strict_less_than_cutoff_prevents_boundary_leakage(self):
         df = _dated_corpus()
+        # Unquoted YAML date (parsed by PyYAML as datetime.date) coerces cleanly
+        split_cfg_from_date = SplitConfig.model_validate(
+            {"strategy": "temporal", "cutoff_date": dt.date(2024, 1, 21)}
+        )
+        self.assertEqual(split_cfg_from_date.cutoff_date, "2024-01-21")
+
         # Give two rows the exact cutoff timestamp: both MUST land in test, never train.
         cutoff = "2024-01-21T00:00:00+00:00"
         df.loc[19, "published_at"] = cutoff

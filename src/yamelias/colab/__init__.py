@@ -1,15 +1,13 @@
-"""Private Google Colab step bundling, notebook generation, and CLI execution."""
+"""Private Google Colab step bundling and nbformat v4 notebook generation."""
 
 from yamelias.colab.runner import (
     ColabBundle,
-    ColabRunResult,
     ColabStepRunner,
     generate_colab_notebook,
 )
 
 __all__ = [
     "ColabBundle",
-    "ColabRunResult",
     "ColabStepRunner",
     "generate_colab_notebook",
 ]

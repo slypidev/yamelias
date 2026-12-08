@@ -33,12 +33,12 @@ class SentenceTransformerVectorizer(BaseEstimator, TransformerMixin):
         self._model: Any = None
 
     def __getstate__(self) -> dict[str, Any]:
-        state = dict(self.__dict__)
+        state = super().__getstate__()
         state["_model"] = None
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        self.__dict__.update(state)
+        super().__setstate__(state)
         self._model = None
 
     def _get_model(self) -> Any:

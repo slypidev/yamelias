@@ -16,7 +16,7 @@ from yamelias.core.errors import DataError, StepExecutionError
 from yamelias.core.manifest import sha256_file
 
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_]{2,}")
+_TOKEN_RE = re.compile(r"[^\W\d_]{2,}", re.UNICODE)
 
 
 @dataclass(frozen=True)
@@ -58,17 +58,25 @@ def _render_wordcloud_png(
             hint="Install wordcloud support with: pip install wordcloud",
         ) from exc
 
-    wc = WordCloud(
-        width=config.width,
-        height=config.height,
-        max_words=config.max_words,
-        background_color=config.background_color,
-        colormap=config.colormap,
-        random_state=random_state,
-        collocations=False,
-    )
-    wc.generate_from_frequencies(dict(frequencies))
-    wc.to_file(str(output_file))
+    try:
+        wc = WordCloud(
+            width=config.width,
+            height=config.height,
+            max_words=config.max_words,
+            background_color=config.background_color,
+            colormap=config.colormap,
+            random_state=random_state,
+            collocations=False,
+        )
+        wc.generate_from_frequencies(dict(frequencies))
+        wc.to_file(str(output_file))
+    except Exception as exc:
+        raise StepExecutionError(
+            code="YAM-RUN-008",
+            origin="wordclouds",
+            cause=f"Failed to render wordcloud PNG: {exc}",
+            hint="Verify wordclouds.colormap and wordclouds.background_color are valid matplotlib/PIL values.",
+        ) from exc
 
 
 def generate_wordclouds(

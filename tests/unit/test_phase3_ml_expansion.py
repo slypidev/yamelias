@@ -13,6 +13,9 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedKFold
 from sklearn.pipeline import Pipeline
 
+from click.testing import CliRunner
+
+from yamelias.cli.main import cli
 from yamelias.classification.pipeline import run_classification
 from yamelias.classification.predict import predict_file, predict_texts
 from yamelias.classification.search import OptunaSearchRunner
@@ -23,6 +26,7 @@ from yamelias.core.config import (
     DatasetCleaningConfig,
     ModelSpecConfig,
     PipelineConfig,
+    PluginsConfig,
     RuntimeConfig,
     SearchConfig,
     TopicModelingConfig,
@@ -81,8 +85,14 @@ def _make_fake_optuna(prune_trial_zero: bool = False):
 
     class FakeStudy:
         def __init__(self):
-            self.best_trial = None
+            self._best_trial = None
             self.pruned_count = 0
+
+        @property
+        def best_trial(self):
+            if self._best_trial is None:
+                raise ValueError("Record does not exist.")
+            return self._best_trial
 
         def optimize(self, objective, n_trials=5, timeout=None):
             for idx in range(n_trials):
@@ -90,8 +100,8 @@ def _make_fake_optuna(prune_trial_zero: bool = False):
                 try:
                     val = float(objective(trial))
                     trial.value = val
-                    if self.best_trial is None or val > self.best_trial.value:
-                        self.best_trial = trial
+                    if self._best_trial is None or val > self._best_trial.value:
+                        self._best_trial = trial
                 except TrialPruned:
                     self.pruned_count += 1
 
@@ -179,6 +189,18 @@ class TestPhase3MLExpansion(unittest.TestCase):
         self.assertIsInstance(runner.best_params_["vec__ngram_range"], tuple)
         self.assertGreater(runner.best_score_, 0.5)
 
+        # All trials pruned raises structured YAM-RUN-007 (not raw ValueError)
+        runner_all_pruned = OptunaSearchRunner(
+            pipe,
+            {"clf__C": [1.0]},
+            cv=cv,
+            n_trials=1,
+            optuna_module=_make_fake_optuna(prune_trial_zero=True),
+        )
+        with self.assertRaises(StepExecutionError) as pruned_ctx:
+            runner_all_pruned.fit(df["content"], y)
+        self.assertEqual(pruned_ctx.exception.code, "YAM-RUN-007")
+
     def test_sentence_transformer_vectorizer_works_with_encoder_and_drops_model_on_pickle(self):
         # Missing dependency raises clean YAM-RUN-007
         vec_missing = SentenceTransformerVectorizer()
@@ -200,6 +222,9 @@ class TestPhase3MLExpansion(unittest.TestCase):
 
         vec = SentenceTransformerVectorizer(encoder_fn=tiny_encoder)
         vec._model = object()
+        state = SentenceTransformerVectorizer(model_name="paraphrase-multilingual-MiniLM-L12-v2").__getstate__()
+        self.assertEqual(state["model_name"], "paraphrase-multilingual-MiniLM-L12-v2")
+        self.assertIsNone(state["_model"])
         restored = pickle.loads(pickle.dumps(SentenceTransformerVectorizer()))
         self.assertIsNone(restored._model)
 
@@ -302,6 +327,56 @@ class TestPhase3MLExpansion(unittest.TestCase):
                     plugin_registry=registry,
                 )
                 self.assertEqual(file_preds["predicted_label"].tolist(), ["real"])
+
+            # CLI `yamelias predict` loads allowlisted plugins from the trusted manifest automatically
+            manifest_with_plugins = write_manifest(
+                run_dir,
+                config=PipelineConfig(plugins=PluginsConfig(enabled=["expand_zzz"])),
+                artifacts={"model:m": sha256_file(model_file)},
+                model_metadata={
+                    "label_classes": ["fake", "real"],
+                    "cleaning_config": clean_cfg.model_dump(mode="json"),
+                    "extra_stopwords": ["alien", "hoax"],
+                    "preprocessor_plugins": ["expand_zzz"],
+                },
+            )
+
+            class _FakeEP:
+                name = "expand_zzz"
+                dist = types.SimpleNamespace(name="yamelias-custom", version="1.0.0")
+
+                def load(self):
+                    return lambda: PluginSpec(
+                        name="expand_zzz",
+                        kind="preprocessor",
+                        factory=lambda text: text.replace("zzz", "hospital vaccine"),
+                        version="1.0.0",
+                    )
+
+            with (
+                patch(
+                    "yamelias.core.plugins.importlib.metadata.entry_points",
+                    return_value=[_FakeEP()],
+                ),
+                patch(
+                    "yamelias.preprocessing.transforms.get_base_english_stopwords",
+                    return_value=frozenset({"the", "is", "a"}),
+                ),
+            ):
+                cli_res = CliRunner().invoke(
+                    cli,
+                    [
+                        "predict",
+                        "--model",
+                        str(model_file),
+                        "--manifest",
+                        str(manifest_with_plugins),
+                        "--text",
+                        "ZZZ alien hoax",
+                    ],
+                )
+            self.assertEqual(cli_res.exit_code, 0, cli_res.output)
+            self.assertIn('"predicted_label":"real"', cli_res.output)
 
 
 if __name__ == "__main__":

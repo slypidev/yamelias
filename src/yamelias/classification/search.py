@@ -139,7 +139,15 @@ class OptunaSearchRunner:
 
         study.optimize(objective, n_trials=self.n_trials, timeout=self.timeout)
 
-        best_trial = study.best_trial
+        try:
+            best_trial = study.best_trial
+        except ValueError as exc:
+            raise StepExecutionError(
+                code="YAM-RUN-007",
+                origin="classification.search.optuna",
+                cause=f"Optuna study finished with no completed trials: {exc}",
+                hint="Increase n_trials, relax pruner settings, or inspect parameter grid compatibility.",
+            ) from exc
         self.best_score_ = float(best_trial.value)
         self.best_params_ = copy.deepcopy(recorded_params.get(best_trial.number, {}))
 

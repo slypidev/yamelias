@@ -1,6 +1,5 @@
 import json
 import os
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,8 +12,9 @@ from pydantic import ValidationError
 
 from yamelias.cli.main import cli
 from yamelias.colab.runner import ColabStepRunner
-from yamelias.core.config import ColabConfig
+from yamelias.core.config import ColabConfig, StorageConfig
 from yamelias.core.errors import StepExecutionError
+from yamelias.core.storage import StorageAdapter
 
 
 class TestColabRunner(unittest.TestCase):
@@ -79,7 +79,7 @@ class TestColabRunner(unittest.TestCase):
             assert bundle.snapshot_path is not None
             self.assertTrue(bundle.snapshot_path.is_file())
 
-            # Notebook must be valid nbformat 4 with cleared outputs and ephemeral GIT_ASKPASS
+            # Notebook must be valid nbformat 4 with cleared outputs, ephemeral GIT_ASKPASS, and disabled credential.helper
             nb = json.loads(bundle.notebook_path.read_text(encoding="utf-8"))
             self.assertEqual(nb["nbformat"], 4)
             self.assertEqual(nb["metadata"].get("accelerator"), "GPU")
@@ -90,73 +90,44 @@ class TestColabRunner(unittest.TestCase):
                 self.assertIsNone(cell["execution_count"])
             joined_src = "\n".join("".join(c["source"]) for c in code_cells)
             self.assertIn("GIT_ASKPASS", joined_src)
+            self.assertIn("credential.helper=", joined_src)
             self.assertNotIn(".git-credentials", joined_src)
 
-    def test_run_via_cli_uses_command_prefix_and_handles_missing_or_failed_cli(self):
+    def test_pack_non_preprocessing_fails_loudly_when_storage_missing_and_cli_pack_succeeds_with_corpus(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            db_path = root / "corpus.db"
             cfg_path = root / "pipeline.yml"
             cfg_path.write_text(
-                yaml.safe_dump({"storage": {"backend": "sqlite", "path": str(root / "c.db")}}),
+                yaml.safe_dump({"storage": {"backend": "sqlite", "path": str(db_path)}}),
                 encoding="utf-8",
             )
-            colab_cfg = ColabConfig(
-                accelerator="gpu",
-                command_prefix=["wsl", "-d", "Ubuntu", "--"],
-            )
-            runner = ColabStepRunner(colab_cfg)
-            bundle = runner.pack_step_bundle(cfg_path, stage="classification", output_dir=root / "bundle")
 
-            seen_cmds: list[list[str]] = []
-
-            def fake_subproc(cmd, **kwargs):
-                seen_cmds.append(list(cmd))
-                return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
-
-            res = runner.run_via_cli(bundle, subprocess_runner=fake_subproc)
-            self.assertEqual(res.exit_code, 0)
-            self.assertEqual(len(seen_cmds), 2)
-            self.assertEqual(seen_cmds[0][:5], ["wsl", "-d", "Ubuntu", "--", "colab"])
-            self.assertIn("--only", seen_cmds[1])
-            self.assertIn("classification", seen_cmds[1])
-
-            # Non-zero exit raises structured YAM-RUN-009
-            def failing_subproc(cmd, **kwargs):
-                return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="auth expired")
-
+            # Without a populated storage corpus, packing classification MUST raise YAM-RUN-009
+            runner = ColabStepRunner()
             with self.assertRaises(StepExecutionError) as err_ctx:
-                runner.run_via_cli(bundle, subprocess_runner=failing_subproc)
+                runner.pack_step_bundle(cfg_path, stage="classification", output_dir=root / "missing")
             self.assertEqual(err_ctx.exception.code, "YAM-RUN-009")
 
-            # Missing binary raises YAM-RUN-009 when not dry-run
-            runner_no_prefix = ColabStepRunner(ColabConfig())
-            with patch("yamelias.colab.runner.shutil.which", return_value=None):
-                with self.assertRaises(StepExecutionError) as miss_ctx:
-                    runner_no_prefix.run_via_cli(bundle)
-                self.assertEqual(miss_ctx.exception.code, "YAM-RUN-009")
-
-    def test_colab_cli_pack_and_dry_run_commands(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            cfg_path = root / "pipeline.yml"
-            cfg_path.write_text(
-                yaml.safe_dump({"storage": {"backend": "sqlite", "path": str(root / "c.db")}}),
-                encoding="utf-8",
+            # Populate SQLite corpus and verify `yamelias colab pack` creates snapshot + notebook cleanly
+            StorageAdapter(StorageConfig(backend="sqlite", path=str(db_path))).write(
+                pd.DataFrame(
+                    {
+                        "title": ["Health"],
+                        "content": ["clinical vaccine study data"],
+                        "label": ["real"],
+                        "hashtags": [""],
+                        "mentions": [""],
+                    }
+                )
             )
-            cli_runner = CliRunner()
-            pack_res = cli_runner.invoke(
+            pack_res = CliRunner().invoke(
                 cli,
                 ["colab", "pack", str(cfg_path), "--stage", "topic_modeling", "--output-dir", str(root / "b1")],
             )
             self.assertEqual(pack_res.exit_code, 0, pack_res.output)
             self.assertTrue((root / "b1" / "run_topic_modeling_colab.ipynb").is_file())
-
-            dry_res = cli_runner.invoke(
-                cli,
-                ["colab", "run", str(cfg_path), "--stage", "classification", "--output-dir", str(root / "b2"), "--dry-run"],
-            )
-            self.assertEqual(dry_res.exit_code, 0, dry_res.output)
-            self.assertIn("DRY-RUN:", dry_res.output)
+            self.assertTrue((root / "b1" / "corpus_snapshot.parquet").is_file())
 
 
 if __name__ == "__main__":

@@ -265,9 +265,15 @@ def run_pipeline(
         model_metadata["cleaning_config"] = first_ds.config.model_dump(mode="json")
         if first_ds.variables.stopwords:
             model_metadata["extra_stopwords"] = list(first_ds.variables.stopwords)
-    prep_plugins = [spec.name for spec in registry.list_by_kind("preprocessor")]
-    if prep_plugins:
-        model_metadata["preprocessor_plugins"] = prep_plugins
+        if first_ds.config.transforms:
+            from yamelias.preprocessing.registry import list_builtin_transforms
+
+            builtins = set(list_builtin_transforms())
+            used_prep_plugins = [
+                name for name in first_ds.config.transforms if name not in builtins
+            ]
+            if used_prep_plugins:
+                model_metadata["preprocessor_plugins"] = used_prep_plugins
 
     manifest_path = write_manifest(
         run_dir,

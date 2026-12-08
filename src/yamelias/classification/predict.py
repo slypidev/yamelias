@@ -14,13 +14,13 @@ import io
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterable, Sequence
 
 import joblib
 import numpy as np
 import pandas as pd
 
-from yamelias.core.config import DatasetCleaningConfig
+from yamelias.core.config import DatasetCleaningConfig, PluginsConfig
 from yamelias.core.errors import DataError, PluginError, StepExecutionError
 from yamelias.core.plugins import PluginRegistry
 from yamelias.preprocessing.io import read_input_file
@@ -180,6 +180,36 @@ def load_verified_model_bundle(
         extra_stopwords=extra_stopwords,
         required_plugins=required_plugins,
     )
+
+
+def load_manifest_plugin_registry(
+    model_path: str | Path,
+    *,
+    manifest_path: str | Path | None = None,
+    entry_points: Iterable[Any] | None = None,
+) -> PluginRegistry | None:
+    """Load allow-listed plugins declared in the trusted run manifest for CLI inference parity."""
+    m_path = Path(model_path)
+    if not m_path.is_file():
+        return None
+    try:
+        man_path = _resolve_manifest_path(m_path, manifest_path)
+        if not man_path.is_file():
+            return None
+        manifest = json.loads(man_path.read_text(encoding="utf-8"))
+    except (StepExecutionError, OSError, json.JSONDecodeError):
+        return None
+
+    raw_plugins = (manifest.get("config") or {}).get("plugins")
+    if not isinstance(raw_plugins, dict):
+        return None
+    plugins_cfg = PluginsConfig.model_validate(raw_plugins)
+    if not plugins_cfg.enabled and not plugins_cfg.required:
+        return None
+
+    registry = PluginRegistry()
+    registry.load_from_entry_points(plugins_cfg, entry_points=entry_points)
+    return registry
 
 
 def verify_and_load_model(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -248,6 +249,15 @@ class SplitConfig(BaseModel):
     date_column: str = "published_at"
     cutoff_date: str | None = None
     missing_date_policy: Literal["drop", "error"] = "error"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_yaml_date_cutoff(cls, data: Any) -> Any:
+        if isinstance(data, dict) and isinstance(data.get("cutoff_date"), (date, datetime)):
+            copied = dict(data)
+            copied["cutoff_date"] = copied["cutoff_date"].isoformat()
+            return copied
+        return data
 
 
 class ModelSpecConfig(BaseModel):

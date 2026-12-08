@@ -1,13 +1,11 @@
-"""Private Google Colab step bundler, nbformat v4 notebook generator, and CLI runner."""
+"""Private Google Colab step bundler and nbformat v4.5 notebook generator (for colab-mcp / Colab UI)."""
 
 from __future__ import annotations
 
 import json
-import shutil
-import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Literal
 
 import pandas as pd
 import yaml
@@ -18,7 +16,6 @@ from yamelias.core.manifest import sha256_file
 from yamelias.core.storage import StorageAdapter
 
 StageName = Literal["preprocessing", "topic_modeling", "classification"]
-SubprocessRunner = Callable[..., subprocess.CompletedProcess[str]]
 
 
 @dataclass(frozen=True)
@@ -30,16 +27,6 @@ class ColabBundle:
     manifest_path: Path
     snapshot_path: Path | None = None
     files_sha256: dict[str, str] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class ColabRunResult:
-    stage: StageName
-    bundle_dir: Path
-    exit_code: int
-    stdout: str
-    stderr: str
-    commands: list[list[str]] = field(default_factory=list)
 
 
 def _code_cell(lines: list[str]) -> dict[str, Any]:
@@ -67,12 +54,13 @@ def generate_colab_notebook(
     bundled_config_name: str = "bundle_config.yml",
     snapshot_name: str | None = "corpus_snapshot.parquet",
 ) -> dict[str, Any]:
-    """Generate a clean, output-cleared nbformat v4.5 notebook for private Colab execution.
+    """Generate a clean, output-cleared nbformat v4.5 notebook for private Colab / colab-mcp execution.
 
     Security invariants:
     - Never embeds credentials or GitHub PATs in notebook source or URLs.
-    - Reads fine-grained read-only PAT at runtime from Colab Secrets or ``getpass`` and passes it
-      via an ephemeral ``GIT_ASKPASS`` script deleted immediately after ``git clone``.
+    - Reads a fine-grained read-only PAT at runtime from Colab Secrets or ``getpass`` and passes it
+      via an ephemeral ``GIT_ASKPASS`` script with ``-c credential.helper=`` disabled, deleting the
+      temp directory immediately after ``git clone``.
     - Clears all cell outputs so notebooks saved to Google Drive cannot leak sensitive data.
     """
     extras_suffix = f"[{','.join(colab_config.extras)}]" if colab_config.extras else ""
@@ -109,7 +97,7 @@ def generate_colab_notebook(
         "        env['YAMELIAS_GIT_PAT'] = token",
         "        try:",
         "            subprocess.run(",
-        "                ['git', 'clone', '--depth', '1', '--branch', BRANCH, REPO_URL, str(REPO_DIR)],",
+        "                ['git', '-c', 'credential.helper=', 'clone', '--depth', '1', '--branch', BRANCH, REPO_URL, str(REPO_DIR)],",
         "                env=env,",
         "                check=True,",
         "            )",
@@ -151,7 +139,7 @@ def generate_colab_notebook(
         f"`{colab_config.token_secret_name}` (or enter it interactively when prompted).",
         f"- Upload `{bundled_config_name}`"
         + (f" and `{snapshot_name}`" if snapshot_name else "")
-        + " into `/content` (or connect via `colab-mcp`).",
+        + " into `/content` (or run via your connected `colab-mcp` browser session).",
         "- Clear cell outputs before saving this notebook to Google Drive.",
     ]
 
@@ -178,10 +166,14 @@ def generate_colab_notebook(
 
 
 class ColabStepRunner:
-    """Pack and execute a single yamelias pipeline stage on private Google Colab."""
+    """Pack a single yamelias pipeline stage into a secure, runnable private Colab notebook bundle."""
 
     def __init__(self, colab_config: ColabConfig | None = None) -> None:
-        self.colab_config = colab_config or ColabConfig()
+        self._explicit_colab_config = colab_config
+
+    def resolve_config(self, cfg: PipelineConfig) -> ColabConfig:
+        """Return explicit runner ColabConfig if provided, otherwise the pipeline YAML's colab section."""
+        return self._explicit_colab_config if self._explicit_colab_config is not None else cfg.colab
 
     def pack_step_bundle(
         self,
@@ -191,12 +183,9 @@ class ColabStepRunner:
         output_dir: str | Path,
         snapshot_df: pd.DataFrame | None = None,
     ) -> ColabBundle:
-        """Create a redacted step bundle + nbformat v4 notebook ready for Colab / colab-mcp."""
+        """Create a redacted step bundle + nbformat v4.5 notebook ready for Colab / colab-mcp."""
         cfg: PipelineConfig = load_and_validate_config(config_path, check_files=False)
-        colab_cfg = cfg.colab if self.colab_config is None else self.colab_config
-        # Honor config_path's colab section unless runner was initialized with a custom ColabConfig
-        if colab_cfg == ColabConfig() and cfg.colab != ColabConfig():
-            colab_cfg = cfg.colab
+        colab_cfg = self.resolve_config(cfg)
 
         bundle_dir = Path(output_dir).resolve()
         bundle_dir.mkdir(parents=True, exist_ok=True)
@@ -209,10 +198,15 @@ class ColabStepRunner:
             try:
                 adapter = StorageAdapter(cfg.storage)
                 existing_df = adapter.read()
-                snapshot_path = bundle_dir / "corpus_snapshot.parquet"
-                existing_df.to_parquet(snapshot_path, index=False)
-            except Exception:
-                snapshot_path = None
+            except Exception as exc:
+                raise StepExecutionError(
+                    code="YAM-RUN-009",
+                    origin=f"colab.pack.{stage}",
+                    cause=f"Could not read corpus snapshot from configured storage for stage '{stage}': {exc}",
+                    hint="Run preprocessing locally first (or pass snapshot_df) so the Colab bundle includes corpus_snapshot.parquet.",
+                ) from exc
+            snapshot_path = bundle_dir / "corpus_snapshot.parquet"
+            existing_df.to_parquet(snapshot_path, index=False)
 
         redacted = redact_config(cfg)
         redacted["storage"] = {
@@ -271,85 +265,4 @@ class ColabStepRunner:
             manifest_path=manifest_path,
             snapshot_path=snapshot_path,
             files_sha256=files_sha,
-        )
-
-    def run_via_cli(
-        self,
-        bundle: ColabBundle,
-        *,
-        colab_binary: str = "colab",
-        subprocess_runner: SubprocessRunner | None = None,
-        dry_run: bool = False,
-    ) -> ColabRunResult:
-        """Execute a packed step bundle via ``google-colab-cli`` (optional prefix e.g. WSL)."""
-        prefix = list(self.colab_config.command_prefix)
-        provision_cmd = [*prefix, colab_binary, "new", "--accelerator", self.colab_config.accelerator]
-        exec_cmd = [
-            *prefix,
-            colab_binary,
-            "exec",
-            "--",
-            "yamelias",
-            "run",
-            bundle.config_path.name,
-            "--only",
-            bundle.stage,
-        ]
-        commands = [provision_cmd, exec_cmd]
-
-        if dry_run:
-            return ColabRunResult(
-                stage=bundle.stage,
-                bundle_dir=bundle.bundle_dir,
-                exit_code=0,
-                stdout="",
-                stderr="",
-                commands=commands,
-            )
-
-        runner = subprocess_runner
-        if runner is None:
-            probe_bin = prefix[0] if prefix else colab_binary
-            if shutil.which(probe_bin) is None:
-                raise StepExecutionError(
-                    code="YAM-RUN-009",
-                    origin="colab.run_via_cli",
-                    cause=f"Required Colab CLI executable '{probe_bin}' was not found on PATH.",
-                    hint=(
-                        "Install google-colab-cli on Linux/macOS/WSL, set colab.command_prefix "
-                        "(e.g. ['wsl', '-d', 'Ubuntu', '--']) on Windows, or run the generated "
-                        f"notebook '{bundle.notebook_path.name}' directly via colab-mcp."
-                    ),
-                )
-            runner = subprocess.run
-
-        stdout_parts: list[str] = []
-        stderr_parts: list[str] = []
-        for cmd in commands:
-            completed = runner(
-                cmd,
-                cwd=str(bundle.bundle_dir),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if completed.stdout:
-                stdout_parts.append(completed.stdout)
-            if completed.stderr:
-                stderr_parts.append(completed.stderr)
-            if completed.returncode != 0:
-                raise StepExecutionError(
-                    code="YAM-RUN-009",
-                    origin="colab.run_via_cli",
-                    cause=f"Colab CLI command failed with exit code {completed.returncode}: {' '.join(cmd)}",
-                    hint=completed.stderr.strip() or "Verify Colab CLI OAuth authentication via 'colab sessions'.",
-                )
-
-        return ColabRunResult(
-            stage=bundle.stage,
-            bundle_dir=bundle.bundle_dir,
-            exit_code=0,
-            stdout="\n".join(stdout_parts),
-            stderr="\n".join(stderr_parts),
-            commands=commands,
         )
