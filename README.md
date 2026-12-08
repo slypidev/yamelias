@@ -1,128 +1,305 @@
 <p align="center">
-  <img src="docs/assets/yamelias_icon.jpg" alt="yamelias icon" width="140" />
+  <img src="docs/assets/yamelias_icon.jpg" alt="yamelias icon" width="136" />
 </p>
 
 <h1 align="center">yamelias</h1>
 
-## Minimum requirements
+<p align="center">
+  <strong>YAML-driven, leak-free NLP experimentation pipeline</strong><br/>
+  Preprocessing · Topic Modeling (LDA &amp; NMF) · Classification (Optuna / Halving / Embeddings) · Wordclouds · Standalone HTML Reports · Private Colab
+</p>
 
-`yamelias` requires Python 3.12+ and is designed to facilitate preprocessing, topic modeling, and classification model creation from text.
+---
 
-## Installation
+## Architecture
 
-Install `yamelias` and its dependencies from `pyproject.toml`:
-
-```bash
-pip install -e ".[all]"
-python -m spacy download en_core_web_sm
+```mermaid
+flowchart LR
+  YAML["pipeline.yml\n(Pydantic v2 + env vars)"] --> CLI["CLI / Per-Step CLIs\nyamelias · yamelias-*"]
+  CLI --> CORE["Core & Plugins\nconfig · plugins allowlist · manifest.json"]
+  CORE --> PREP["Preprocessing\ncomposable transforms + cross-dataset dedup"]
+  PREP --> STORE[("Storage\nSQLite · Parquet · MySQL")]
+  STORE --> TOPIC["Topic Modeling\nGensim LDA · sklearn NMF"]
+  STORE --> CLS["Classification & Predict\nstratified/temporal split · Optuna/Halving · SHA-256 predict"]
+  STORE --> WC["Wordclouds\nUnicode corpus & per-label PNG"]
+  TOPIC --> REP["Standalone HTML + JSON Reports\ndark/light · sortable tables · merger · run comparator"]
+  CLS --> REP
+  WC --> REP
+  STORE -.-> COLAB["Private Colab Bundle\nyamelias colab pack -> .ipynb + Drive"]
 ```
 
-Configure database credentials via environment variables (see `.env.example`) rather than placing passwords directly in YAML files.
+---
 
-## Usage
-To use the program, fill in a YAML configuration file as follows:
+## 2-Minute Local Quickstart (SQLite / Parquet — Zero MySQL Needed)
+
+**Requirements:** Python **3.12+**.
+
+```bash
+# 1. Install yamelias (core + preprocessing + topic + classification)
+pip install -e ".[all]"
+python -m spacy download en_core_web_sm
+
+# Optional extras (install only what you need):
+pip install -e ".[optuna,embeddings]"
+```
+
+```bash
+# 2. Pre-flight validate your YAML before running heavy compute
+yamelias validate pipeline.yml --check-files
+
+# 3. Execute all enabled stages (writes manifest.json, models, and HTML/JSON reports)
+yamelias run pipeline.yml
+
+# 4. Run a single stage independently
+yamelias-preprocess pipeline.yml
+yamelias-topic pipeline.yml
+yamelias-classify pipeline.yml
+
+# 5. Integrity-verified inference on unseen texts or CSV/JSON/Parquet files
+yamelias predict \
+  --model experiments/run_.../classification/TfidfVectorizer_lr.joblib \
+  --text "Hospital doctors confirmed vaccine trial results"
+
+# 6. Merge reports or compare two experiment runs side by side
+yamelias-report merge experiments/run_A/classification/report_*.html experiments/run_A/topic_modeling/report_*.html
+yamelias-report compare experiments/run_A experiments/run_B
+```
+
+---
+
+## Private Google Colab + Google Drive Workflow (Zero Local Disk Usage)
+
+To run heavy Optuna, embedding, or multi-model searches on Google Colab **without storing models or reports locally**:
+
+1. Set `colab.drive_root: MyDrive/yamelias` in your YAML.
+2. Pack a redacted step bundle (config + Parquet snapshot + output-cleared `.ipynb`):
+   ```bash
+   yamelias colab pack pipeline.yml --stage classification --output-dir colab_bundle
+   ```
+3. In Google Colab, add a **fine-grained read-only** GitHub PAT for your private repo under **Colab Secrets** (sidebar key icon) named `YAMELIAS_GH_TOKEN` and toggle **Notebook access** on.
+4. Open `colab_bundle/run_classification_colab.ipynb` in Colab (or run it directly through your connected `colab-mcp` session). The notebook mounts Google Drive, clones via an ephemeral `GIT_ASKPASS` helper (`-c credential.helper=`), runs `yamelias run --only classification`, and writes all `.joblib` models, `manifest.json`, wordclouds, and HTML/JSON reports straight to `/content/drive/MyDrive/yamelias/experiments/`.
+
+> Clear cell outputs before saving notebooks to Google Drive. Never embed tokens in `colab.repo_url`.
+
+---
+
+## Annotated YAML Configuration Reference
+
+Every configuration file is validated by Pydantic v2 (`yamelias validate`) before any stage executes. Literal plaintext passwords are rejected — always use `${ENV_VAR}` placeholders (see `.env.example`).
+
 ```yaml
-database: # Database settings. Schema is defined in src/yamelias/core/sql/schema_mysql.sql
-  host: ${YAMELIAS_DB_HOST:-localhost}
-  port: ${YAMELIAS_DB_PORT:-3306}
-  name: ${YAMELIAS_DB_NAME:-yamelias_corpus}
-  user: ${YAMELIAS_DB_USER:-yamelias}
-  password: ${YAMELIAS_DB_PASSWORD}
-  table: corpus
+# 1. Runtime & bounded CPU budgeting (prevents nested-thread oversubscription)
+runtime:
+  n_jobs: 2                      # Global worker cap (nested estimators force n_jobs=1)
+  random_state: 42               # Deterministic seed across splits, CV, LDA/NMF, Optuna
+  experiments_dir: experiments   # Root directory for run_<timestamp>_<uid>/ outputs
+  parallel_stages: false         # Run topic_modeling & classification concurrently when n_jobs >= 2
 
-labels: # Common labels for all datasets. this way is cleaner
+# 2. Explicit plugin allowlist (unlisted installed entry points are NEVER imported)
+plugins:
+  enabled: []                    # e.g. ["my_normalizer"] or ["pkg-name:my_normalizer"]
+  disabled: []                   # Always wins over enabled
+  required: []                   # Fail pre-flight if missing
+
+# 3. Storage backend (SQLite default; Parquet or MySQL also supported)
+storage:
+  backend: sqlite                # sqlite | parquet | mysql
+  path: experiments/yamelias_corpus.db
+  table: corpus                  # Validated against strict SQL identifier allowlist
+  write_mode: replace            # replace (idempotent default) | append
+  chunk_size: 5000
+  # MySQL fields (only used when backend: mysql; schema in src/yamelias/core/sql/schema_mysql.sql):
+  # host: ${YAMELIAS_DB_HOST:-localhost}
+  # port: 3306
+  # name: ${YAMELIAS_DB_NAME:-yamelias_corpus}
+  # user: ${YAMELIAS_DB_USER:-yamelias}
+  # password: ${YAMELIAS_DB_PASSWORD}
+
+# 4. Canonical labels (YAML anchors keep mappings DRY)
+labels:
   Real: &real real
   Fake: &fake fake
-  Satire: &satire satire
 
+# 5. Preprocessing (canonical cleaning order or explicit composable transforms)
 preprocessing:
   enabled: true
+  deduplicate_across_datasets: true  # Deduplicates AFTER cleaning via normalized SHA-256
   datasets:
-    - file: path to file goes hire
+    - file: data/news.csv            # CSV, Excel (.xlsx/.xls), JSON, or Parquet
+      source_name: news_v1           # Populates 'source_dataset' for StratifiedGroupKFold
       config:
         lowercase: true
         remove_stopwords: true
+        keep_negations: true         # Preserves 'not', 'no', 'nor' during stopword removal
         filter_english: true
+        preserve_emojis: true
         clean_n: true
         clean_t: true
         clean_links: true
         fix_contractions: true
         remove_whitespace: true
-        custom_stopwords: false
+        custom_stopwords: false      # true extends NLTK stopwords with variables.stopwords
         separate_hashtags_mentions: true
-        generate_report: true # activates report:
-        prepare_dataset: true # activates prepare:
+        strip_hashtags_mentions_from_text: false
+        generate_report: false       # Opt-in sampled before/after profiler (thermal-safe)
+        report_max_rows: 2000
+        prepare_dataset: true
+        # Optional explicit transform order (built-ins + allowlisted preprocessor plugins):
+        # transforms: [strip_urls, normalize_chars, lowercase, remove_stopwords, collapse_whitespace]
       variables:
         title_column: title
         content_text_column: content_text
         label_column: class
+        date_column: published_at    # Optional timestamp column for temporal splits
         stopwords: []
       prepare:
         dropna: true
         drop_duplicates: true
         drop_cols: []
+        unmapped_label_policy: error # error (fail loudly) | drop
         mapping_data:
           class:
-            'label_name': *fake
-            'other_label_name': *real
+            real_news: *real
+            fake_news: *fake
         reduce_to_cols: [title, content_text, class]
         drop_duplicates_on_col: [title, content_text]
-      report:
-        unique_cols: ["class"] # Array of string names of columns
 
+# 6. Topic Modeling (Gensim LDA or sklearn NMF)
 topic_modeling:
   enabled: true
+  engine: lda                        # lda | nmf
   elements: 5000
+  title_column: title
+  content_column: content
+  label_column: label
   options:
     filter_dtm: false
     dtm_filter_no_below: 2
     dtm_filter_no_above: 0.5
-    hdp_model: true
-    lda_model: true
-    lda_model_num_topics: 5
     lda_model_rush: true
-    lda_model_rush_topic_range: [1,2,3]
+    lda_model_rush_topic_range: [2, 3, 4]
+    nmf_max_features: 2000
+    nmf_beta_loss: frobenius         # frobenius | kullback-leibler
 
+# 7. Classification (leak-free splitting, search & CV)
 classification:
   enabled: true
+  title_column: title
+  content_column: content
   label_column: label
   elements: 5000
   test_size: 0.2
+  balance_scope: train_only          # train_only (realistic test metrics) | full_corpus
+  split:
+    strategy: stratified             # stratified | temporal (strict train_date < cutoff <= test_date)
+    date_column: published_at
+    cutoff_date: null                # Optional ISO date e.g. 2024-06-01 (when strategy: temporal)
+    missing_date_policy: error       # error | drop
   search:
-    method: randomized
+    method: randomized               # grid | randomized | halving_grid | halving_random | optuna
     parameters:
       scoring: f1_macro
+      n_iter: 10
       verbose: 0
   cv:
-    method: stratified_kfold
+    method: stratified_kfold         # stratified_kfold | kfold | repeated_stratified_kfold |
+                                     # stratified_group_kfold | group_kfold | time_series_split | leave_one_out
     parameters:
       n_splits: 5
       shuffle: true
   models:
-    1:
-      name: KNeighbors Classifier
-      class: KNeighborsClassifier
+    logreg:
+      name: Logistic Regression
+      class: LogisticRegression      # Also: LinearSVC, CalibratedClassifierCV, RandomForestClassifier,
+                                     # MultinomialNB, XGBClassifier, LGBMClassifier, etc.
       parameters:
-        clf__n_neighbors: [5, 7, 9, 12, 15, 22]
-        clf__leaf_size: [5, 10, 20, 30, 40, 50]
-        clf__weights: ["uniform", "distance"]
-        clf__algorithm: ['auto', 'ball_tree', 'kd_tree', 'brute']
+        clf__C: [0.5, 1.0, 2.0]
+        clf__max_iter: [200]
   vectorizers:
-    TfidfVectorizer:
+    TfidfVectorizer:                 # Also: CountVectorizer, HashingVectorizer, SentenceTransformerVectorizer
       parameters:
-        TfidfVectorizer__max_features: [500, 1000, 1500]
+        TfidfVectorizer__max_features: [500, 1000]
         TfidfVectorizer__ngram_range: [[1, 1], [1, 2]]
-      needs_dense: [4]
+      needs_dense: []
       incompatible_models: []
-```
-The database where the work will be done is required, along with the operations the user wants for preprocessing, topic modeling, or classification. Each step has an option to enable or disable it.
 
-Then:
-```bash
-python main.py pipeline.yml
+# 8. Wordclouds (Unicode-safe PNGs saved to experiments/run_<id>/artifacts/wordclouds/)
+wordclouds:
+  enabled: false
+  corpus_wide: true
+  per_label: true
+  max_words: 100
+  width: 800
+  height: 400
+  background_color: white
+  colormap: viridis
+
+# 9. Private Colab bundle settings (used by `yamelias colab pack`)
+colab:
+  repo_url: https://github.com/slypidev/yamelias.git
+  branch: main
+  accelerator: gpu                   # cpu | gpu | tpu
+  extras: [optuna, embeddings]
+  token_secret_name: YAMELIAS_GH_TOKEN
+  drive_root: MyDrive/yamelias       # Optional Google Drive folder for zero-local-disk persistence
 ```
 
-There is a report merger script. Usage:
+---
+
+## CLI Quick Reference
+
+| Command | Purpose |
+| :--- | :--- |
+| `yamelias validate <config.yml> [--check-files]` | Validate YAML schema, env vars, sklearn combos, and input paths before execution. |
+| `yamelias run <config.yml> [--only <stage>]` | Run all enabled stages or one isolated stage (`preprocessing`, `topic_modeling`, `classification`). |
+| `yamelias-preprocess` / `yamelias-topic` / `yamelias-classify` | Standalone per-step CLI wrappers. |
+| `yamelias predict --model <m.joblib> (--text '...' \| --input <file>)` | SHA-256 verified inference with training cleaning & plugin parity (`--no-clean` to opt out). |
+| `yamelias plugins list` | Inspect installed `yamelias.plugins` entry points safely without importing code. |
+| `yamelias colab pack <config.yml> --stage <stage>` | Generate redacted config, Parquet snapshot, and nbformat v4.5 notebook for Colab / `colab-mcp`. |
+| `yamelias-report merge <r1.html> <r2.html> ...` | Merge standalone HTML reports into a sandboxed viewer (`sandbox="allow-scripts"`). |
+| `yamelias-report compare <run_A> <run_B>` | Compare two runs (metric deltas, redacted config diff, input hashes) as HTML + JSON. |
+
+---
+
+## Extending with Plugins
+
+External packages expose plugins under a single entry-point group (`yamelias.plugins`) returning a `PluginSpec`:
+
+```toml
+# In your plugin package's pyproject.toml
+[project.entry-points."yamelias.plugins"]
+strip_accents = "my_pkg.transforms:register_strip_accents"
+```
+
+```python
+from yamelias.core.plugins import PluginSpec
+
+def register_strip_accents() -> PluginSpec:
+    return PluginSpec(
+        name="strip_accents",
+        kind="preprocessor",
+        factory=lambda text: text.replace("á", "a"),
+        version="1.0.0",
+    )
+```
+
+Enable it explicitly in YAML (`plugins.enabled: [strip_accents]`) and reference `"strip_accents"` in `config.transforms`.
+
+---
+
+## Security & Reproducibility Guarantees
+
+- **No plaintext secrets**: literal `password` values in YAML fail pre-flight (`YAM-CFG-003`), and `manifest.json` / Colab bundles always use `redact_config`.
+- **Single-read SHA-256 model integrity**: `yamelias predict` reads `.joblib` bytes once, checks SHA-256 against the trusted `manifest.json` before unpickling from memory (eliminating TOCTOU drift). *Never load a `.joblib` + `manifest.json` pair from an untrusted third party.*
+- **Strict plugin allowlist**: `yamelias plugins list` and `PluginRegistry` never call `EntryPoint.load()` unless the plugin is explicitly allow-listed in `plugins.enabled`.
+- **XSS-safe standalone reports**: Jinja2 `select_autoescape()` is enabled across all HTML templates, merged iframes run under `sandbox="allow-scripts"` (without `allow-same-origin`), and standalone reports work completely offline (note: optional pyLDAvis interactive iframes embed pyLDAvis's standard CDN script bundle).
+
+---
+
+## Running Tests
+
+All local unit and integration tests run lightweight (`n_jobs=1`, `<6s`, no MySQL or GPU required):
+
 ```bash
-python report_merger.py <path_to_report_1> ... <path_to_report_n>
+python -m unittest discover -s tests -v
 ```
