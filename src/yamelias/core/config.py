@@ -346,6 +346,40 @@ class WordcloudConfig(BaseModel):
     colormap: str = "viridis"
 
 
+_COLAB_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+_COLAB_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_COLAB_EXTRA_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+class ColabConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    repo_url: str = "https://github.com/slypidev/yamelias.git"
+    branch: str = "main"
+    accelerator: Literal["cpu", "gpu", "tpu"] = "gpu"
+    extras: list[str] = Field(default_factory=lambda: ["optuna", "embeddings"])
+    token_secret_name: str = "YAMELIAS_GH_TOKEN"
+    command_prefix: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_colab_security(self) -> ColabConfig:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(self.repo_url)
+        if parsed.scheme not in {"https"} or not parsed.netloc:
+            raise ValueError("colab.repo_url must be a valid https:// repository URL.")
+        if "@" in parsed.netloc or parsed.username or parsed.password:
+            raise ValueError("colab.repo_url must not contain embedded credentials or tokens.")
+        if not _COLAB_REF_RE.fullmatch(self.branch) or self.branch.startswith("-") or ".." in self.branch:
+            raise ValueError(f"Unsafe git branch name '{self.branch}' in colab.branch.")
+        if not _COLAB_IDENT_RE.fullmatch(self.token_secret_name):
+            raise ValueError(f"Invalid secret name '{self.token_secret_name}' in colab.token_secret_name.")
+        for extra in self.extras:
+            if not _COLAB_EXTRA_RE.fullmatch(extra):
+                raise ValueError(f"Invalid extra name '{extra}' in colab.extras.")
+        return self
+
+
 class PipelineConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -357,6 +391,7 @@ class PipelineConfig(BaseModel):
     topic_modeling: TopicModelingConfig = Field(default_factory=TopicModelingConfig)
     classification: ClassificationConfig = Field(default_factory=ClassificationConfig)
     wordclouds: WordcloudConfig = Field(default_factory=WordcloudConfig)
+    colab: ColabConfig = Field(default_factory=ColabConfig)
 
     @model_validator(mode="before")
     @classmethod

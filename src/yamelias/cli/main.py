@@ -159,5 +159,65 @@ def plugins_list_cmd() -> None:
         click.echo(f"{dist}:{item['name']} (v{item['version']})")
 
 
+@cli.group("colab")
+def colab_group() -> None:
+    """Pack and run pipeline stages on private Google Colab."""
+
+
+@colab_group.command("pack")
+@click.argument("config_path", type=click.Path(exists=False))
+@click.option(
+    "--stage",
+    type=click.Choice(["preprocessing", "topic_modeling", "classification"]),
+    required=True,
+    help="Pipeline stage to pack for Colab execution.",
+)
+@click.option("--output-dir", default="colab_bundle", show_default=True)
+def colab_pack_cmd(config_path: str, stage: str, output_dir: str) -> None:
+    """Pack redacted config, data snapshot, and nbformat v4 notebook for private Colab / colab-mcp."""
+    from yamelias.colab.runner import ColabStepRunner
+
+    try:
+        cfg = load_and_validate_config(config_path, check_files=False)
+        runner = ColabStepRunner(cfg.colab)
+        bundle = runner.pack_step_bundle(config_path, stage=stage, output_dir=output_dir)  # type: ignore[arg-type]
+    except YameliasError as exc:
+        click.echo(str(exc), err=True)
+        sys.exit(1)
+    click.echo(
+        f"Packed Colab bundle for '{bundle.stage}' at {bundle.bundle_dir} "
+        f"(notebook: {bundle.notebook_path.name})."
+    )
+
+
+@colab_group.command("run")
+@click.argument("config_path", type=click.Path(exists=False))
+@click.option(
+    "--stage",
+    type=click.Choice(["preprocessing", "topic_modeling", "classification"]),
+    required=True,
+    help="Pipeline stage to run on Colab.",
+)
+@click.option("--output-dir", default="colab_bundle", show_default=True)
+@click.option("--dry-run", is_flag=True, help="Pack bundle and print CLI commands without executing.")
+def colab_run_cmd(config_path: str, stage: str, output_dir: str, dry_run: bool) -> None:
+    """Pack and execute a stage via google-colab-cli (or --dry-run to inspect commands)."""
+    from yamelias.colab.runner import ColabStepRunner
+
+    try:
+        cfg = load_and_validate_config(config_path, check_files=False)
+        runner = ColabStepRunner(cfg.colab)
+        bundle = runner.pack_step_bundle(config_path, stage=stage, output_dir=output_dir)  # type: ignore[arg-type]
+        result = runner.run_via_cli(bundle, dry_run=dry_run)
+    except YameliasError as exc:
+        click.echo(str(exc), err=True)
+        sys.exit(1)
+    if dry_run:
+        for cmd in result.commands:
+            click.echo("DRY-RUN: " + " ".join(cmd))
+    else:
+        click.echo(f"Colab stage '{result.stage}' completed cleanly from {result.bundle_dir}.")
+
+
 if __name__ == "__main__":
     cli()
