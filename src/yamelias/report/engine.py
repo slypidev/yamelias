@@ -36,6 +36,15 @@ def _default_templates_dir() -> Path:
     )
 
 
+def _plotly_js_version() -> str:
+    try:
+        from plotly.offline import get_plotlyjs_version
+
+        return str(get_plotlyjs_version())
+    except Exception:
+        return "2.35.2"
+
+
 def _make_jinja_env(templates_dir: Path) -> jinja2.Environment:
     return jinja2.Environment(
         loader=jinja2.FileSystemLoader(str(templates_dir)),
@@ -61,6 +70,7 @@ class ReportEngine:
         self.date = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         self._uid = uuid.uuid4().hex[:6]
         self.labels: dict[str, dict[str, Any]] = {}
+        self._has_plotly = False
 
     def add_label(
         self,
@@ -117,6 +127,31 @@ class ReportEngine:
             label_name,
             section_title,
             {"type": "metrics", "metrics": list(metrics)},
+        )
+
+    def add_plotly(
+        self,
+        label_name: str,
+        section_title: str,
+        figure: Any,
+        *,
+        height: int = 400,
+        title: str | None = None,
+    ) -> None:
+        """Add an interactive Plotly figure using a single shared Plotly JS bundle."""
+        if figure is None:
+            return
+        spec = json.loads(figure.to_json())
+        self._has_plotly = True
+        self.add_content(
+            label_name,
+            section_title,
+            {
+                "type": "plotly",
+                "spec": spec,
+                "height": int(height),
+                "title": title,
+            },
         )
 
     def add_html(
@@ -189,6 +224,8 @@ class ReportEngine:
             report_title=self.title,
             report_date=self.date,
             labels=labels_list,
+            has_plotly=self._has_plotly,
+            plotly_js_version=_plotly_js_version() if self._has_plotly else "",
         )
         html_path.write_text(rendered, encoding="utf-8")
 

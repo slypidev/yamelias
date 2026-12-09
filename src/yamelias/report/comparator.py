@@ -12,6 +12,7 @@ from typing import Any
 import pandas as pd
 
 from yamelias.core.errors import DataError
+from yamelias.report.charts import build_run_comparison_chart
 from yamelias.report.engine import ReportEngine
 
 _EXACT_SENSITIVE_KEYS = frozenset(
@@ -278,6 +279,17 @@ def compare_runs(
     rep.add_label("Classification Metrics", hide_label_badge=True)
     rep.add_section("Classification Metrics", "Model-by-Model Delta (Run B - Run A)")
     if metric_rows:
+        rep.add_plotly(
+            "Classification Metrics",
+            "Model-by-Model Delta (Run B - Run A)",
+            build_run_comparison_chart(
+                metric_rows,
+                run_a_name=dir_a.name,
+                run_b_name=dir_b.name,
+            ),
+            height=400,
+            title="Run A vs Run B Test F1",
+        )
         rep.add_table(
             "Classification Metrics",
             "Model-by-Model Delta (Run B - Run A)",

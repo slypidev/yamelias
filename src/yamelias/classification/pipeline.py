@@ -22,7 +22,7 @@ from sklearn.ensemble import (
 )
 from sklearn.feature_extraction.text import CountVectorizer, HashingVectorizer, TfidfVectorizer
 from sklearn.linear_model import LogisticRegression, RidgeClassifier, SGDClassifier
-from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
+from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_score, recall_score
 from sklearn.model_selection import (
     GridSearchCV,
     GroupKFold,
@@ -80,6 +80,8 @@ class ClassificationRunResult:
     model_artifacts: dict[str, dict[str, str]] = field(default_factory=dict)
     failures_df: pd.DataFrame = field(default_factory=pd.DataFrame)
     label_classes: list[str] = field(default_factory=list)
+    best_model_slug: str | None = None
+    best_confusion_matrix: list[list[int]] | None = None
 
 
 VECTORIZER_MAP: dict[str, Any] = {
@@ -318,6 +320,8 @@ def run_classification(
     records: list[dict[str, Any]] = []
     artifacts: dict[str, dict[str, str]] = {}
     failure_rows: list[dict[str, Any]] = []
+    confusion_matrices: dict[str, list[list[int]]] = {}
+    label_indices = list(range(len(split.label_encoder.classes_)))
 
     for spec in specs:
         search_kwargs = copy.deepcopy(config.search.parameters)
@@ -371,6 +375,10 @@ def run_classification(
         y_pred = best_model.predict(split.x_test)
 
         slug = f"{spec.vectorizer_name}_{spec.model_id}".replace(" ", "_")
+        confusion_matrices[slug] = [
+            [int(v) for v in row]
+            for row in confusion_matrix(split.y_test, y_pred, labels=label_indices).tolist()
+        ]
         model_file = out_path / f"{slug}.joblib"
         joblib.dump(best_model, model_file)
         artifacts[slug] = {
@@ -419,10 +427,16 @@ def run_classification(
     results_df = pd.DataFrame(records).sort_values(by="test_f1_macro", ascending=False).reset_index(drop=True)
     results_df.to_csv(out_path / "results.csv", index=False, encoding="utf-8")
     failures_df = pd.DataFrame(failure_rows)
+    best_slug: str | None = None
+    if not results_df.empty:
+        top = results_df.iloc[0]
+        best_slug = f"{top['vectorizer']}_{top['model_id']}".replace(" ", "_")
 
     return ClassificationRunResult(
         results_df=results_df,
         model_artifacts=artifacts,
         failures_df=failures_df,
         label_classes=split.label_encoder.classes_.tolist(),
+        best_model_slug=best_slug,
+        best_confusion_matrix=confusion_matrices.get(best_slug) if best_slug else None,
     )

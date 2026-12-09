@@ -27,6 +27,7 @@ def _execute_topic_stage(
     *,
     use_spacy_topic: bool,
 ) -> dict[str, Any]:
+    from yamelias.report.charts import build_topic_trials_chart
     from yamelias.topic.pipeline import run_topic_modeling
 
     topic_dir = run_dir / "topic_modeling"
@@ -64,6 +65,14 @@ def _execute_topic_stage(
                 f"Best K={item.best_num_topics} | Coherence={item.best_coherence:.4f} | "
                 f"Log-Perplexity={item.best_log_perplexity:.4f} (Perplexity={item.best_perplexity:.2f})",
             )
+        if item.trials:
+            rep.add_plotly(
+                item.label,
+                section_title,
+                build_topic_trials_chart(item.trials, label=item.label, engine=item.engine),
+                height=360,
+                title=f"Topic sweep - {item.label}",
+            )
         if item.pyldavis_html:
             rep.add_html(
                 item.label,
@@ -83,6 +92,11 @@ def _execute_classification_stage(
     run_dir: Path,
 ) -> dict[str, Any]:
     from yamelias.classification.pipeline import run_classification
+    from yamelias.report.charts import (
+        build_classification_comparison_chart,
+        build_confusion_matrix_chart,
+        build_efficiency_scatter_chart,
+    )
 
     cls_dir = run_dir / "classification"
     cls_dir.mkdir(parents=True, exist_ok=True)
@@ -96,6 +110,46 @@ def _execute_classification_stage(
 
     rep = ReportEngine(title="Classification Report", output_dir=cls_dir)
     rep.add_label("Model Comparison", hide_label_badge=True)
+    if not cls_result.results_df.empty:
+        top = cls_result.results_df.iloc[0]
+        rep.add_section("Model Comparison", "Overview & Interactive Charts")
+        rep.add_metrics(
+            "Model Comparison",
+            "Overview & Interactive Charts",
+            [
+                {"label": "Best Model", "value": f"{top['vectorizer']} · {top['model_name']}"},
+                {"label": "Best Test F1", "value": f"{float(top['test_f1_macro']):.4f}", "tone": "pos"},
+                {"label": "Best Test Accuracy", "value": f"{float(top['test_accuracy']):.4f}"},
+                {"label": "Pipelines Evaluated", "value": str(len(cls_result.results_df))},
+            ],
+        )
+        rep.add_plotly(
+            "Model Comparison",
+            "Overview & Interactive Charts",
+            build_classification_comparison_chart(cls_result.results_df),
+            height=420,
+            title="Classification Performance Comparison",
+        )
+        if cls_result.best_confusion_matrix and cls_result.label_classes and cls_result.best_model_slug:
+            rep.add_plotly(
+                "Model Comparison",
+                "Overview & Interactive Charts",
+                build_confusion_matrix_chart(
+                    cls_result.best_confusion_matrix,
+                    cls_result.label_classes,
+                    model_slug=cls_result.best_model_slug,
+                ),
+                height=380,
+                title="Best Model Confusion Matrix",
+            )
+        if len(cls_result.results_df) >= 2:
+            rep.add_plotly(
+                "Model Comparison",
+                "Overview & Interactive Charts",
+                build_efficiency_scatter_chart(cls_result.results_df),
+                height=380,
+                title="F1 vs Fit Time Trade-off",
+            )
     rep.add_section("Model Comparison", "Metrics Table")
     rep.add_df_as_table("Model Comparison", "Metrics Table", cls_result.results_df)
     if not cls_result.failures_df.empty:
@@ -164,11 +218,36 @@ def run_pipeline(
         summary["corpus_rows"] = len(corpus_df)
 
         if profiles:
+            from yamelias.report.charts import build_label_distribution_chart
+
             rep = ReportEngine(title="Preprocessing Report", output_dir=prep_dir)
             for entry in profiles:
                 src = entry["source"]
                 rep.add_label(src, hide_label_badge=False)
                 rep.add_section(src, "Before vs After Cleaning")
+                rep.add_metrics(
+                    src,
+                    "Before vs After Cleaning",
+                    [
+                        {"label": "Rows Before", "value": str(entry["before"].get("total_rows", 0))},
+                        {"label": "Rows After", "value": str(entry["after"].get("total_rows", 0))},
+                        {
+                            "label": "Avg Words (Before → After)",
+                            "value": f"{entry['before'].get('avg_word_count', 0)} → {entry['after'].get('avg_word_count', 0)}",
+                        },
+                    ],
+                )
+                rep.add_plotly(
+                    src,
+                    "Before vs After Cleaning",
+                    build_label_distribution_chart(
+                        entry["before"].get("label_distribution"),
+                        entry["after"].get("label_distribution"),
+                        source_name=src,
+                    ),
+                    height=360,
+                    title=f"Label distribution - {src}",
+                )
                 rep.add_table(
                     src,
                     "Before vs After Cleaning",

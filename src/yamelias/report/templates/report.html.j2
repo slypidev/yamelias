@@ -376,6 +376,23 @@
       border-radius: 8px;
       background: #ffffff;
     }
+    .plotly-block {
+      width: 100%;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      padding: 0.45rem 0.5rem;
+      overflow-x: auto;
+    }
+    .yamelias-plotly {
+      width: 100%;
+    }
+    .plotly-fallback {
+      margin: 0.5rem;
+      color: var(--muted);
+      font-size: 0.84rem;
+      font-style: italic;
+    }
     .empty-state {
       margin: 0;
       color: var(--muted);
@@ -385,6 +402,9 @@
   </style>
 </head>
 <body>
+{% if has_plotly %}
+<script src="https://cdn.plot.ly/plotly-{{ plotly_js_version | default('2.35.2') }}.min.js"></script>
+{% endif %}
 
 <header class="report-header">
   <div class="header-brand">
@@ -510,6 +530,12 @@
                         {% if item.legend %}<p class="image-legend">{{ item.legend }}</p>{% endif %}
                       </div>
 
+                    {% elif item.type == "plotly" %}
+                      <div class="plotly-block">
+                        <div class="yamelias-plotly" data-height="{{ item.height | default(400) }}"></div>
+                        <script type="application/json" class="yamelias-plotly-spec">{{ item.spec | tojson }}</script>
+                      </div>
+
                     {% elif item.type == "html" %}
                       {% if item.use_iframe | default(false) %}
                         <div class="html-block">
@@ -543,7 +569,70 @@
   function toggleSection(btn) {
     const expanded = btn.getAttribute("aria-expanded") === "true";
     btn.setAttribute("aria-expanded", String(!expanded));
-    btn.nextElementSibling.classList.toggle("hidden", expanded);
+    const body = btn.nextElementSibling;
+    body.classList.toggle("hidden", expanded);
+    if (!expanded && typeof Plotly !== "undefined") {
+      body.querySelectorAll(".yamelias-plotly").forEach(el => {
+        try { Plotly.Plots.resize(el); } catch {}
+      });
+    }
+  }
+
+  function getPlotlyThemeColors() {
+    const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+    return {
+      fontColor: isDark ? "#edf2ef" : "#161b18",
+      gridColor: isDark ? "#2a3630" : "#dfe4e0",
+    };
+  }
+
+  function renderPlotlyCharts() {
+    const nodes = document.querySelectorAll(".yamelias-plotly");
+    if (!nodes.length) return;
+    if (typeof Plotly === "undefined") {
+      nodes.forEach(el => {
+        el.innerHTML = '<p class="plotly-fallback">Interactive chart requires Plotly.js (unavailable offline).</p>';
+      });
+      return;
+    }
+    const { fontColor, gridColor } = getPlotlyThemeColors();
+    nodes.forEach(el => {
+      try {
+        const specEl = el.parentElement && el.parentElement.querySelector("script.yamelias-plotly-spec");
+        const spec = JSON.parse((specEl && specEl.textContent) || "{}");
+        const layout = Object.assign({}, spec.layout || {}, {
+          paper_bgcolor: "rgba(0,0,0,0)",
+          plot_bgcolor: "rgba(0,0,0,0)",
+          font: Object.assign({}, (spec.layout && spec.layout.font) || {}, { color: fontColor }),
+        });
+        ["xaxis", "yaxis", "yaxis2"].forEach(ax => {
+          if (layout[ax]) {
+            layout[ax] = Object.assign({}, layout[ax], { gridcolor: gridColor, zerolinecolor: gridColor });
+          } else if (ax !== "yaxis2") {
+            layout[ax] = { gridcolor: gridColor, zerolinecolor: gridColor };
+          }
+        });
+        Plotly.newPlot(el, spec.data || [], layout, { responsive: true, displaylogo: false });
+      } catch (err) {
+        el.innerHTML = '<p class="plotly-fallback">Could not render interactive chart.</p>';
+      }
+    });
+  }
+
+  function rethemePlotlyCharts() {
+    if (typeof Plotly === "undefined") return;
+    const { fontColor, gridColor } = getPlotlyThemeColors();
+    document.querySelectorAll(".yamelias-plotly").forEach(el => {
+      try {
+        Plotly.relayout(el, {
+          "font.color": fontColor,
+          "xaxis.gridcolor": gridColor,
+          "yaxis.gridcolor": gridColor,
+          "xaxis.zerolinecolor": gridColor,
+          "yaxis.zerolinecolor": gridColor,
+        });
+      } catch {}
+    });
   }
 
   // Theme initialization & persistence
@@ -558,14 +647,18 @@
         const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
         document.documentElement.setAttribute("data-theme", next);
         try { localStorage.setItem("yamelias-theme", next); } catch {}
+        rethemePlotlyCharts();
       });
     }
     window.addEventListener("message", ev => {
       if (ev.data && ev.data.type === "yamelias-theme" && (ev.data.theme === "dark" || ev.data.theme === "light")) {
         document.documentElement.setAttribute("data-theme", ev.data.theme);
+        rethemePlotlyCharts();
       }
     });
   })();
+
+  renderPlotlyCharts();
 
   // Expand / collapse all sections
   (function initExpandAll() {
