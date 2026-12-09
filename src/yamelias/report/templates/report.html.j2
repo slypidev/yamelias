@@ -595,6 +595,8 @@
       gridColor: isDark ? "#2a3630" : "#dfe4e0",
       menuBg: isDark ? "#1f2824" : "#f0f3f1",
       menuBorder: isDark ? "#3b4c44" : "#cfd7d2",
+      hoverBg: isDark ? "#171e1b" : "#ffffff",
+      hoverBorder: isDark ? "#34d399" : "#1f6f50",
     };
   }
 
@@ -607,7 +609,7 @@
       });
       return;
     }
-    const { fontColor, gridColor, menuBg, menuBorder } = getPlotlyThemeColors();
+    const { fontColor, gridColor, menuBg, menuBorder, hoverBg, hoverBorder } = getPlotlyThemeColors();
     nodes.forEach(el => {
       try {
         const specEl = el.parentElement && el.parentElement.querySelector("script.yamelias-plotly-spec");
@@ -616,6 +618,11 @@
           paper_bgcolor: "rgba(0,0,0,0)",
           plot_bgcolor: "rgba(0,0,0,0)",
           font: Object.assign({}, (spec.layout && spec.layout.font) || {}, { color: fontColor }),
+          hoverlabel: Object.assign({}, (spec.layout && spec.layout.hoverlabel) || {}, {
+            bgcolor: hoverBg,
+            bordercolor: hoverBorder,
+            font: { color: fontColor, size: 12 },
+          }),
         });
         ["xaxis", "yaxis", "yaxis2"].forEach(ax => {
           if (layout[ax]) {
@@ -638,11 +645,14 @@
 
   function rethemePlotlyCharts() {
     if (typeof Plotly === "undefined") return;
-    const { fontColor, gridColor, menuBg, menuBorder } = getPlotlyThemeColors();
+    const { fontColor, gridColor, menuBg, menuBorder, hoverBg, hoverBorder } = getPlotlyThemeColors();
     document.querySelectorAll(".yamelias-plotly").forEach(el => {
       try {
         const update = {
           "font.color": fontColor,
+          "hoverlabel.bgcolor": hoverBg,
+          "hoverlabel.bordercolor": hoverBorder,
+          "hoverlabel.font.color": fontColor,
           "xaxis.gridcolor": gridColor,
           "yaxis.gridcolor": gridColor,
           "xaxis.zerolinecolor": gridColor,

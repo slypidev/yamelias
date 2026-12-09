@@ -269,6 +269,18 @@ def profile_dataset(
                 entry_row[col] = (val[:157] + "...") if len(val) > 160 else val
             sample_rows.append(entry_row)
 
+    column_info: list[dict[str, Any]] = []
+    for col in df.columns:
+        series = df[col]
+        column_info.append(
+            {
+                "column": str(col),
+                "dtype": str(series.dtype),
+                "non_null": int(series.notna().sum()),
+                "unique_values": int(series.nunique(dropna=True)),
+            }
+        )
+
     return {
         "total_rows": total_rows,
         "sampled_rows": len(sample),
@@ -281,6 +293,7 @@ def profile_dataset(
         "languages": _sample_languages(text_list) if detect_language else {},
         "pos_distribution": _sample_pos_distribution(text_list) if compute_pos else {},
         "sample_rows": sample_rows,
+        "column_info": column_info,
     }
 
 

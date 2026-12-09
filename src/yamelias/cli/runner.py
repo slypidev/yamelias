@@ -158,7 +158,6 @@ def _execute_classification_stage(
             "Model Performance",
             "Train vs Test & Overfitting Pitfalls",
             build_overfitting_gap_chart(cls_result.results_df),
-            height=400,
             title="Overfitting Gap (Test F1 − Train F1)",
         )
 
@@ -168,9 +167,24 @@ def _execute_classification_stage(
                 "Model Performance",
                 "Execution Efficiency",
                 build_efficiency_scatter_chart(cls_result.results_df),
-                height=380,
-                title="Test F1 vs Fit Time",
+                title="Test F1 vs Fit Time (Median Quadrants)",
             )
+
+        rep.add_section("Model Performance", "Run Options Summary", collapsed=True)
+        rep.add_table(
+            "Model Performance",
+            "Run Options Summary",
+            columns=["option", "value"],
+            rows=[
+                {"option": "split.strategy", "value": str(cfg.classification.split.strategy)},
+                {"option": "test_size", "value": str(cfg.classification.test_size)},
+                {"option": "elements", "value": str(cfg.classification.elements)},
+                {"option": "balance_scope", "value": str(cfg.classification.balance_scope)},
+                {"option": "cv.method", "value": f"{cfg.classification.cv.method} ({cfg.classification.cv.parameters})"},
+                {"option": "search.method", "value": f"{cfg.classification.search.method} ({cfg.classification.search.parameters})"},
+                {"option": "random_state", "value": str(runtime.random_state)},
+            ],
+        )
 
     if cls_result.confusion_matrices and cls_result.label_classes:
         rep.add_label("Confusion Matrix", hide_label_badge=True)
@@ -386,12 +400,30 @@ def run_pipeline(
                 # POS Tag Distribution (if spaCy en_core_web_sm was available)
                 pos_dist = after.get("pos_distribution") or {}
                 if pos_dist:
-                    rep.add_section(src, "POS Tag Distribution")
+                    rep.add_section(
+                        src,
+                        "POS Tag Distribution",
+                        description=(
+                            "Universal POS tags: NOUN=Noun · PROPN=Proper noun · VERB=Verb · ADJ=Adjective · "
+                            "ADV=Adverb · NUM=Number · ADP=Preposition · AUX=Auxiliary · PRON=Pronoun · DET=Determiner."
+                        ),
+                    )
                     rep.add_plotly(
                         src,
                         "POS Tag Distribution",
                         build_pos_distribution_chart(pos_dist, source_name=src),
                         title="POS Tag Distribution (Sampled)",
+                    )
+
+                # Dataset Columns & Unique Values summary
+                col_info = before.get("column_info") or after.get("column_info") or []
+                if col_info:
+                    rep.add_section(src, "Columns & Unique Values", collapsed=True)
+                    rep.add_table(
+                        src,
+                        "Columns & Unique Values",
+                        columns=["column", "dtype", "non_null", "unique_values"],
+                        rows=col_info,
                     )
 
                 # Dataset Sample Preview (after cleaning)

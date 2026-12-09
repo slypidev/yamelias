@@ -9,7 +9,84 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-_PALETTE = ("#1f6f50", "#2563eb", "#d97706", "#7c3aed", "#0891b2", "#dc2626")
+_PALETTE = ("#1f6f50", "#2563eb", "#d97706", "#7c3aed", "#0891b2", "#dc2626", "#db2777", "#65a30d")
+_MARKER_SYMBOLS = ("circle", "diamond", "square", "triangle-up", "cross", "star", "hexagon", "pentagon")
+
+_VEC_SHORT_NAMES: dict[str, str] = {
+    "tfidfvectorizer": "TFIDF",
+    "countvectorizer": "Count",
+    "hashingvectorizer": "Hash",
+    "sentencetransformervectorizer": "Embed",
+}
+
+_MODEL_SHORT_NAMES: dict[str, str] = {
+    "logistic regression": "LogReg",
+    "logisticregression": "LogReg",
+    "linear svc": "LinearSVC",
+    "linearsvc": "LinearSVC",
+    "multinomial nb": "MNB",
+    "multinomialnb": "MNB",
+    "complement nb": "CompNB",
+    "complementnb": "CompNB",
+    "bernoulli nb": "BernNB",
+    "bernoullinb": "BernNB",
+    "gaussian nb": "GaussNB",
+    "gaussiannb": "GaussNB",
+    "random forest": "RF",
+    "randomforestclassifier": "RF",
+    "extra trees": "ExtraTrees",
+    "extratreesclassifier": "ExtraTrees",
+    "gradient boosting": "GBM",
+    "gradientboostingclassifier": "GBM",
+    "decision tree": "DT",
+    "decisiontreeclassifier": "DT",
+    "kneighborsclassifier": "KNN",
+    "ridgeclassifier": "Ridge",
+    "sgdclassifier": "SGD",
+    "mlpclassifier": "MLP",
+    "xgbclassifier": "XGB",
+    "lgbmclassifier": "LGBM",
+    "calibratedclassifiercv": "CalSVC",
+    "adaboostclassifier": "AdaBoost",
+    "dummyclassifier": "Dummy",
+}
+
+
+def short_vectorizer_name(name: str) -> str:
+    cleaned = str(name).strip()
+    mapped = _VEC_SHORT_NAMES.get(cleaned.lower())
+    if mapped:
+        return mapped
+    return cleaned.replace("Vectorizer", "").strip() or cleaned
+
+
+def short_model_name(name: str) -> str:
+    cleaned = str(name).strip()
+    mapped = _MODEL_SHORT_NAMES.get(cleaned.lower())
+    if mapped:
+        return mapped
+    return cleaned.replace("Classifier", "").strip() or cleaned
+
+
+def format_pipeline_labels(df: pd.DataFrame) -> list[str]:
+    """Return unique concise ``Algorithm_Vectorizer`` labels for classification charts."""
+    raw_labels: list[str] = []
+    for _, row in df.iterrows():
+        algo = short_model_name(str(row.get("model_name") or row.get("model_id", "Model")))
+        vec = short_vectorizer_name(str(row.get("vectorizer", "Vec")))
+        raw_labels.append(f"{algo}_{vec}")
+
+    counts: dict[str, int] = {}
+    for lbl in raw_labels:
+        counts[lbl] = counts.get(lbl, 0) + 1
+
+    out: list[str] = []
+    for (_, row), lbl in zip(df.iterrows(), raw_labels):
+        if counts[lbl] > 1:
+            out.append(f"{lbl} ({row.get('model_id', '')})")
+        else:
+            out.append(lbl)
+    return out
 
 
 def _base_layout(*, title: str, height: int = 400) -> dict[str, Any]:
@@ -212,11 +289,9 @@ def build_classification_comparison_chart(results_df: pd.DataFrame) -> go.Figure
         return None
 
     df = results_df.sort_values(by="test_f1_macro", ascending=False).reset_index(drop=True)
-    pipeline_labels = [
-        f"{row['vectorizer']} · {row.get('model_name', row['model_id'])}"
-        for _, row in df.iterrows()
-    ]
+    pipeline_labels = format_pipeline_labels(df)
     custom_hover = [
+        f"Full: {row.get('model_name', row['model_id'])} ({row['vectorizer']})<br>"
         f"Fit: {row.get('fit_seconds', 'n/a')}s<br>Params: {row.get('best_params', '')}"
         for _, row in df.iterrows()
     ]
@@ -260,10 +335,7 @@ def build_train_vs_test_f1_chart(results_df: pd.DataFrame) -> go.Figure | None:
         return None
 
     df = results_df.sort_values(by="test_f1_macro", ascending=True).reset_index(drop=True)
-    labels = [
-        f"{row['vectorizer']} · {row.get('model_name', row['model_id'])}"
-        for _, row in df.iterrows()
-    ]
+    labels = format_pipeline_labels(df)
     train_vals = [round(float(v), 4) for v in df["train_f1_macro"].tolist()]
     test_vals = [round(float(v), 4) for v in df["test_f1_macro"].tolist()]
 
@@ -302,7 +374,7 @@ def build_train_vs_test_f1_chart(results_df: pd.DataFrame) -> go.Figure | None:
 
 
 def build_overfitting_gap_chart(results_df: pd.DataFrame) -> go.Figure | None:
-    """Bar chart of Test - Train F1 gap with -0.05 / -0.12 overfitting warning thresholds."""
+    """Bar chart of Test - Train F1 gap with clean legend-based overfitting warning lines."""
     if results_df.empty:
         return None
     if "f1_gap" in results_df.columns:
@@ -315,54 +387,52 @@ def build_overfitting_gap_chart(results_df: pd.DataFrame) -> go.Figure | None:
     else:
         return None
 
-    labels = [
-        f"{row['vectorizer']} · {row.get('model_name', row['model_id'])}"
-        for _, row in results_df.iterrows()
-    ]
+    labels = format_pipeline_labels(results_df)
     colors = [
         _PALETTE[5] if g < -0.12 else (_PALETTE[2] if g < -0.05 else _PALETTE[0])
         for g in gaps
     ]
     med_gap = round(float(median(gaps)), 4)
 
-    fig = go.Figure(
-        data=go.Bar(
+    fig = go.Figure()
+    fig.add_trace(
+        go.Bar(
+            name="Test − Train F1 Gap",
             x=labels,
             y=gaps,
             marker_color=colors,
             text=[f"{g:+.3f}" for g in gaps],
             textposition="outside",
-            hovertemplate="%{x}<br>Test - Train F1 Gap: %{y:+.4f}<extra></extra>",
+            cliponaxis=False,
+            hovertemplate="%{x}<br>Test − Train F1 Gap: %{y:+.4f}<extra></extra>",
         )
     )
-    fig.add_hline(
-        y=-0.05,
-        line_dash="dash",
-        line_color=_PALETTE[2],
-        annotation_text="Moderate Overfit (-0.05)",
-        annotation_position="bottom right",
-    )
-    fig.add_hline(
-        y=-0.12,
-        line_dash="dash",
-        line_color=_PALETTE[5],
-        annotation_text="Severe Overfit (-0.12)",
-        annotation_position="bottom right",
-    )
-    fig.add_hline(
-        y=med_gap,
-        line_dash="dot",
-        line_color=_PALETTE[3],
-        annotation_text=f"Median ({med_gap:+.3f})",
-        annotation_position="top left",
-    )
-    y_min = min(-0.16, min(gaps) - 0.05)
-    y_max = max(0.06, max(gaps) + 0.05)
+    # Render threshold & median reference lines as legend-toggleable traces (no text overlap on bars)
+    for line_name, y_val, color, dash in (
+        ("Moderate Overfit (-0.05)", -0.05, _PALETTE[2], "dash"),
+        ("Severe Overfit (-0.12)", -0.12, _PALETTE[5], "dash"),
+        (f"Median Gap ({med_gap:+.3f})", med_gap, _PALETTE[3], "dot"),
+    ):
+        fig.add_trace(
+            go.Scatter(
+                name=line_name,
+                x=labels,
+                y=[y_val] * len(labels),
+                mode="lines",
+                line={"color": color, "width": 2, "dash": dash},
+                hoverinfo="skip",
+            )
+        )
+
+    y_min = min(-0.16, min(gaps) - 0.045)
+    y_max = max(0.05, max(gaps) + 0.045)
+    layout = _base_layout(title="Overfitting Pitfall Check (Test F1 − Train F1)", height=430)
+    layout["margin"] = {"l": 64, "r": 28, "t": 84, "b": 82}
     fig.update_layout(
-        **_base_layout(title="Overfitting Pitfall Check (Test F1 − Train F1)", height=400),
-        xaxis_title="Pipeline",
+        **layout,
+        xaxis_title="Pipeline (Algorithm_Vectorizer)",
         yaxis_title="F1 Gap (Test − Train)",
-        xaxis={"type": "category", "automargin": True},
+        xaxis={"type": "category", "automargin": True, "tickangle": -20},
         yaxis={"range": [y_min, y_max]},
     )
     return fig
@@ -452,38 +522,91 @@ def build_confusion_matrix_chart(
 
 
 def build_efficiency_scatter_chart(results_df: pd.DataFrame) -> go.Figure | None:
-    """Interactive scatter plot of Test F1 Macro vs Fit Time (seconds) across pipelines."""
+    """Interactive quadrant scatter of Fit Time vs Test F1 with median lines & Best/Worst zones."""
     if results_df.empty or len(results_df) < 2:
         return None
     if "fit_seconds" not in results_df.columns or "test_f1_macro" not in results_df.columns:
         return None
 
-    names = [
-        f"{row['vectorizer']} · {row.get('model_name', row['model_id'])}"
-        for _, row in results_df.iterrows()
-    ]
-    fig = go.Figure(
-        data=go.Scatter(
-            x=results_df["fit_seconds"].astype(float).tolist(),
-            y=results_df["test_f1_macro"].astype(float).tolist(),
-            mode="markers+text",
-            text=names,
-            textposition="top center",
-            marker={
-                "size": 12,
-                "color": results_df["test_f1_macro"].astype(float).tolist(),
-                "colorscale": "Viridis",
-                "showscale": False,
-                "line": {"width": 1, "color": "#ffffff"},
-            },
-            hovertemplate="%{text}<br>Fit time: %{x:.3f}s<br>Test F1: %{y:.4f}<extra></extra>",
+    df = results_df.reset_index(drop=True)
+    short_names = format_pipeline_labels(df)
+    xs = [float(v) for v in df["fit_seconds"].tolist()]
+    ys = [float(v) for v in df["test_f1_macro"].tolist()]
+    med_x = float(median(xs))
+    med_y = float(median(ys))
+
+    x_span = max(xs) - min(xs)
+    x_pad = max(0.08, x_span * 0.14) if x_span > 0 else max(0.2, med_x * 0.25)
+    x_min = max(0.0, min(xs) - x_pad)
+    x_max = max(xs) + x_pad
+
+    y_span = max(ys) - min(ys)
+    y_pad = max(0.04, y_span * 0.25) if y_span > 0 else 0.06
+    y_min = max(0.0, min(ys) - y_pad)
+    y_max = min(1.06, max(ys) + y_pad)
+
+    fig = go.Figure()
+    for idx, (_, row) in enumerate(df.iterrows()):
+        short_lbl = short_names[idx]
+        full_lbl = f"{row.get('model_name', row['model_id'])} ({row['vectorizer']})"
+        fig.add_trace(
+            go.Scatter(
+                name=short_lbl,
+                x=[xs[idx]],
+                y=[ys[idx]],
+                mode="markers",
+                marker={
+                    "size": 13,
+                    "symbol": _MARKER_SYMBOLS[idx % len(_MARKER_SYMBOLS)],
+                    "color": _PALETTE[idx % len(_PALETTE)],
+                    "line": {"width": 1.2, "color": "#ffffff"},
+                },
+                hovertemplate=(
+                    f"<b>{short_lbl}</b><br>{full_lbl}<br>"
+                    "Fit Time: %{x:.3f}s<br>Test F1: %{y:.4f}<extra></extra>"
+                ),
+            )
         )
-    )
+
+    # Median quadrant dividers
+    fig.add_vline(x=med_x, line_dash="dash", line_color="#94a3b8", line_width=1.5)
+    fig.add_hline(y=med_y, line_dash="dash", line_color="#94a3b8", line_width=1.5)
+
+    # Quadrant corner callouts anchored in paper coordinates (zero overlap with points)
+    for ax_x, ax_y, xanchor, yanchor, text, color in (
+        (0.01, 0.99, "left", "top", f"★ Best (Fast & High F1 · med={med_y:.3f})", "#22c55e"),
+        (0.99, 0.99, "right", "top", "Good Enough (Slow & High F1)", "#f59e0b"),
+        (0.01, 0.01, "left", "bottom", f"Fast, Lower F1 (med={med_x:.2f}s)", "#94a3b8"),
+        (0.99, 0.01, "right", "bottom", "Worst (Slow & Lower F1)", "#ef4444"),
+    ):
+        fig.add_annotation(
+            xref="paper",
+            yref="paper",
+            x=ax_x,
+            y=ax_y,
+            xanchor=xanchor,
+            yanchor=yanchor,
+            text=text,
+            showarrow=False,
+            font={"size": 11, "color": color},
+        )
+
+    layout = _base_layout(title="Accuracy vs Speed Trade-off (Median Quadrants)", height=450)
+    layout["margin"] = {"l": 64, "r": 28, "t": 56, "b": 88}
+    layout["legend"] = {
+        "orientation": "h",
+        "yanchor": "top",
+        "y": -0.2,
+        "xanchor": "center",
+        "x": 0.5,
+    }
     fig.update_layout(
-        **_base_layout(title="Accuracy vs Speed Trade-off (Test F1 vs Fit Seconds)", height=380),
+        **layout,
+        hovermode="closest",
         xaxis_title="Fit Time (seconds, lower is faster)",
         yaxis_title="Test F1 Macro (higher is better)",
-        yaxis={"range": [0, 1.08]},
+        xaxis={"range": [x_min, x_max]},
+        yaxis={"range": [y_min, y_max]},
     )
     return fig
 

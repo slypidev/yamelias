@@ -20,6 +20,7 @@ from yamelias.report.charts import (
     build_topic_trials_chart,
     build_train_vs_test_f1_chart,
     build_word_count_histogram_chart,
+    format_pipeline_labels,
     summarize_hardest_texts,
 )
 from yamelias.report.engine import ReportEngine, merge_reports
@@ -90,7 +91,21 @@ class TestInteractivePlotlyCharts(unittest.TestCase):
 
         fig_eff = build_efficiency_scatter_chart(cls_df)
         self.assertIsNotNone(fig_eff)
+        # Must include vertical + horizontal median lines and 4 quadrant corner labels
+        self.assertEqual(len(fig_eff.layout.shapes), 2)
+        self.assertEqual(len(fig_eff.layout.annotations), 4)
         self.assertIsNone(build_efficiency_scatter_chart(cls_df.head(1)))
+
+        # Algorithm_Vectorizer short labels + duplicate disambiguation
+        short = format_pipeline_labels(cls_df)
+        self.assertEqual(short, ["LogReg_TFIDF", "MNB_Count"])
+        dup_df = pd.DataFrame(
+            [
+                {"vectorizer": "TfidfVectorizer", "model_id": "lr1", "model_name": "Logistic Regression"},
+                {"vectorizer": "TfidfVectorizer", "model_id": "lr2", "model_name": "Logistic Regression"},
+            ]
+        )
+        self.assertEqual(format_pipeline_labels(dup_df), ["LogReg_TFIDF (lr1)", "LogReg_TFIDF (lr2)"])
 
         fig_cm = build_confusion_matrix_chart([[8, 1], [2, 9]], ["fake", "real"], model_slug="Tfidf_lr")
         self.assertIsNotNone(fig_cm)
@@ -235,8 +250,9 @@ class TestInteractivePlotlyCharts(unittest.TestCase):
 
         fig_gap = build_overfitting_gap_chart(df)
         self.assertIsNotNone(fig_gap)
-        # Three reference horizontal lines (-0.05, -0.12, median)
-        self.assertEqual(len(fig_gap.layout.shapes), 3)
+        # 1 bar trace + 3 legend-based reference line traces (-0.05, -0.12, median), zero overlapping annotations
+        self.assertEqual(len(fig_gap.data), 4)
+        self.assertEqual(len(fig_gap.layout.annotations or ()), 0)
 
         # 2. Multi-model interactive confusion matrix has updatemenus dropdown
         fig_cm = build_interactive_confusion_matrix_chart(
@@ -286,6 +302,7 @@ class TestInteractivePlotlyCharts(unittest.TestCase):
             text = html_path.read_text(encoding="utf-8")
             self.assertIn("Per-Model CM", text)
             self.assertIn("updatemenus[${idx}].bgcolor", text)
+            self.assertIn('"hoverlabel.bgcolor": hoverBg', text)
 
 
 if __name__ == "__main__":
