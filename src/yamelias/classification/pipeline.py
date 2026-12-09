@@ -82,6 +82,7 @@ class ClassificationRunResult:
     label_classes: list[str] = field(default_factory=list)
     best_model_slug: str | None = None
     best_confusion_matrix: list[list[int]] | None = None
+    confusion_matrices: dict[str, list[list[int]]] = field(default_factory=dict)
 
 
 VECTORIZER_MAP: dict[str, Any] = {
@@ -372,7 +373,10 @@ def run_classification(
         elapsed = round(time.perf_counter() - t0, 4)
 
         best_model = searcher.best_estimator_
+        y_train_pred = best_model.predict(split.x_train)
         y_pred = best_model.predict(split.x_test)
+        train_f1 = round(float(f1_score(split.y_train, y_train_pred, average="macro", zero_division=0)), 6)
+        test_f1 = round(float(f1_score(split.y_test, y_pred, average="macro", zero_division=0)), 6)
 
         slug = f"{spec.vectorizer_name}_{spec.model_id}".replace(" ", "_")
         confusion_matrices[slug] = [
@@ -392,6 +396,7 @@ def run_classification(
                 "model_name": spec.model_name,
                 "vectorizer": spec.vectorizer_name,
                 "cv_best_score": round(float(searcher.best_score_), 6),
+                "train_f1_macro": train_f1,
                 "test_accuracy": round(float(accuracy_score(split.y_test, y_pred)), 6),
                 "test_precision_macro": round(
                     float(precision_score(split.y_test, y_pred, average="macro", zero_division=0)),
@@ -401,10 +406,8 @@ def run_classification(
                     float(recall_score(split.y_test, y_pred, average="macro", zero_division=0)),
                     6,
                 ),
-                "test_f1_macro": round(
-                    float(f1_score(split.y_test, y_pred, average="macro", zero_division=0)),
-                    6,
-                ),
+                "test_f1_macro": test_f1,
+                "f1_gap": round(test_f1 - train_f1, 6),
                 "fit_seconds": elapsed,
                 "best_params": str(searcher.best_params_),
             }
@@ -424,11 +427,20 @@ def run_classification(
                     }
                 )
 
-    results_df = pd.DataFrame(records).sort_values(by="test_f1_macro", ascending=False).reset_index(drop=True)
+    results_df = (
+        pd.DataFrame(records).sort_values(by="test_f1_macro", ascending=False).reset_index(drop=True)
+        if records
+        else pd.DataFrame()
+    )
     results_df.to_csv(out_path / "results.csv", index=False, encoding="utf-8")
     failures_df = pd.DataFrame(failure_rows)
+    ordered_cms: dict[str, list[list[int]]] = {}
     best_slug: str | None = None
     if not results_df.empty:
+        for _, row in results_df.iterrows():
+            s = f"{row['vectorizer']}_{row['model_id']}".replace(" ", "_")
+            if s in confusion_matrices:
+                ordered_cms[s] = confusion_matrices[s]
         top = results_df.iloc[0]
         best_slug = f"{top['vectorizer']}_{top['model_id']}".replace(" ", "_")
 
@@ -438,5 +450,6 @@ def run_classification(
         failures_df=failures_df,
         label_classes=split.label_encoder.classes_.tolist(),
         best_model_slug=best_slug,
-        best_confusion_matrix=confusion_matrices.get(best_slug) if best_slug else None,
+        best_confusion_matrix=ordered_cms.get(best_slug) if best_slug else None,
+        confusion_matrices=ordered_cms,
     )

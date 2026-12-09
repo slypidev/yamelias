@@ -10,9 +10,17 @@ from yamelias.report.charts import (
     build_classification_comparison_chart,
     build_confusion_matrix_chart,
     build_efficiency_scatter_chart,
+    build_fails_per_model_chart,
+    build_failures_per_text_dist_chart,
+    build_interactive_confusion_matrix_chart,
     build_label_distribution_chart,
+    build_overfitting_gap_chart,
+    build_pos_distribution_chart,
     build_run_comparison_chart,
     build_topic_trials_chart,
+    build_train_vs_test_f1_chart,
+    build_word_count_histogram_chart,
+    summarize_hardest_texts,
 )
 from yamelias.report.engine import ReportEngine, merge_reports
 
@@ -89,11 +97,33 @@ class TestInteractivePlotlyCharts(unittest.TestCase):
         self.assertIsNone(build_confusion_matrix_chart([], [], model_slug="none"))
 
         fig_cmp = build_run_comparison_chart(
-            [{"vectorizer": "TfidfVectorizer", "model_id": "lr", "f1_run_a": "0.8000", "f1_run_b": "0.8800"}],
+            [
+                {"vectorizer": "TfidfVectorizer", "model_id": "lr", "f1_run_a": "0.8000", "f1_run_b": "0.8800"},
+                {"vectorizer": "CountVectorizer", "model_id": "mnb", "f1_run_a": "—", "f1_run_b": "0.8200"},
+            ],
             run_a_name="run_a",
             run_b_name="run_b",
         )
         self.assertIsNotNone(fig_cmp)
+        self.assertEqual(list(fig_cmp.data[0].y), [0.8, None])
+        self.assertEqual(list(fig_cmp.data[1].y), [0.88, 0.82])
+        # All-missing rows return None
+        self.assertIsNone(
+            build_run_comparison_chart(
+                [{"vectorizer": "TfidfVectorizer", "model_id": "lr", "f1_run_a": "—", "f1_run_b": "—"}],
+                run_a_name="a",
+                run_b_name="b",
+            )
+        )
+
+        # Numeric-looking class labels force categorical axes
+        fig_num_dist = build_label_distribution_chart({"0": 10, "1": 12}, {"0": 9, "1": 11}, source_name="bin")
+        self.assertIsNotNone(fig_num_dist)
+        self.assertEqual(fig_num_dist.layout.xaxis.type, "category")
+        fig_num_cm = build_confusion_matrix_chart([[5, 1], [0, 6]], ["0", "1"], model_slug="m0")
+        self.assertIsNotNone(fig_num_cm)
+        self.assertEqual(fig_num_cm.layout.xaxis.type, "category")
+        self.assertEqual(fig_num_cm.layout.yaxis.type, "category")
 
     def test_report_engine_plotly_single_script_xss_safety_and_merger_preservation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -122,6 +152,9 @@ class TestInteractivePlotlyCharts(unittest.TestCase):
             self.assertEqual(html_text.count("https://cdn.plot.ly/plotly-"), 1)
             self.assertNotIn("<img src=x onerror=alert(1)>", html_text)
             self.assertIn("\\u003c/script\\u003e", html_text)
+            # Regression: rethemePlotlyCharts must conditionally retheme yaxis2
+            self.assertIn("if (el.layout && el.layout.yaxis2)", html_text)
+            self.assertIn('update["yaxis2.gridcolor"] = gridColor', html_text)
 
             soup = BeautifulSoup(html_text, "html.parser")
             spec_scripts = soup.find_all("script", class_="yamelias-plotly-spec")
@@ -130,18 +163,129 @@ class TestInteractivePlotlyCharts(unittest.TestCase):
                 parsed = json.loads(tag.string or "")
                 self.assertIn("data", parsed)
                 self.assertIn("layout", parsed)
+                self.assertNotIn("template", parsed["layout"])
 
             # JSON companion stores structured spec cleanly
             json_data = json.loads(json_path.read_text(encoding="utf-8"))
             items = json_data["labels"][0]["sections"][0]["content"]
             self.assertEqual(items[0]["type"], "plotly")
             self.assertIn("data", items[0]["spec"])
+            self.assertEqual(items[0]["spec"]["layout"]["height"], 360)
 
             # Merger keeps Plotly script & specs inside the sandboxed body
             merged_path = merge_reports([html_path], output_dir=root / "merged")
             merged_text = merged_path.read_text(encoding="utf-8")
             self.assertIn("cdn.plot.ly/plotly-", merged_text)
             self.assertIn("yamelias-plotly-spec", merged_text)
+
+    def test_classification_run_populates_best_confusion_matrix_and_slug(self):
+        from yamelias.classification.pipeline import run_classification
+        from yamelias.core.config import ClassificationConfig, CVConfig, ModelSpecConfig, RuntimeConfig, SearchConfig, VectorizerSpecConfig
+
+        rows = []
+        for i in range(12):
+            rows.append({"title": f"clinical study {i}", "content": f"hospital vaccine trial {i}", "label": "real"})
+            rows.append({"title": f"miracle hoax {i}", "content": f"conspiracy scam viral {i}", "label": "fake"})
+        df = pd.DataFrame(rows)
+        cfg = ClassificationConfig(
+            enabled=True,
+            elements=24,
+            test_size=0.25,
+            cv=CVConfig(method="stratified_kfold", parameters={"n_splits": 2, "shuffle": True}),
+            search=SearchConfig(method="grid", parameters={"scoring": "f1_macro"}),
+            models={"lr": ModelSpecConfig(name="LR", **{"class": "LogisticRegression", "parameters": {"clf__C": [1.0]}})},
+            vectorizers={"TfidfVectorizer": VectorizerSpecConfig(parameters={"TfidfVectorizer__ngram_range": [[1, 1]]})},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            res = run_classification(df, cfg, RuntimeConfig(n_jobs=1, random_state=42), output_dir=tmp)
+            self.assertEqual(res.best_model_slug, "TfidfVectorizer_lr")
+            self.assertIn("train_f1_macro", res.results_df.columns)
+            self.assertIn("f1_gap", res.results_df.columns)
+            self.assertIn("TfidfVectorizer_lr", res.confusion_matrices)
+            self.assertIsNotNone(res.best_confusion_matrix)
+            assert res.best_confusion_matrix is not None
+            self.assertEqual(len(res.best_confusion_matrix), 2)
+            self.assertEqual(sum(sum(r) for r in res.best_confusion_matrix), 6)
+
+    def test_legacy_parity_overfitting_dropdown_cm_fails_and_preprocessing_charts(self):
+        # 1. Train vs Test F1 + Overfitting gap thresholds (-0.05 / -0.12)
+        df = pd.DataFrame(
+            [
+                {
+                    "vectorizer": "TfidfVectorizer",
+                    "model_id": "lr",
+                    "model_name": "LR",
+                    "train_f1_macro": 0.99,
+                    "test_f1_macro": 0.80,
+                    "f1_gap": -0.19,
+                },
+                {
+                    "vectorizer": "CountVectorizer",
+                    "model_id": "mnb",
+                    "model_name": "MNB",
+                    "train_f1_macro": 0.88,
+                    "test_f1_macro": 0.86,
+                    "f1_gap": -0.02,
+                },
+            ]
+        )
+        fig_tt = build_train_vs_test_f1_chart(df)
+        self.assertIsNotNone(fig_tt)
+        self.assertEqual(len(fig_tt.data), 2)
+
+        fig_gap = build_overfitting_gap_chart(df)
+        self.assertIsNotNone(fig_gap)
+        # Three reference horizontal lines (-0.05, -0.12, median)
+        self.assertEqual(len(fig_gap.layout.shapes), 3)
+
+        # 2. Multi-model interactive confusion matrix has updatemenus dropdown
+        fig_cm = build_interactive_confusion_matrix_chart(
+            {"Tfidf_lr": [[5, 1], [0, 6]], "Count_mnb": [[4, 2], [1, 5]]},
+            ["fake", "real"],
+        )
+        self.assertIsNotNone(fig_cm)
+        self.assertEqual(len(fig_cm.data), 2)
+        self.assertTrue(fig_cm.data[0].visible)
+        self.assertFalse(fig_cm.data[1].visible)
+        self.assertEqual(len(fig_cm.layout.updatemenus), 1)
+        self.assertEqual(len(fig_cm.layout.updatemenus[0].buttons), 2)
+
+        # 3. Failure analysis charts & hardest texts ranking
+        failures = pd.DataFrame(
+            [
+                {"model": "Tfidf_lr", "true_label": "real", "predicted_label": "fake", "text": "hard text A"},
+                {"model": "Count_mnb", "true_label": "real", "predicted_label": "fake", "text": "hard text A"},
+                {"model": "Count_mnb", "true_label": "fake", "predicted_label": "real", "text": "text B"},
+            ]
+        )
+        fig_fails = build_fails_per_model_chart(failures)
+        self.assertIsNotNone(fig_fails)
+        fig_dist = build_failures_per_text_dist_chart(failures)
+        self.assertIsNotNone(fig_dist)
+        hardest = summarize_hardest_texts(failures)
+        self.assertEqual(hardest.iloc[0]["text"], "hard text A")
+        self.assertEqual(int(hardest.iloc[0]["models_failed_count"]), 2)
+
+        # 4. Preprocessing word-count histogram & POS bar chart
+        self.assertIsNone(build_word_count_histogram_chart([], [], source_name="empty"))
+        fig_wc = build_word_count_histogram_chart([10, 20, 30], [6, 12, 18], source_name="news")
+        self.assertIsNotNone(fig_wc)
+        self.assertEqual(len(fig_wc.data), 2)
+
+        self.assertIsNone(build_pos_distribution_chart({}, source_name="empty"))
+        fig_pos = build_pos_distribution_chart({"NOUN": 40, "VERB": 22}, source_name="news")
+        self.assertIsNotNone(fig_pos)
+
+        # 5. Dynamic height preserved when add_plotly height=None & updatemenus dark/light retheme present
+        with tempfile.TemporaryDirectory() as tmp:
+            rep = ReportEngine("Classification Report", output_dir=tmp)
+            rep.add_label("CM")
+            rep.add_section("CM", "Interactive")
+            rep.add_plotly("CM", "Interactive", fig_cm, title="Per-Model CM")
+            html_path, _ = rep.render()
+            text = html_path.read_text(encoding="utf-8")
+            self.assertIn("Per-Model CM", text)
+            self.assertIn("updatemenus[${idx}].bgcolor", text)
 
 
 if __name__ == "__main__":

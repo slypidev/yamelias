@@ -94,8 +94,13 @@ def _execute_classification_stage(
     from yamelias.classification.pipeline import run_classification
     from yamelias.report.charts import (
         build_classification_comparison_chart,
-        build_confusion_matrix_chart,
         build_efficiency_scatter_chart,
+        build_fails_per_model_chart,
+        build_failures_per_text_dist_chart,
+        build_interactive_confusion_matrix_chart,
+        build_overfitting_gap_chart,
+        build_train_vs_test_f1_chart,
+        summarize_hardest_texts,
     )
 
     cls_dir = run_dir / "classification"
@@ -109,52 +114,115 @@ def _execute_classification_stage(
     artifacts = {f"model:{slug}": info["sha256"] for slug, info in cls_result.model_artifacts.items()}
 
     rep = ReportEngine(title="Classification Report", output_dir=cls_dir)
-    rep.add_label("Model Comparison", hide_label_badge=True)
+    rep.add_label("Model Performance", hide_label_badge=True)
     if not cls_result.results_df.empty:
         top = cls_result.results_df.iloc[0]
-        rep.add_section("Model Comparison", "Overview & Interactive Charts")
+        gap_val = float(top["f1_gap"]) if "f1_gap" in top and pd.notna(top["f1_gap"]) else 0.0
+        gap_tone = "neg" if gap_val < -0.05 else "pos"
+        rep.add_section("Model Performance", "Overview & Score Comparison")
         rep.add_metrics(
-            "Model Comparison",
-            "Overview & Interactive Charts",
+            "Model Performance",
+            "Overview & Score Comparison",
             [
                 {"label": "Best Model", "value": f"{top['vectorizer']} · {top['model_name']}"},
                 {"label": "Best Test F1", "value": f"{float(top['test_f1_macro']):.4f}", "tone": "pos"},
-                {"label": "Best Test Accuracy", "value": f"{float(top['test_accuracy']):.4f}"},
+                {
+                    "label": "Test − Train F1 Gap",
+                    "value": f"{gap_val:+.4f}",
+                    "delta": "Overfit warning" if gap_val < -0.05 else "Healthy generalization",
+                    "tone": gap_tone,
+                },
                 {"label": "Pipelines Evaluated", "value": str(len(cls_result.results_df))},
             ],
         )
         rep.add_plotly(
-            "Model Comparison",
-            "Overview & Interactive Charts",
+            "Model Performance",
+            "Overview & Score Comparison",
             build_classification_comparison_chart(cls_result.results_df),
-            height=420,
-            title="Classification Performance Comparison",
+            height=430,
+            title="Test F1, Accuracy & CV Score",
         )
-        if cls_result.best_confusion_matrix and cls_result.label_classes and cls_result.best_model_slug:
-            rep.add_plotly(
-                "Model Comparison",
-                "Overview & Interactive Charts",
-                build_confusion_matrix_chart(
-                    cls_result.best_confusion_matrix,
-                    cls_result.label_classes,
-                    model_slug=cls_result.best_model_slug,
-                ),
-                height=380,
-                title="Best Model Confusion Matrix",
-            )
+
+        rep.add_section(
+            "Model Performance",
+            "Train vs Test & Overfitting Pitfalls",
+            description="Compare in-sample vs held-out F1 to detect overfitting beyond -0.05 (moderate) or -0.12 (severe).",
+        )
+        rep.add_plotly(
+            "Model Performance",
+            "Train vs Test & Overfitting Pitfalls",
+            build_train_vs_test_f1_chart(cls_result.results_df),
+            title="Train vs Test F1 by Pipeline",
+        )
+        rep.add_plotly(
+            "Model Performance",
+            "Train vs Test & Overfitting Pitfalls",
+            build_overfitting_gap_chart(cls_result.results_df),
+            height=400,
+            title="Overfitting Gap (Test F1 − Train F1)",
+        )
+
         if len(cls_result.results_df) >= 2:
+            rep.add_section("Model Performance", "Execution Efficiency")
             rep.add_plotly(
-                "Model Comparison",
-                "Overview & Interactive Charts",
+                "Model Performance",
+                "Execution Efficiency",
                 build_efficiency_scatter_chart(cls_result.results_df),
                 height=380,
-                title="F1 vs Fit Time Trade-off",
+                title="Test F1 vs Fit Time",
             )
-    rep.add_section("Model Comparison", "Metrics Table")
-    rep.add_df_as_table("Model Comparison", "Metrics Table", cls_result.results_df)
+
+    if cls_result.confusion_matrices and cls_result.label_classes:
+        rep.add_label("Confusion Matrix", hide_label_badge=True)
+        rep.add_section(
+            "Confusion Matrix",
+            "Interactive Per-Model Confusion Matrix",
+            description="Use the dropdown inside the chart to inspect any evaluated vectorizer × model pipeline.",
+        )
+        rep.add_plotly(
+            "Confusion Matrix",
+            "Interactive Per-Model Confusion Matrix",
+            build_interactive_confusion_matrix_chart(
+                cls_result.confusion_matrices,
+                cls_result.label_classes,
+            ),
+            height=440 if len(cls_result.confusion_matrices) > 1 else 390,
+            title="Per-Model Confusion Matrix",
+        )
+
+    rep.add_label("Failure Analysis", hide_label_badge=True)
     if not cls_result.failures_df.empty:
-        rep.add_section("Model Comparison", "Misclassified Examples")
-        rep.add_df_as_table("Model Comparison", "Misclassified Examples", cls_result.failures_df)
+        rep.add_section("Failure Analysis", "Error Charts & Consensus")
+        rep.add_plotly(
+            "Failure Analysis",
+            "Error Charts & Consensus",
+            build_fails_per_model_chart(cls_result.failures_df),
+            title="Misclassifications per Model",
+        )
+        rep.add_plotly(
+            "Failure Analysis",
+            "Error Charts & Consensus",
+            build_failures_per_text_dist_chart(cls_result.failures_df),
+            height=340,
+            title="Error Consensus Across Models",
+        )
+        hardest_df = summarize_hardest_texts(cls_result.failures_df, max_rows=50)
+        if not hardest_df.empty:
+            rep.add_section(
+                "Failure Analysis",
+                "Hardest Texts (Most Models Failed)",
+                description="Test examples missed by multiple models — inspect for noisy or mislabeled ground truth.",
+            )
+            rep.add_df_as_table("Failure Analysis", "Hardest Texts (Most Models Failed)", hardest_df, max_rows=50)
+        rep.add_section("Failure Analysis", "All Misclassified Examples", collapsed=True)
+        rep.add_df_as_table("Failure Analysis", "All Misclassified Examples", cls_result.failures_df, max_rows=100)
+    else:
+        rep.add_section("Failure Analysis", "Error Summary")
+        rep.add_text("Failure Analysis", "Error Summary", "Zero misclassifications recorded on the held-out test set.")
+
+    rep.add_label("Metrics Table", hide_label_badge=True)
+    rep.add_section("Metrics Table", "Full Classification Metrics")
+    rep.add_df_as_table("Metrics Table", "Full Classification Metrics", cls_result.results_df)
     html_p, _ = rep.render()
     return {
         "report": str(html_p),
@@ -218,22 +286,36 @@ def run_pipeline(
         summary["corpus_rows"] = len(corpus_df)
 
         if profiles:
-            from yamelias.report.charts import build_label_distribution_chart
+            from yamelias.report.charts import (
+                build_label_distribution_chart,
+                build_pos_distribution_chart,
+                build_word_count_histogram_chart,
+            )
 
             rep = ReportEngine(title="Preprocessing Report", output_dir=prep_dir)
             for entry in profiles:
                 src = entry["source"]
+                before = entry["before"] or {}
+                after = entry["after"] or {}
+                is_sampled = (
+                    int(before.get("sampled_rows", 0)) < int(before.get("total_rows", 0))
+                    or int(after.get("sampled_rows", 0)) < int(after.get("total_rows", 0))
+                )
                 rep.add_label(src, hide_label_badge=False)
                 rep.add_section(src, "Before vs After Cleaning")
                 rep.add_metrics(
                     src,
                     "Before vs After Cleaning",
                     [
-                        {"label": "Rows Before", "value": str(entry["before"].get("total_rows", 0))},
-                        {"label": "Rows After", "value": str(entry["after"].get("total_rows", 0))},
+                        {"label": "Rows Before", "value": str(before.get("total_rows", 0))},
+                        {"label": "Rows After", "value": str(after.get("total_rows", 0))},
                         {
                             "label": "Avg Words (Before → After)",
-                            "value": f"{entry['before'].get('avg_word_count', 0)} → {entry['after'].get('avg_word_count', 0)}",
+                            "value": f"{before.get('avg_word_count', 0)} → {after.get('avg_word_count', 0)}",
+                        },
+                        {
+                            "label": "Null Texts (Before → After)",
+                            "value": f"{before.get('null_text_rows', 0)} → {after.get('null_text_rows', 0)}",
                         },
                     ],
                 )
@@ -241,22 +323,87 @@ def run_pipeline(
                     src,
                     "Before vs After Cleaning",
                     build_label_distribution_chart(
-                        entry["before"].get("label_distribution"),
-                        entry["after"].get("label_distribution"),
+                        before.get("label_distribution"),
+                        after.get("label_distribution"),
                         source_name=src,
+                        sampled=is_sampled,
                     ),
                     height=360,
-                    title=f"Label distribution - {src}",
+                    title="Label Distribution",
+                )
+                rep.add_plotly(
+                    src,
+                    "Before vs After Cleaning",
+                    build_word_count_histogram_chart(
+                        before.get("word_counts"),
+                        after.get("word_counts"),
+                        source_name=src,
+                    ),
+                    height=350,
+                    title="Word-Count Distribution",
                 )
                 rep.add_table(
                     src,
                     "Before vs After Cleaning",
                     columns=["phase", "total_rows", "sampled_rows", "null_text_rows", "avg_word_count"],
                     rows=[
-                        {"phase": "before", **{k: v for k, v in entry["before"].items() if k != "label_distribution"}},
-                        {"phase": "after", **{k: v for k, v in entry["after"].items() if k != "label_distribution"}},
+                        {
+                            "phase": "before",
+                            "total_rows": before.get("total_rows", 0),
+                            "sampled_rows": before.get("sampled_rows", 0),
+                            "null_text_rows": before.get("null_text_rows", 0),
+                            "avg_word_count": before.get("avg_word_count", 0.0),
+                        },
+                        {
+                            "phase": "after",
+                            "total_rows": after.get("total_rows", 0),
+                            "sampled_rows": after.get("sampled_rows", 0),
+                            "null_text_rows": after.get("null_text_rows", 0),
+                            "avg_word_count": after.get("avg_word_count", 0.0),
+                        },
                     ],
                 )
+
+                # Language, Emojis & Special Characters diagnostics
+                rep.add_section(src, "Languages, Emojis & Special Characters")
+                langs = before.get("languages") or {}
+                lang_str = ", ".join(f"{k} ({v})" for k, v in langs.items()) if langs else "Not sampled / disabled"
+                before_emojis = " ".join(before.get("unique_emojis") or []) or "None"
+                after_emojis = " ".join(after.get("unique_emojis") or []) or "None"
+                before_special = " ".join(before.get("special_chars") or []) or "None"
+                after_special = " ".join(after.get("special_chars") or []) or "None"
+                rep.add_table(
+                    src,
+                    "Languages, Emojis & Special Characters",
+                    columns=["diagnostic", "before_cleaning", "after_cleaning"],
+                    rows=[
+                        {"diagnostic": "Detected Languages (sampled)", "before_cleaning": lang_str, "after_cleaning": "—"},
+                        {"diagnostic": "Unique Emojis", "before_cleaning": before_emojis, "after_cleaning": after_emojis},
+                        {"diagnostic": "Special Characters", "before_cleaning": before_special, "after_cleaning": after_special},
+                    ],
+                )
+
+                # POS Tag Distribution (if spaCy en_core_web_sm was available)
+                pos_dist = after.get("pos_distribution") or {}
+                if pos_dist:
+                    rep.add_section(src, "POS Tag Distribution")
+                    rep.add_plotly(
+                        src,
+                        "POS Tag Distribution",
+                        build_pos_distribution_chart(pos_dist, source_name=src),
+                        title="POS Tag Distribution (Sampled)",
+                    )
+
+                # Dataset Sample Preview (after cleaning)
+                sample_rows = after.get("sample_rows") or before.get("sample_rows") or []
+                if sample_rows:
+                    rep.add_section(src, "Dataset Sample Preview", collapsed=True)
+                    rep.add_table(
+                        src,
+                        "Dataset Sample Preview",
+                        columns=list(sample_rows[0].keys()),
+                        rows=sample_rows,
+                    )
             html_p, _ = rep.render()
             summary["reports"].append(str(html_p))
 

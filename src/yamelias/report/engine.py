@@ -135,13 +135,17 @@ class ReportEngine:
         section_title: str,
         figure: Any,
         *,
-        height: int = 400,
+        height: int | None = None,
         title: str | None = None,
     ) -> None:
         """Add an interactive Plotly figure using a single shared Plotly JS bundle."""
         if figure is None:
             return
         spec = json.loads(figure.to_json())
+        layout = spec.setdefault("layout", {})
+        layout.pop("template", None)
+        if height is not None:
+            layout["height"] = int(height)
         self._has_plotly = True
         self.add_content(
             label_name,
@@ -149,7 +153,7 @@ class ReportEngine:
             {
                 "type": "plotly",
                 "spec": spec,
-                "height": int(height),
+                "height": int(layout.get("height", 400)),
                 "title": title,
             },
         )

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -172,6 +174,52 @@ def preprocess_dataset(
     return out.loc[non_empty].reset_index(drop=True)
 
 
+_SPECIAL_CHAR_RE = re.compile(r"[^\w\s]", re.UNICODE)
+
+
+def _sample_pos_distribution(texts: list[str], *, limit: int = 150) -> dict[str, int]:
+    """Compute sampled POS tag counts only when spaCy + en_core_web_sm are already installed."""
+    if not texts:
+        return {}
+    try:
+        import spacy
+
+        if not spacy.util.is_package("en_core_web_sm"):
+            return {}
+        from yamelias.core.nlp import get_spacy_nlp
+
+        nlp = get_spacy_nlp("en_core_web_sm", with_emoji=False)
+        counts: Counter[str] = Counter()
+        for doc in nlp.pipe(texts[:limit], batch_size=32, disable=["parser", "ner"]):
+            for tok in doc:
+                if not tok.is_space:
+                    counts[tok.pos_] += 1
+        return dict(counts.most_common(20))
+    except Exception:
+        return {}
+
+
+def _sample_languages(texts: list[str], *, limit: int = 150) -> dict[str, int]:
+    if not texts:
+        return {}
+    try:
+        from langdetect import DetectorFactory, detect
+
+        DetectorFactory.seed = 42
+    except Exception:
+        return {}
+    counts: Counter[str] = Counter()
+    for text in texts[:limit]:
+        cleaned = text.strip()
+        if len(cleaned) < 12:
+            continue
+        try:
+            counts[str(detect(cleaned))] += 1
+        except Exception:
+            counts["unknown"] += 1
+    return dict(counts.most_common(12))
+
+
 def profile_dataset(
     df: pd.DataFrame,
     *,
@@ -179,8 +227,12 @@ def profile_dataset(
     label_column: str,
     max_rows: int = 2000,
     random_state: int = 42,
+    detect_language: bool = False,
+    compute_pos: bool = False,
 ) -> dict[str, Any]:
     """Thermal-safe dataset profiler (sampled, list-accumulated, pandas-3 safe)."""
+    from yamelias.preprocessing.transforms import _is_emoji_char
+
     total_rows = len(df)
     sample = (
         df.sample(n=max_rows, random_state=random_state)
@@ -188,18 +240,47 @@ def profile_dataset(
         else df
     )
     texts = sample[text_column].dropna().astype(str) if text_column in sample.columns else pd.Series(dtype=str)
-    word_counts = texts.str.split().str.len()
+    word_counts_series = texts.str.split().str.len()
+    word_counts_list = [int(v) for v in word_counts_series.tolist()]
     label_counts = (
         sample[label_column].astype(str).value_counts().to_dict()
         if label_column in sample.columns
         else {}
     )
+
+    text_list = texts.tolist()
+    emoji_set: set[str] = set()
+    special_set: set[str] = set()
+    for t in text_list[:500]:
+        for ch in t:
+            if _is_emoji_char(ch):
+                emoji_set.add(ch)
+        for ch in _SPECIAL_CHAR_RE.findall(t):
+            if not _is_emoji_char(ch):
+                special_set.add(ch)
+
+    preview_cols = [c for c in (label_column, text_column) if c in df.columns]
+    sample_rows: list[dict[str, Any]] = []
+    if preview_cols:
+        for _, row in df[preview_cols].head(8).iterrows():
+            entry_row: dict[str, Any] = {}
+            for col in preview_cols:
+                val = str(row[col])
+                entry_row[col] = (val[:157] + "...") if len(val) > 160 else val
+            sample_rows.append(entry_row)
+
     return {
         "total_rows": total_rows,
         "sampled_rows": len(sample),
         "null_text_rows": int(sample[text_column].isna().sum()) if text_column in sample.columns else 0,
-        "avg_word_count": round(float(word_counts.mean()), 2) if len(word_counts) else 0.0,
+        "avg_word_count": round(float(word_counts_series.mean()), 2) if len(word_counts_series) else 0.0,
         "label_distribution": label_counts,
+        "word_counts": word_counts_list,
+        "unique_emojis": sorted(emoji_set)[:30],
+        "special_chars": sorted(special_set)[:30],
+        "languages": _sample_languages(text_list) if detect_language else {},
+        "pos_distribution": _sample_pos_distribution(text_list) if compute_pos else {},
+        "sample_rows": sample_rows,
     }
 
 
@@ -224,6 +305,8 @@ def run_preprocessing(
                 label_column=entry.variables.label_column,
                 max_rows=entry.config.report_max_rows,
                 random_state=random_state,
+                detect_language=detect_language,
+                compute_pos=False,
             )
 
         cleaned_df = preprocess_dataset(
@@ -241,6 +324,8 @@ def run_preprocessing(
                 label_column="label",
                 max_rows=entry.config.report_max_rows,
                 random_state=random_state,
+                detect_language=False,
+                compute_pos=True,
             )
             profiles.append(
                 {

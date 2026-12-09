@@ -381,11 +381,20 @@
       border: 1px solid var(--border);
       border-radius: 8px;
       background: var(--surface);
-      padding: 0.45rem 0.5rem;
+      padding: 0.75rem 0.85rem;
       overflow-x: auto;
+    }
+    .plotly-caption {
+      margin: 0 0 0.45rem 0;
+      font-size: 0.78rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
     }
     .yamelias-plotly {
       width: 100%;
+      min-height: 300px;
     }
     .plotly-fallback {
       margin: 0.5rem;
@@ -532,6 +541,7 @@
 
                     {% elif item.type == "plotly" %}
                       <div class="plotly-block">
+                        {% if item.title %}<p class="plotly-caption">{{ item.title }}</p>{% endif %}
                         <div class="yamelias-plotly" data-height="{{ item.height | default(400) }}"></div>
                         <script type="application/json" class="yamelias-plotly-spec">{{ item.spec | tojson }}</script>
                       </div>
@@ -583,6 +593,8 @@
     return {
       fontColor: isDark ? "#edf2ef" : "#161b18",
       gridColor: isDark ? "#2a3630" : "#dfe4e0",
+      menuBg: isDark ? "#1f2824" : "#f0f3f1",
+      menuBorder: isDark ? "#3b4c44" : "#cfd7d2",
     };
   }
 
@@ -595,7 +607,7 @@
       });
       return;
     }
-    const { fontColor, gridColor } = getPlotlyThemeColors();
+    const { fontColor, gridColor, menuBg, menuBorder } = getPlotlyThemeColors();
     nodes.forEach(el => {
       try {
         const specEl = el.parentElement && el.parentElement.querySelector("script.yamelias-plotly-spec");
@@ -612,6 +624,11 @@
             layout[ax] = { gridcolor: gridColor, zerolinecolor: gridColor };
           }
         });
+        if (Array.isArray(layout.updatemenus)) {
+          layout.updatemenus = layout.updatemenus.map(m =>
+            Object.assign({}, m, { bgcolor: menuBg, bordercolor: menuBorder, font: { color: fontColor, size: 12 } })
+          );
+        }
         Plotly.newPlot(el, spec.data || [], layout, { responsive: true, displaylogo: false });
       } catch (err) {
         el.innerHTML = '<p class="plotly-fallback">Could not render interactive chart.</p>';
@@ -621,16 +638,28 @@
 
   function rethemePlotlyCharts() {
     if (typeof Plotly === "undefined") return;
-    const { fontColor, gridColor } = getPlotlyThemeColors();
+    const { fontColor, gridColor, menuBg, menuBorder } = getPlotlyThemeColors();
     document.querySelectorAll(".yamelias-plotly").forEach(el => {
       try {
-        Plotly.relayout(el, {
+        const update = {
           "font.color": fontColor,
           "xaxis.gridcolor": gridColor,
           "yaxis.gridcolor": gridColor,
           "xaxis.zerolinecolor": gridColor,
           "yaxis.zerolinecolor": gridColor,
-        });
+        };
+        if (el.layout && el.layout.yaxis2) {
+          update["yaxis2.gridcolor"] = gridColor;
+          update["yaxis2.zerolinecolor"] = gridColor;
+        }
+        if (el.layout && Array.isArray(el.layout.updatemenus)) {
+          el.layout.updatemenus.forEach((_, idx) => {
+            update[`updatemenus[${idx}].bgcolor`] = menuBg;
+            update[`updatemenus[${idx}].bordercolor`] = menuBorder;
+            update[`updatemenus[${idx}].font.color`] = fontColor;
+          });
+        }
+        Plotly.relayout(el, update);
       } catch {}
     });
   }
@@ -671,6 +700,11 @@
         el.setAttribute("aria-expanded", String(!collapsedAll));
         el.nextElementSibling.classList.toggle("hidden", collapsedAll);
       });
+      if (!collapsedAll && typeof Plotly !== "undefined") {
+        document.querySelectorAll(".yamelias-plotly").forEach(el => {
+          try { Plotly.Plots.resize(el); } catch {}
+        });
+      }
       btn.textContent = collapsedAll ? "Expand all" : "Collapse all";
     });
   })();
