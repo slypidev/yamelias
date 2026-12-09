@@ -40,11 +40,25 @@ def _execute_topic_stage(
         render_pyldavis=True,
     )
     rep = ReportEngine(title="Topic Modeling Report", output_dir=topic_dir)
+    if not topic_summaries:
+        rep.add_label("Diagnostics", hide_label_badge=True)
+        rep.add_section("Diagnostics", "Topic Modeling Status")
+        rep.add_text(
+            "Diagnostics",
+            "Topic Modeling Status",
+            "No documents were available for topic modeling after preprocessing/balancing.",
+        )
     for item in topic_summaries:
         rep.add_label(item.label, hide_label_badge=False)
         engine_label = item.engine.upper()
+        if item.skipped_reason:
+            rep.add_section(item.label, f"{engine_label} Skipped (Diagnostic)")
+            rep.add_text(item.label, f"{engine_label} Skipped (Diagnostic)", item.skipped_reason)
+            continue
         section_title = f"Best {engine_label} Summary"
         rep.add_section(item.label, section_title)
+        if item.warning_note:
+            rep.add_text(item.label, section_title, f"Warning: {item.warning_note}")
         if item.engine == "nmf" and item.reconstruction_error is not None:
             rep.add_text(
                 item.label,
@@ -135,6 +149,13 @@ def _execute_classification_stage(
                 {"label": "Pipelines Evaluated", "value": str(len(cls_result.results_df))},
             ],
         )
+        if cls_result.dropped_classes:
+            dropped_str = ", ".join(f"{k} ({v})" for k, v in sorted(cls_result.dropped_classes.items()))
+            rep.add_text(
+                "Model Performance",
+                "Overview & Score Comparison",
+                f"Dropped rare class(es) below min_class_samples={cfg.classification.min_class_samples}: {dropped_str}.",
+            )
         rep.add_plotly(
             "Model Performance",
             "Overview & Score Comparison",
@@ -180,6 +201,8 @@ def _execute_classification_stage(
                 {"option": "test_size", "value": str(cfg.classification.test_size)},
                 {"option": "elements", "value": str(cfg.classification.elements)},
                 {"option": "balance_scope", "value": str(cfg.classification.balance_scope)},
+                {"option": "balance_strategy", "value": str(cfg.classification.balance_strategy)},
+                {"option": "min_class_samples", "value": str(cfg.classification.min_class_samples)},
                 {"option": "cv.method", "value": f"{cfg.classification.cv.method} ({cfg.classification.cv.parameters})"},
                 {"option": "search.method", "value": f"{cfg.classification.search.method} ({cfg.classification.search.parameters})"},
                 {"option": "random_state", "value": str(runtime.random_state)},

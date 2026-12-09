@@ -141,16 +141,35 @@ class DatasetVariablesConfig(BaseModel):
     stopwords: list[str] = Field(default_factory=list)
 
 
+BalanceStrategy = Literal["equal_undersample", "cap_per_class", "none"]
+
+
 class DatasetPrepareConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     dropna: bool = True
     drop_duplicates: bool = True
     drop_cols: list[str] = Field(default_factory=list)
+    constant_label: str | None = None
+    filter_rows: dict[str, Any] = Field(default_factory=dict)
     mapping_data: dict[str, dict[str, str]] = Field(default_factory=dict)
     unmapped_label_policy: Literal["error", "drop"] = "error"
     reduce_to_cols: list[str] = Field(default_factory=list)
     drop_duplicates_on_col: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_null_collections(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        copied = dict(data)
+        for list_field in ("drop_cols", "reduce_to_cols", "drop_duplicates_on_col"):
+            if copied.get(list_field) is None:
+                copied[list_field] = []
+        for dict_field in ("filter_rows", "mapping_data"):
+            if copied.get(dict_field) is None:
+                copied[dict_field] = {}
+        return copied
 
 
 class DatasetReportConfig(BaseModel):
@@ -204,6 +223,8 @@ class TopicModelingConfig(BaseModel):
     enabled: bool = False
     engine: Literal["lda", "nmf"] = "lda"
     elements: int = Field(default=5000, ge=2)
+    balance_strategy: BalanceStrategy = "equal_undersample"
+    min_class_samples: int = Field(default=1, ge=1)
     title_column: str | None = "title"
     content_column: str = "content"
     label_column: str = "label"
@@ -316,6 +337,8 @@ class ClassificationConfig(BaseModel):
     elements: int = Field(default=5000, ge=4)
     test_size: float = Field(default=0.2, gt=0.0, lt=1.0)
     balance_scope: Literal["train_only", "full_corpus"] = "train_only"
+    balance_strategy: BalanceStrategy = "equal_undersample"
+    min_class_samples: int = Field(default=1, ge=1)
     split: SplitConfig = Field(default_factory=SplitConfig)
     search: SearchConfig = Field(default_factory=SearchConfig)
     cv: CVConfig = Field(default_factory=CVConfig)

@@ -33,15 +33,36 @@ def prepare_dataset(df: pd.DataFrame, entry: DatasetEntryConfig) -> pd.DataFrame
     prep = entry.prepare
     vars_cfg = entry.variables
 
+    # 0a. Optional row-level equality/membership filtering (runs before reduce_to_cols/drop_cols).
+    if prep.filter_rows:
+        for col, expected in prep.filter_rows.items():
+            if col not in work.columns:
+                raise DataError(
+                    code="YAM-DAT-003",
+                    origin=f"{entry.file}:{col}",
+                    cause=f"filter_rows column '{col}' not found in dataset.",
+                    hint=f"Available columns: {list(work.columns)}.",
+                )
+            allowed = expected if isinstance(expected, (list, tuple, set)) else [expected]
+            allowed_norm = {str(v).strip().lower() for v in allowed if v is not None}
+            mask = work[col].notna() & work[col].astype(str).str.strip().str.lower().isin(allowed_norm)
+            work = work.loc[mask].copy()
+
+    # 0b. Optional file-derived constant label (e.g., split Fake.csv / True.csv files).
+    if prep.constant_label is not None:
+        work[vars_cfg.label_column] = str(prep.constant_label)
+
     # 1. Explicit drop_cols (fixes P11 AttributeError).
     if prep.drop_cols:
         work = work.drop(columns=[c for c in prep.drop_cols if c in work.columns])
 
-    # 2. Reduce to requested columns while preserving optional date_column.
+    # 2. Reduce to requested columns while preserving optional date_column and synthesized constant_label.
     if prep.reduce_to_cols:
         keep = [c for c in prep.reduce_to_cols if c in work.columns]
         if vars_cfg.date_column and vars_cfg.date_column in work.columns and vars_cfg.date_column not in keep:
             keep.append(vars_cfg.date_column)
+        if prep.constant_label is not None and vars_cfg.label_column not in keep:
+            keep.append(vars_cfg.label_column)
         work = work.loc[:, keep].copy()
 
     # 3. Validate required columns exist.

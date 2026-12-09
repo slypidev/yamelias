@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import logging
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
@@ -10,6 +11,9 @@ import pandas as pd
 
 from yamelias.core.errors import ConfigError, DataError
 from yamelias.preprocessing.transforms import normalized_text_hash
+
+_LOGGER = logging.getLogger(__name__)
+BalanceStrategy = Literal["equal_undersample", "cap_per_class", "none"]
 
 
 @dataclass(frozen=True)
@@ -24,6 +28,76 @@ class SplitBundle:
     train_groups: np.ndarray | None = None
     train_dates: pd.Series | None = None
     test_dates: pd.Series | None = None
+    dropped_classes: dict[str, int] = field(default_factory=dict)
+
+
+def drop_rare_classes(
+    df: pd.DataFrame,
+    *,
+    label_column: str,
+    min_class_samples: int = 1,
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Drop classes with fewer than ``min_class_samples`` rows and report what was dropped."""
+    if df.empty or min_class_samples <= 1 or label_column not in df.columns:
+        return df.copy(), {}
+    labels = df[label_column].astype(str)
+    counts = labels.value_counts()
+    rare = {str(lbl): int(cnt) for lbl, cnt in counts.items() if int(cnt) < min_class_samples}
+    if not rare:
+        return df.copy(), {}
+    _LOGGER.warning(
+        "Dropping rare class(es) below min_class_samples=%d: %s",
+        min_class_samples,
+        rare,
+    )
+    kept = df.loc[~labels.isin(rare)].copy().reset_index(drop=True)
+    return kept, rare
+
+
+def balance_corpus(
+    df: pd.DataFrame,
+    *,
+    label_column: str,
+    max_elements: int,
+    strategy: BalanceStrategy = "equal_undersample",
+    min_class_samples: int = 1,
+    random_state: int = 42,
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Balance or cap classes according to ``strategy`` after dropping rare outlier classes."""
+    work, dropped = drop_rare_classes(
+        df,
+        label_column=label_column,
+        min_class_samples=min_class_samples,
+    )
+    if work.empty:
+        return work, dropped
+
+    counts = work[label_column].value_counts()
+    n_classes = len(counts)
+    if n_classes == 0:
+        return work, dropped
+
+    if strategy == "none":
+        if len(work) > max_elements:
+            work = work.sample(n=int(max_elements), replace=False, random_state=random_state)
+        return work.sample(frac=1.0, random_state=random_state).reset_index(drop=True), dropped
+
+    per_class_budget = max(1, int(max_elements) // n_classes)
+    if strategy == "cap_per_class":
+        parts = [
+            group.sample(n=min(len(group), per_class_budget), replace=False, random_state=random_state)
+            for _, group in work.groupby(label_column, sort=True)
+        ]
+    else:
+        # equal_undersample (default)
+        per_class = min(int(counts.min()), per_class_budget)
+        parts = [
+            group.sample(n=per_class, replace=False, random_state=random_state)
+            for _, group in work.groupby(label_column, sort=True)
+        ]
+
+    balanced = pd.concat(parts, ignore_index=True).sample(frac=1.0, random_state=random_state).reset_index(drop=True)
+    return balanced, dropped
 
 
 def undersample_balanced(
@@ -34,18 +108,15 @@ def undersample_balanced(
     random_state: int = 42,
 ) -> pd.DataFrame:
     """Undersample classes without replacement to equal sizes capped by ``max_elements``."""
-    if df.empty:
-        return df.copy()
-    counts = df[label_column].value_counts()
-    n_classes = len(counts)
-    if n_classes == 0:
-        return df.copy()
-    per_class = min(int(counts.min()), max(1, int(max_elements) // n_classes))
-    parts = [
-        group.sample(n=per_class, replace=False, random_state=random_state)
-        for _, group in df.groupby(label_column, sort=True)
-    ]
-    return pd.concat(parts, ignore_index=True).sample(frac=1.0, random_state=random_state).reset_index(drop=True)
+    balanced, _ = balance_corpus(
+        df,
+        label_column=label_column,
+        max_elements=max_elements,
+        strategy="equal_undersample",
+        min_class_samples=1,
+        random_state=random_state,
+    )
+    return balanced
 
 
 def compose_text_series(
@@ -77,6 +148,8 @@ def split_train_test_leak_free(
     test_size: float = 0.2,
     random_state: int = 42,
     balance_scope: Literal["train_only", "full_corpus"] = "train_only",
+    balance_strategy: BalanceStrategy = "equal_undersample",
+    min_class_samples: int = 1,
     max_elements: int = 5000,
 ) -> SplitBundle:
     """Split corpus into train/test while asserting zero normalized-text overlap."""
@@ -87,7 +160,11 @@ def split_train_test_leak_free(
             cause=f"Label column '{label_column}' not found in corpus.",
         )
 
-    work = df.copy().reset_index(drop=True)
+    work, dropped_classes = drop_rare_classes(
+        df.copy().reset_index(drop=True),
+        label_column=label_column,
+        min_class_samples=min_class_samples,
+    )
     texts = compose_text_series(work, title_column=title_column, content_column=content_column)
     hashes = pd.Series([normalized_text_hash("", t) for t in texts])
     if hashes.duplicated().any():
@@ -100,10 +177,12 @@ def split_train_test_leak_free(
         )
 
     if balance_scope == "full_corpus":
-        work = undersample_balanced(
+        work, _ = balance_corpus(
             work,
             label_column=label_column,
             max_elements=max_elements,
+            strategy=balance_strategy,
+            min_class_samples=1,
             random_state=random_state,
         )
         texts = compose_text_series(work, title_column=title_column, content_column=content_column)
@@ -149,10 +228,12 @@ def split_train_test_leak_free(
     if balance_scope == "train_only":
         train_df = work.iloc[idx_train].copy()
         train_df["_orig_idx"] = idx_train
-        balanced_train = undersample_balanced(
+        balanced_train, _ = balance_corpus(
             train_df,
             label_column=label_column,
             max_elements=max_elements,
+            strategy=balance_strategy,
+            min_class_samples=1,
             random_state=random_state,
         )
         idx_train = balanced_train["_orig_idx"].to_numpy()
@@ -187,6 +268,7 @@ def split_train_test_leak_free(
         train_indices=idx_train,
         test_indices=idx_test,
         train_groups=train_groups,
+        dropped_classes=dropped_classes,
     )
 
 
@@ -202,6 +284,8 @@ def split_train_test_temporal(
     missing_date_policy: Literal["drop", "error"] = "error",
     random_state: int = 42,
     balance_scope: Literal["train_only", "full_corpus"] = "train_only",
+    balance_strategy: BalanceStrategy = "equal_undersample",
+    min_class_samples: int = 1,
     max_elements: int = 5000,
 ) -> SplitBundle:
     """Chronological train/test split enforcing strict ``train_date < cutoff <= test_date``."""
@@ -219,7 +303,11 @@ def split_train_test_temporal(
             hint="Populate 'published_at' during preprocessing or set classification.split.strategy: stratified.",
         )
 
-    work = df.copy().reset_index(drop=True)
+    work, dropped_classes = drop_rare_classes(
+        df.copy().reset_index(drop=True),
+        label_column=label_column,
+        min_class_samples=min_class_samples,
+    )
     parsed_dates = pd.to_datetime(work[date_column], format="mixed", errors="coerce", utc=True)
     missing_mask = parsed_dates.isna()
     if missing_mask.any():
@@ -254,10 +342,12 @@ def split_train_test_temporal(
 
     work["_parsed_ts"] = parsed_dates
     if balance_scope == "full_corpus":
-        work = undersample_balanced(
+        work, _ = balance_corpus(
             work,
             label_column=label_column,
             max_elements=max_elements,
+            strategy=balance_strategy,
+            min_class_samples=1,
             random_state=random_state,
         )
 
@@ -310,10 +400,12 @@ def split_train_test_temporal(
     if balance_scope == "train_only":
         train_df = work.iloc[idx_train].copy()
         train_df["_orig_idx"] = idx_train
-        balanced_train = undersample_balanced(
+        balanced_train, _ = balance_corpus(
             train_df,
             label_column=label_column,
             max_elements=max_elements,
+            strategy=balance_strategy,
+            min_class_samples=1,
             random_state=random_state,
         )
         # Re-sort balanced training indices chronologically so TimeSeriesSplit stays strictly ordered.
@@ -368,4 +460,5 @@ def split_train_test_temporal(
         train_groups=train_groups,
         train_dates=train_dates,
         test_dates=test_dates,
+        dropped_classes=dropped_classes,
     )

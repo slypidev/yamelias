@@ -11,7 +11,7 @@ import pandas as pd
 from yamelias.core.config import RuntimeConfig, TopicModelingConfig
 from yamelias.core.errors import DataError, StepExecutionError
 from yamelias.core.nlp import get_spacy_nlp
-from yamelias.core.splitting import undersample_balanced
+from yamelias.core.splitting import balance_corpus
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -28,6 +28,8 @@ class TopicLabelSummary:
     pyldavis_html: str | None = None
     engine: str = "lda"
     reconstruction_error: float | None = None
+    warning_note: str | None = None
+    skipped_reason: str | None = None
 
 
 def select_best_lda_result(trials: list[dict[str, Any]]) -> dict[str, Any]:
@@ -80,27 +82,102 @@ def _run_nmf_topic_modeling(
         texts = group[config.content_column].dropna().astype(str).tolist()
         tokenized = _tokenize_documents(texts, use_spacy=use_spacy)
         if not tokenized:
+            reason = f"No usable tokens remained after tokenization ({len(texts)} raw docs)."
+            _LOGGER.warning("Skipping NMF for label '%s': %s", label_val, reason)
+            summaries.append(
+                TopicLabelSummary(
+                    label=str(label_val),
+                    best_num_topics=0,
+                    best_coherence=0.0,
+                    best_log_perplexity=0.0,
+                    best_perplexity=0.0,
+                    trials=[],
+                    top_terms=[],
+                    engine="nmf",
+                    skipped_reason=reason,
+                )
+            )
             continue
 
-        vec_kwargs: dict[str, Any] = {
+        base_vec_kwargs: dict[str, Any] = {
             "max_features": config.options.nmf_max_features,
             "tokenizer": lambda doc: doc,
             "preprocessor": lambda doc: doc,
             "token_pattern": None,
             "lowercase": False,
         }
+        vec_kwargs = dict(base_vec_kwargs)
         if config.options.filter_dtm:
             vec_kwargs["min_df"] = config.options.dtm_filter_no_below
             vec_kwargs["max_df"] = config.options.dtm_filter_no_above
+
+        warning_note: str | None = None
         vectorizer = TfidfVectorizer(**vec_kwargs)
         try:
             tfidf_matrix = vectorizer.fit_transform(tokenized)
         except ValueError as exc:
-            _LOGGER.warning("Skipping NMF for label '%s': %s", label_val, exc)
-            continue
+            if config.options.filter_dtm:
+                warning_note = (
+                    f"filter_dtm(no_below={config.options.dtm_filter_no_below}, "
+                    f"no_above={config.options.dtm_filter_no_above}) pruned all terms on "
+                    f"{len(tokenized)} docs ({exc}); automatically fell back to unfiltered vocabulary."
+                )
+                _LOGGER.warning("NMF label '%s': %s", label_val, warning_note)
+                vectorizer = TfidfVectorizer(**base_vec_kwargs)
+                try:
+                    tfidf_matrix = vectorizer.fit_transform(tokenized)
+                except ValueError as fallback_exc:
+                    reason = f"TF-IDF vectorization failed even without filter_dtm: {fallback_exc}"
+                    _LOGGER.warning("Skipping NMF for label '%s': %s", label_val, reason)
+                    summaries.append(
+                        TopicLabelSummary(
+                            label=str(label_val),
+                            best_num_topics=0,
+                            best_coherence=0.0,
+                            best_log_perplexity=0.0,
+                            best_perplexity=0.0,
+                            trials=[],
+                            top_terms=[],
+                            engine="nmf",
+                            skipped_reason=reason,
+                        )
+                    )
+                    continue
+            else:
+                reason = f"TF-IDF vectorization failed: {exc}"
+                _LOGGER.warning("Skipping NMF for label '%s': %s", label_val, reason)
+                summaries.append(
+                    TopicLabelSummary(
+                        label=str(label_val),
+                        best_num_topics=0,
+                        best_coherence=0.0,
+                        best_log_perplexity=0.0,
+                        best_perplexity=0.0,
+                        trials=[],
+                        top_terms=[],
+                        engine="nmf",
+                        skipped_reason=reason,
+                    )
+                )
+                continue
 
         feature_names = vectorizer.get_feature_names_out()
         if len(feature_names) == 0:
+            reason = "TF-IDF vocabulary is empty after tokenization."
+            _LOGGER.warning("Skipping NMF for label '%s': %s", label_val, reason)
+            summaries.append(
+                TopicLabelSummary(
+                    label=str(label_val),
+                    best_num_topics=0,
+                    best_coherence=0.0,
+                    best_log_perplexity=0.0,
+                    best_perplexity=0.0,
+                    trials=[],
+                    top_terms=[],
+                    engine="nmf",
+                    skipped_reason=reason,
+                )
+            )
             continue
 
         dictionary = corpora.Dictionary(tokenized)
@@ -159,6 +236,25 @@ def _run_nmf_topic_modeling(
             top_terms_by_k[k] = formatted_terms
 
         if not trials:
+            reason = (
+                f"No topic counts in {topic_range} fit TF-IDF matrix shape "
+                f"{tfidf_matrix.shape} (need K <= min(docs, terms))."
+            )
+            _LOGGER.warning("Skipping NMF for label '%s': %s", label_val, reason)
+            summaries.append(
+                TopicLabelSummary(
+                    label=str(label_val),
+                    best_num_topics=0,
+                    best_coherence=0.0,
+                    best_log_perplexity=0.0,
+                    best_perplexity=0.0,
+                    trials=[],
+                    top_terms=[],
+                    engine="nmf",
+                    warning_note=warning_note,
+                    skipped_reason=reason,
+                )
+            )
             continue
         best = max(
             trials,
@@ -177,6 +273,7 @@ def _run_nmf_topic_modeling(
                 pyldavis_html=None,
                 engine="nmf",
                 reconstruction_error=float(best["reconstruction_error"]),
+                warning_note=warning_note,
             )
         )
     return summaries
@@ -206,17 +303,35 @@ def run_topic_modeling(
             cause="lda_model_rush_topic_range must include at least 2 topic counts.",
         )
 
-    balanced = undersample_balanced(
+    balanced, dropped_classes = balance_corpus(
         df,
         label_column=config.label_column,
         max_elements=config.elements,
+        strategy=config.balance_strategy,
+        min_class_samples=config.min_class_samples,
         random_state=runtime.random_state,
     )
+    dropped_summaries = [
+        TopicLabelSummary(
+            label=str(lbl),
+            best_num_topics=0,
+            best_coherence=0.0,
+            best_log_perplexity=0.0,
+            best_perplexity=0.0,
+            trials=[],
+            top_terms=[],
+            engine=config.engine,
+            skipped_reason=(
+                f"Dropped before topic modeling ({cnt} docs < min_class_samples={config.min_class_samples})."
+            ),
+        )
+        for lbl, cnt in sorted(dropped_classes.items())
+    ]
 
     if config.engine == "nmf":
         return _run_nmf_topic_modeling(
             balanced, config, runtime, topic_range, use_spacy=use_spacy
-        )
+        ) + dropped_summaries
 
     from gensim import corpora
     from gensim.models import CoherenceModel, LdaModel
@@ -226,16 +341,57 @@ def run_topic_modeling(
         texts = group[config.content_column].dropna().astype(str).tolist()
         tokenized = _tokenize_documents(texts, use_spacy=use_spacy)
         if not tokenized:
+            reason = f"No usable tokens remained after tokenization ({len(texts)} raw docs)."
+            _LOGGER.warning("Skipping LDA for label '%s': %s", label_val, reason)
+            summaries.append(
+                TopicLabelSummary(
+                    label=str(label_val),
+                    best_num_topics=0,
+                    best_coherence=0.0,
+                    best_log_perplexity=0.0,
+                    best_perplexity=0.0,
+                    trials=[],
+                    top_terms=[],
+                    engine="lda",
+                    skipped_reason=reason,
+                )
+            )
             continue
 
+        warning_parts: list[str] = []
         dictionary = corpora.Dictionary(tokenized)
         if config.options.filter_dtm:
             dictionary.filter_extremes(
                 no_below=config.options.dtm_filter_no_below,
                 no_above=config.options.dtm_filter_no_above,
             )
+            if len(dictionary) == 0:
+                msg = (
+                    f"filter_dtm(no_below={config.options.dtm_filter_no_below}, "
+                    f"no_above={config.options.dtm_filter_no_above}) removed all tokens on "
+                    f"{len(tokenized)} docs; automatically fell back to unfiltered vocabulary."
+                )
+                _LOGGER.warning("LDA label '%s': %s", label_val, msg)
+                warning_parts.append(msg)
+                dictionary = corpora.Dictionary(tokenized)
+
         corpus = [dictionary.doc2bow(doc) for doc in tokenized]
-        if len(dictionary) == 0 or not corpus:
+        if len(dictionary) == 0 or not any(corpus):
+            reason = f"Vocabulary remained empty after tokenization ({len(tokenized)} docs)."
+            _LOGGER.warning("Skipping LDA for label '%s': %s", label_val, reason)
+            summaries.append(
+                TopicLabelSummary(
+                    label=str(label_val),
+                    best_num_topics=0,
+                    best_coherence=0.0,
+                    best_log_perplexity=0.0,
+                    best_perplexity=0.0,
+                    trials=[],
+                    top_terms=[],
+                    engine="lda",
+                    skipped_reason=reason,
+                )
+            )
             continue
 
         trials: list[dict[str, Any]] = []
@@ -278,7 +434,9 @@ def run_topic_modeling(
 
                 vis = pyLDAvis.gensim_models.prepare(best_model, corpus, dictionary, mds="mmds")
                 vis_html = pyLDAvis.prepared_data_to_html(vis)
-            except Exception:
+            except Exception as exc:
+                _LOGGER.warning("pyLDAvis preparation failed for label '%s': %s", label_val, exc)
+                warning_parts.append(f"pyLDAvis visualization unavailable: {exc}")
                 vis_html = None
 
         summaries.append(
@@ -291,7 +449,8 @@ def run_topic_modeling(
                 trials=trials,
                 top_terms=best_model.print_topics(num_words=8),
                 pyldavis_html=vis_html,
+                warning_note=" ".join(warning_parts) if warning_parts else None,
             )
         )
 
-    return summaries
+    return summaries + dropped_summaries

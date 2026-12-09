@@ -83,6 +83,7 @@ class ClassificationRunResult:
     best_model_slug: str | None = None
     best_confusion_matrix: list[list[int]] | None = None
     confusion_matrices: dict[str, list[list[int]]] = field(default_factory=dict)
+    dropped_classes: dict[str, int] = field(default_factory=dict)
 
 
 VECTORIZER_MAP: dict[str, Any] = {
@@ -263,6 +264,8 @@ def run_classification(
             missing_date_policy=config.split.missing_date_policy,
             random_state=runtime.random_state,
             balance_scope=config.balance_scope,
+            balance_strategy=config.balance_strategy,
+            min_class_samples=config.min_class_samples,
             max_elements=config.elements,
         )
     else:
@@ -274,6 +277,8 @@ def run_classification(
             test_size=config.test_size,
             random_state=runtime.random_state,
             balance_scope=config.balance_scope,
+            balance_strategy=config.balance_strategy,
+            min_class_samples=config.min_class_samples,
             max_elements=config.elements,
         )
 
@@ -452,4 +457,5 @@ def run_classification(
         best_model_slug=best_slug,
         best_confusion_matrix=ordered_cms.get(best_slug) if best_slug else None,
         confusion_matrices=ordered_cms,
+        dropped_classes=split.dropped_classes,
     )
