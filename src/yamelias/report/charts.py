@@ -374,7 +374,7 @@ def build_train_vs_test_f1_chart(results_df: pd.DataFrame) -> go.Figure | None:
 
 
 def build_overfitting_gap_chart(results_df: pd.DataFrame) -> go.Figure | None:
-    """Bar chart of Test - Train F1 gap with clean legend-based overfitting warning lines."""
+    """Bar chart of Test - Train F1 gap with high-contrast, legend-toggleable threshold lines."""
     if results_df.empty:
         return None
     if "f1_gap" in results_df.columns:
@@ -388,10 +388,6 @@ def build_overfitting_gap_chart(results_df: pd.DataFrame) -> go.Figure | None:
         return None
 
     labels = format_pipeline_labels(results_df)
-    colors = [
-        _PALETTE[5] if g < -0.12 else (_PALETTE[2] if g < -0.05 else _PALETTE[0])
-        for g in gaps
-    ]
     med_gap = round(float(median(gaps)), 4)
 
     fig = go.Figure()
@@ -400,27 +396,27 @@ def build_overfitting_gap_chart(results_df: pd.DataFrame) -> go.Figure | None:
             name="Test − Train F1 Gap",
             x=labels,
             y=gaps,
-            marker_color=colors,
+            marker={"color": "#38bdf8", "line": {"color": "#0284c7", "width": 1}},
             text=[f"{g:+.3f}" for g in gaps],
             textposition="outside",
             cliponaxis=False,
             hovertemplate="%{x}<br>Test − Train F1 Gap: %{y:+.4f}<extra></extra>",
         )
     )
-    # Full-width reference hlines (works even for 1 pipeline) + clean legend entries (zero bar overlap)
+    # Full-width legend-toggleable reference lines on hidden overlay axis x2 (works for 1+ pipelines)
     for line_name, y_val, color, dash in (
-        ("Moderate Overfit (-0.05)", -0.05, _PALETTE[2], "dash"),
-        ("Severe Overfit (-0.12)", -0.12, _PALETTE[5], "dash"),
-        (f"Median Gap ({med_gap:+.3f})", med_gap, _PALETTE[3], "dot"),
+        ("Moderate Overfit (-0.05)", -0.05, "#f59e0b", "dash"),
+        ("Severe Overfit (-0.12)", -0.12, "#ef4444", "dash"),
+        (f"Median Gap ({med_gap:+.3f})", med_gap, "#a855f7", "dot"),
     ):
-        fig.add_hline(y=y_val, line_dash=dash, line_color=color, line_width=2)
         fig.add_trace(
             go.Scatter(
                 name=line_name,
-                x=[None],
-                y=[None],
+                xaxis="x2",
+                x=[0.0, 1.0],
+                y=[y_val, y_val],
                 mode="lines",
-                line={"color": color, "width": 2, "dash": dash},
+                line={"color": color, "width": 2.4, "dash": dash},
                 hoverinfo="skip",
                 showlegend=True,
             )
@@ -435,6 +431,13 @@ def build_overfitting_gap_chart(results_df: pd.DataFrame) -> go.Figure | None:
         xaxis_title="Pipeline (Algorithm_Vectorizer)",
         yaxis_title="F1 Gap (Test − Train)",
         xaxis={"type": "category", "automargin": True, "tickangle": -20},
+        xaxis2={
+            "overlaying": "x",
+            "range": [0.0, 1.0],
+            "visible": False,
+            "showgrid": False,
+            "zeroline": False,
+        },
         yaxis={"range": [y_min, y_max]},
     )
     return fig

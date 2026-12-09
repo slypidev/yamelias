@@ -250,9 +250,13 @@ class TestInteractivePlotlyCharts(unittest.TestCase):
 
         fig_gap = build_overfitting_gap_chart(df)
         self.assertIsNotNone(fig_gap)
-        # 1 bar trace + 3 legend-based reference line traces (-0.05, -0.12, median), zero overlapping annotations
+        # 1 bar trace + 3 real legend-toggleable x2 reference lines (-0.05, -0.12, median), zero static shapes/annotations
         self.assertEqual(len(fig_gap.data), 4)
+        self.assertEqual(len(fig_gap.layout.shapes or ()), 0)
         self.assertEqual(len(fig_gap.layout.annotations or ()), 0)
+        for trace in fig_gap.data[1:]:
+            self.assertEqual(trace.xaxis, "x2")
+            self.assertEqual(list(trace.x), [0.0, 1.0])
 
         # 2. Multi-model interactive confusion matrix has updatemenus dropdown
         fig_cm = build_interactive_confusion_matrix_chart(
