@@ -63,6 +63,26 @@ def _tokenize_documents(texts: list[str], *, use_spacy: bool = True) -> list[lis
     return tokenized
 
 
+def _skipped_summary(
+    label: Any,
+    engine: str,
+    reason: str,
+    warning_note: str | None = None,
+) -> TopicLabelSummary:
+    return TopicLabelSummary(
+        label=str(label),
+        best_num_topics=0,
+        best_coherence=0.0,
+        best_log_perplexity=0.0,
+        best_perplexity=0.0,
+        trials=[],
+        top_terms=[],
+        engine=engine,
+        warning_note=warning_note,
+        skipped_reason=reason,
+    )
+
+
 def _run_nmf_topic_modeling(
     balanced: pd.DataFrame,
     config: TopicModelingConfig,
@@ -84,19 +104,7 @@ def _run_nmf_topic_modeling(
         if not tokenized:
             reason = f"No usable tokens remained after tokenization ({len(texts)} raw docs)."
             _LOGGER.warning("Skipping NMF for label '%s': %s", label_val, reason)
-            summaries.append(
-                TopicLabelSummary(
-                    label=str(label_val),
-                    best_num_topics=0,
-                    best_coherence=0.0,
-                    best_log_perplexity=0.0,
-                    best_perplexity=0.0,
-                    trials=[],
-                    top_terms=[],
-                    engine="nmf",
-                    skipped_reason=reason,
-                )
-            )
+            summaries.append(_skipped_summary(label_val, "nmf", reason))
             continue
 
         base_vec_kwargs: dict[str, Any] = {
@@ -129,55 +137,19 @@ def _run_nmf_topic_modeling(
                 except ValueError as fallback_exc:
                     reason = f"TF-IDF vectorization failed even without filter_dtm: {fallback_exc}"
                     _LOGGER.warning("Skipping NMF for label '%s': %s", label_val, reason)
-                    summaries.append(
-                        TopicLabelSummary(
-                            label=str(label_val),
-                            best_num_topics=0,
-                            best_coherence=0.0,
-                            best_log_perplexity=0.0,
-                            best_perplexity=0.0,
-                            trials=[],
-                            top_terms=[],
-                            engine="nmf",
-                            skipped_reason=reason,
-                        )
-                    )
+                    summaries.append(_skipped_summary(label_val, "nmf", reason, warning_note=warning_note))
                     continue
             else:
                 reason = f"TF-IDF vectorization failed: {exc}"
                 _LOGGER.warning("Skipping NMF for label '%s': %s", label_val, reason)
-                summaries.append(
-                    TopicLabelSummary(
-                        label=str(label_val),
-                        best_num_topics=0,
-                        best_coherence=0.0,
-                        best_log_perplexity=0.0,
-                        best_perplexity=0.0,
-                        trials=[],
-                        top_terms=[],
-                        engine="nmf",
-                        skipped_reason=reason,
-                    )
-                )
+                summaries.append(_skipped_summary(label_val, "nmf", reason))
                 continue
 
         feature_names = vectorizer.get_feature_names_out()
         if len(feature_names) == 0:
             reason = "TF-IDF vocabulary is empty after tokenization."
             _LOGGER.warning("Skipping NMF for label '%s': %s", label_val, reason)
-            summaries.append(
-                TopicLabelSummary(
-                    label=str(label_val),
-                    best_num_topics=0,
-                    best_coherence=0.0,
-                    best_log_perplexity=0.0,
-                    best_perplexity=0.0,
-                    trials=[],
-                    top_terms=[],
-                    engine="nmf",
-                    skipped_reason=reason,
-                )
-            )
+            summaries.append(_skipped_summary(label_val, "nmf", reason, warning_note=warning_note))
             continue
 
         dictionary = corpora.Dictionary(tokenized)
@@ -241,20 +213,7 @@ def _run_nmf_topic_modeling(
                 f"{tfidf_matrix.shape} (need K <= min(docs, terms))."
             )
             _LOGGER.warning("Skipping NMF for label '%s': %s", label_val, reason)
-            summaries.append(
-                TopicLabelSummary(
-                    label=str(label_val),
-                    best_num_topics=0,
-                    best_coherence=0.0,
-                    best_log_perplexity=0.0,
-                    best_perplexity=0.0,
-                    trials=[],
-                    top_terms=[],
-                    engine="nmf",
-                    warning_note=warning_note,
-                    skipped_reason=reason,
-                )
-            )
+            summaries.append(_skipped_summary(label_val, "nmf", reason, warning_note=warning_note))
             continue
         best = max(
             trials,
@@ -312,18 +271,10 @@ def run_topic_modeling(
         random_state=runtime.random_state,
     )
     dropped_summaries = [
-        TopicLabelSummary(
-            label=str(lbl),
-            best_num_topics=0,
-            best_coherence=0.0,
-            best_log_perplexity=0.0,
-            best_perplexity=0.0,
-            trials=[],
-            top_terms=[],
-            engine=config.engine,
-            skipped_reason=(
-                f"Dropped before topic modeling ({cnt} docs < min_class_samples={config.min_class_samples})."
-            ),
+        _skipped_summary(
+            lbl,
+            config.engine,
+            f"Dropped before topic modeling ({cnt} docs < min_class_samples={config.min_class_samples}).",
         )
         for lbl, cnt in sorted(dropped_classes.items())
     ]
@@ -343,19 +294,7 @@ def run_topic_modeling(
         if not tokenized:
             reason = f"No usable tokens remained after tokenization ({len(texts)} raw docs)."
             _LOGGER.warning("Skipping LDA for label '%s': %s", label_val, reason)
-            summaries.append(
-                TopicLabelSummary(
-                    label=str(label_val),
-                    best_num_topics=0,
-                    best_coherence=0.0,
-                    best_log_perplexity=0.0,
-                    best_perplexity=0.0,
-                    trials=[],
-                    top_terms=[],
-                    engine="lda",
-                    skipped_reason=reason,
-                )
-            )
+            summaries.append(_skipped_summary(label_val, "lda", reason))
             continue
 
         warning_parts: list[str] = []
@@ -380,16 +319,11 @@ def run_topic_modeling(
             reason = f"Vocabulary remained empty after tokenization ({len(tokenized)} docs)."
             _LOGGER.warning("Skipping LDA for label '%s': %s", label_val, reason)
             summaries.append(
-                TopicLabelSummary(
-                    label=str(label_val),
-                    best_num_topics=0,
-                    best_coherence=0.0,
-                    best_log_perplexity=0.0,
-                    best_perplexity=0.0,
-                    trials=[],
-                    top_terms=[],
-                    engine="lda",
-                    skipped_reason=reason,
+                _skipped_summary(
+                    label_val,
+                    "lda",
+                    reason,
+                    warning_note=" ".join(warning_parts) if warning_parts else None,
                 )
             )
             continue

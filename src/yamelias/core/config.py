@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator
 
 from yamelias.core.errors import ConfigError
 
@@ -150,12 +150,19 @@ class DatasetPrepareConfig(BaseModel):
     dropna: bool = True
     drop_duplicates: bool = True
     drop_cols: list[str] = Field(default_factory=list)
-    constant_label: str | None = None
+    constant_label: str | None = Field(default=None, min_length=1)
     filter_rows: dict[str, Any] = Field(default_factory=dict)
     mapping_data: dict[str, dict[str, str]] = Field(default_factory=dict)
     unmapped_label_policy: Literal["error", "drop"] = "error"
     reduce_to_cols: list[str] = Field(default_factory=list)
     drop_duplicates_on_col: list[str] = Field(default_factory=list)
+
+    @field_validator("constant_label")
+    @classmethod
+    def _validate_constant_label(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("prepare.constant_label must be a non-empty string.")
+        return value
 
     @model_validator(mode="before")
     @classmethod

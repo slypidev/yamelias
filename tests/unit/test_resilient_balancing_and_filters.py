@@ -1,9 +1,13 @@
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import pandas as pd
 import yaml
+from pydantic import ValidationError
 
 from yamelias.cli.runner import _execute_topic_stage
 from yamelias.core.config import (
@@ -62,6 +66,74 @@ class TestResilientBalancingAndDatasetFilters(unittest.TestCase):
         with self.assertRaises(DataError) as ctx:
             prepare_dataset(raw, bad_entry)
         self.assertEqual(ctx.exception.code, "YAM-DAT-003")
+
+    def test_constant_label_survives_drop_cols_and_rejects_empty_string(self):
+        raw = pd.DataFrame({"text": ["hello world", "second doc"], "label": ["old_a", "old_b"]})
+        # With reduce_to_cols AND drop_cols targeting label column
+        entry_with_reduce = DatasetEntryConfig(
+            file="Fake.csv",
+            variables=DatasetVariablesConfig(title_column=None, content_text_column="text", label_column="label"),
+            prepare=DatasetPrepareConfig(
+                constant_label="fake",
+                drop_cols=["label"],
+                reduce_to_cols=["text"],
+            ),
+        )
+        out_reduce = prepare_dataset(raw, entry_with_reduce)
+        self.assertEqual(out_reduce["label"].tolist(), ["fake", "fake"])
+        self.assertEqual(list(out_reduce.columns), ["text", "label"])
+
+        # Without reduce_to_cols, drop_cols=["label"] + constant_label="fake" also keeps the constant label
+        entry_no_reduce = DatasetEntryConfig(
+            file="Fake.csv",
+            variables=DatasetVariablesConfig(title_column=None, content_text_column="text", label_column="label"),
+            prepare=DatasetPrepareConfig(constant_label="fake", drop_cols=["label"]),
+        )
+        out_no_reduce = prepare_dataset(raw, entry_no_reduce)
+        self.assertEqual(out_no_reduce["label"].tolist(), ["fake", "fake"])
+
+        # Empty or whitespace constant_label rejected by config validation
+        with self.assertRaises(ValidationError):
+            DatasetPrepareConfig(constant_label="")
+        with self.assertRaises(ValidationError):
+            DatasetPrepareConfig(constant_label="   ")
+
+    def test_filter_rows_handles_float_nan_columns_null_matching_and_warns_on_empty(self):
+        raw = pd.DataFrame(
+            {
+                "text": ["a", "b", "c", "d"],
+                "label": ["real", "fake", "real", "fake"],
+                "year": [2020.0, float("nan"), 2021.0, 2020.0],
+            }
+        )
+        # Integer filter value 2020 must match float64 2020.0 (int-with-NaN pandas column)
+        entry_num = DatasetEntryConfig(
+            file="news.csv",
+            variables=DatasetVariablesConfig(title_column=None, content_text_column="text", label_column="label"),
+            prepare=DatasetPrepareConfig(filter_rows={"year": 2020}),
+        )
+        out_num = prepare_dataset(raw, entry_num)
+        self.assertEqual(out_num["text"].tolist(), ["a", "d"])
+
+        # Null filter value matches missing rows
+        entry_null = DatasetEntryConfig(
+            file="news.csv",
+            variables=DatasetVariablesConfig(title_column=None, content_text_column="text", label_column="label"),
+            prepare=DatasetPrepareConfig(filter_rows={"year": None}),
+        )
+        out_null = prepare_dataset(raw, entry_null)
+        self.assertEqual(out_null["text"].tolist(), ["b"])
+
+        # Zero-row filter logs a warning
+        entry_empty = DatasetEntryConfig(
+            file="news.csv",
+            variables=DatasetVariablesConfig(title_column=None, content_text_column="text", label_column="label"),
+            prepare=DatasetPrepareConfig(filter_rows={"year": 1999}),
+        )
+        with self.assertLogs("yamelias.preprocessing.pipeline", level="WARNING") as logs:
+            out_empty = prepare_dataset(raw, entry_empty)
+        self.assertTrue(out_empty.empty)
+        self.assertTrue(any("kept 0 rows" in msg for msg in logs.output))
 
     def test_yaml_coerces_null_prepare_collections(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -157,6 +229,35 @@ class TestResilientBalancingAndDatasetFilters(unittest.TestCase):
         self.assertEqual(split_t.dropped_classes, {"satire": 3})
         self.assertEqual(sorted(split_t.label_encoder.classes_.tolist()), ["fake", "real"])
 
+        # When min_class_samples leaves < 2 classes, both stratified & temporal raise clear YAM-DAT-005
+        with self.assertRaises(DataError) as ctx_s:
+            split_train_test_leak_free(
+                df,
+                title_column="title",
+                content_column="content",
+                label_column="label",
+                test_size=0.2,
+                min_class_samples=35,
+                max_elements=100,
+                random_state=42,
+            )
+        self.assertEqual(ctx_s.exception.code, "YAM-DAT-005")
+
+        with self.assertRaises(DataError) as ctx_t:
+            split_train_test_temporal(
+                df,
+                title_column="title",
+                content_column="content",
+                label_column="label",
+                date_column="published_at",
+                test_size=0.2,
+                min_class_samples=50,
+                max_elements=100,
+                random_state=42,
+            )
+        self.assertEqual(ctx_t.exception.code, "YAM-DAT-005")
+        self.assertIn("min_class_samples=50", ctx_t.exception.cause)
+
     def test_topic_modeling_auto_relaxes_filter_dtm_and_never_renders_blank_report(self):
         rows = (
             [{"content": f"vaccine clinical trial hospital patient safety dose {i}", "label": "real"} for i in range(12)]
@@ -226,6 +327,46 @@ class TestResilientBalancingAndDatasetFilters(unittest.TestCase):
             html_text = Path(out["report"]).read_text(encoding="utf-8")
             self.assertIn("Skipped (Diagnostic)", html_text)
             self.assertIn("Warning:", html_text)
+
+    def test_topic_modeling_logs_and_records_pyldavis_failure(self):
+        df = pd.DataFrame(
+            [{"content": f"vaccine clinical trial hospital patient safety dose {i}", "label": "real"} for i in range(10)]
+        )
+        cfg = TopicModelingConfig(
+            enabled=True,
+            engine="lda",
+            elements=50,
+            options=TopicOptionsConfig(
+                filter_dtm=False,
+                lda_model_rush=True,
+                lda_model_rush_topic_range=[2, 3],
+            ),
+        )
+        fake_pyldavis = types.ModuleType("pyLDAvis")
+        fake_gensim_mod = types.ModuleType("pyLDAvis.gensim_models")
+
+        def _boom(*_args, **_kwargs):
+            raise RuntimeError("simulated mds failure")
+
+        fake_gensim_mod.prepare = _boom  # type: ignore[attr-defined]
+        fake_pyldavis.gensim_models = fake_gensim_mod  # type: ignore[attr-defined]
+
+        with mock.patch.dict(
+            sys.modules,
+            {"pyLDAvis": fake_pyldavis, "pyLDAvis.gensim_models": fake_gensim_mod},
+        ):
+            with self.assertLogs("yamelias.topic.pipeline", level="WARNING") as logs:
+                summaries = run_topic_modeling(
+                    df,
+                    cfg,
+                    RuntimeConfig(n_jobs=1, random_state=42),
+                    use_spacy=False,
+                    render_pyldavis=True,
+                )
+        self.assertEqual(len(summaries), 1)
+        self.assertIsNone(summaries[0].pyldavis_html)
+        self.assertIn("pyLDAvis visualization unavailable: simulated mds failure", summaries[0].warning_note or "")
+        self.assertTrue(any("pyLDAvis preparation failed" in msg for msg in logs.output))
 
 
 if __name__ == "__main__":

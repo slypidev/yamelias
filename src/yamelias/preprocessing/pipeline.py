@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
+
+_LOGGER = logging.getLogger(__name__)
 
 from yamelias.core.config import DatasetEntryConfig, PreprocessingConfig
 from yamelias.core.errors import DataError
@@ -33,7 +36,7 @@ def prepare_dataset(df: pd.DataFrame, entry: DatasetEntryConfig) -> pd.DataFrame
     prep = entry.prepare
     vars_cfg = entry.variables
 
-    # 0a. Optional row-level equality/membership filtering (runs before reduce_to_cols/drop_cols).
+    # 0. Optional row-level equality/membership filtering (runs before drop_cols/reduce_to_cols).
     if prep.filter_rows:
         for col, expected in prep.filter_rows.items():
             if col not in work.columns:
@@ -44,17 +47,44 @@ def prepare_dataset(df: pd.DataFrame, entry: DatasetEntryConfig) -> pd.DataFrame
                     hint=f"Available columns: {list(work.columns)}.",
                 )
             allowed = expected if isinstance(expected, (list, tuple, set)) else [expected]
-            allowed_norm = {str(v).strip().lower() for v in allowed if v is not None}
-            mask = work[col].notna() & work[col].astype(str).str.strip().str.lower().isin(allowed_norm)
-            work = work.loc[mask].copy()
+            include_null = any(v is None for v in allowed)
+            non_null_allowed = [v for v in allowed if v is not None]
 
-    # 0b. Optional file-derived constant label (e.g., split Fake.csv / True.csv files).
-    if prep.constant_label is not None:
-        work[vars_cfg.label_column] = str(prep.constant_label)
+            series = work[col]
+            if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
+                numeric_allowed: set[float] = set()
+                for val in non_null_allowed:
+                    if isinstance(val, bool):
+                        continue
+                    try:
+                        numeric_allowed.add(float(val))
+                    except (TypeError, ValueError):
+                        continue
+                numeric_series = pd.to_numeric(series, errors="coerce")
+                mask = numeric_series.notna() & numeric_series.isin(numeric_allowed)
+            else:
+                allowed_norm = {str(v).strip().lower() for v in non_null_allowed}
+                mask = series.notna() & series.astype(str).str.strip().str.lower().isin(allowed_norm)
+
+            if include_null:
+                mask = mask | series.isna()
+
+            work = work.loc[mask].copy()
+            if work.empty:
+                _LOGGER.warning(
+                    "filter_rows on '%s' (%s=%r) kept 0 rows.",
+                    entry.file,
+                    col,
+                    expected,
+                )
 
     # 1. Explicit drop_cols (fixes P11 AttributeError).
     if prep.drop_cols:
         work = work.drop(columns=[c for c in prep.drop_cols if c in work.columns])
+
+    # 1b. Optional file-derived constant label (runs after drop_cols so it always survives).
+    if prep.constant_label is not None:
+        work[vars_cfg.label_column] = str(prep.constant_label)
 
     # 2. Reduce to requested columns while preserving optional date_column and synthesized constant_label.
     if prep.reduce_to_cols:

@@ -308,6 +308,22 @@ def split_train_test_temporal(
         label_column=label_column,
         min_class_samples=min_class_samples,
     )
+    remaining_classes = sorted(work[label_column].dropna().astype(str).unique().tolist())
+    if len(remaining_classes) < 2:
+        dropped_note = (
+            f" (dropped by min_class_samples={min_class_samples}: {dropped_classes})"
+            if dropped_classes
+            else ""
+        )
+        raise DataError(
+            code="YAM-DAT-005",
+            origin=label_column,
+            cause=(
+                f"Temporal classification requires at least 2 distinct classes; "
+                f"found {remaining_classes}{dropped_note}."
+            ),
+            hint="Lower classification.min_class_samples or check label mapping so at least 2 classes remain.",
+        )
     parsed_dates = pd.to_datetime(work[date_column], format="mixed", errors="coerce", utc=True)
     missing_mask = parsed_dates.isna()
     if missing_mask.any():
