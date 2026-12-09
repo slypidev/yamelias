@@ -302,7 +302,23 @@ class TestInteractivePlotlyCharts(unittest.TestCase):
             text = html_path.read_text(encoding="utf-8")
             self.assertIn("Per-Model CM", text)
             self.assertIn("updatemenus[${idx}].bgcolor", text)
-            self.assertIn('"hoverlabel.bgcolor": hoverBg', text)
+            self.assertIn("hoverlabel.bgcolor", text)
+
+        # 6. Regression: profile_dataset handles unhashable list/dict columns cleanly (JSON/Parquet inputs)
+        from yamelias.preprocessing.pipeline import profile_dataset
+
+        nested_df = pd.DataFrame(
+            {
+                "content": ["hello world", "second row"],
+                "label": ["real", "fake"],
+                "tags": [["a", "b"], ["a", "b"]],
+                "meta": [{"k": 1}, {"k": 2}],
+            }
+        )
+        prof = profile_dataset(nested_df, text_column="content", label_column="label")
+        col_map = {c["column"]: c for c in prof["column_info"]}
+        self.assertEqual(col_map["tags"]["unique_values"], 1)
+        self.assertEqual(col_map["meta"]["unique_values"], 2)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 _PALETTE = ("#1f6f50", "#2563eb", "#d97706", "#7c3aed", "#0891b2", "#dc2626", "#db2777", "#65a30d")
-_MARKER_SYMBOLS = ("circle", "diamond", "square", "triangle-up", "cross", "star", "hexagon", "pentagon")
+_MARKER_SYMBOLS = ("circle", "diamond", "square", "triangle-up", "cross", "star", "hexagon")
 
 _VEC_SHORT_NAMES: dict[str, str] = {
     "tfidfvectorizer": "TFIDF",
@@ -407,20 +407,22 @@ def build_overfitting_gap_chart(results_df: pd.DataFrame) -> go.Figure | None:
             hovertemplate="%{x}<br>Test − Train F1 Gap: %{y:+.4f}<extra></extra>",
         )
     )
-    # Render threshold & median reference lines as legend-toggleable traces (no text overlap on bars)
+    # Full-width reference hlines (works even for 1 pipeline) + clean legend entries (zero bar overlap)
     for line_name, y_val, color, dash in (
         ("Moderate Overfit (-0.05)", -0.05, _PALETTE[2], "dash"),
         ("Severe Overfit (-0.12)", -0.12, _PALETTE[5], "dash"),
         (f"Median Gap ({med_gap:+.3f})", med_gap, _PALETTE[3], "dot"),
     ):
+        fig.add_hline(y=y_val, line_dash=dash, line_color=color, line_width=2)
         fig.add_trace(
             go.Scatter(
                 name=line_name,
-                x=labels,
-                y=[y_val] * len(labels),
+                x=[None],
+                y=[None],
                 mode="lines",
                 line={"color": color, "width": 2, "dash": dash},
                 hoverinfo="skip",
+                showlegend=True,
             )
         )
 
@@ -574,9 +576,9 @@ def build_efficiency_scatter_chart(results_df: pd.DataFrame) -> go.Figure | None
 
     # Quadrant corner callouts anchored in paper coordinates (zero overlap with points)
     for ax_x, ax_y, xanchor, yanchor, text, color in (
-        (0.01, 0.99, "left", "top", f"★ Best (Fast & High F1 · med={med_y:.3f})", "#22c55e"),
+        (0.01, 0.99, "left", "top", "★ Best (Fast & High F1)", "#22c55e"),
         (0.99, 0.99, "right", "top", "Good Enough (Slow & High F1)", "#f59e0b"),
-        (0.01, 0.01, "left", "bottom", f"Fast, Lower F1 (med={med_x:.2f}s)", "#94a3b8"),
+        (0.01, 0.01, "left", "bottom", "Fast, Lower F1", "#94a3b8"),
         (0.99, 0.01, "right", "bottom", "Worst (Slow & Lower F1)", "#ef4444"),
     ):
         fig.add_annotation(
@@ -591,12 +593,15 @@ def build_efficiency_scatter_chart(results_df: pd.DataFrame) -> go.Figure | None
             font={"size": 11, "color": color},
         )
 
-    layout = _base_layout(title="Accuracy vs Speed Trade-off (Median Quadrants)", height=450)
-    layout["margin"] = {"l": 64, "r": 28, "t": 56, "b": 88}
+    layout = _base_layout(
+        title=f"Accuracy vs Speed Trade-off (Median: F1={med_y:.3f}, Fit={med_x:.2f}s)",
+        height=470,
+    )
+    layout["margin"] = {"l": 64, "r": 28, "t": 56, "b": 108}
     layout["legend"] = {
         "orientation": "h",
         "yanchor": "top",
-        "y": -0.2,
+        "y": -0.24,
         "xanchor": "center",
         "x": 0.5,
     }

@@ -272,12 +272,16 @@ def profile_dataset(
     column_info: list[dict[str, Any]] = []
     for col in df.columns:
         series = df[col]
+        try:
+            unique_count = int(series.nunique(dropna=True))
+        except TypeError:
+            unique_count = int(series.dropna().astype(str).nunique())
         column_info.append(
             {
                 "column": str(col),
                 "dtype": str(series.dtype),
                 "non_null": int(series.notna().sum()),
-                "unique_values": int(series.nunique(dropna=True)),
+                "unique_values": unique_count,
             }
         )
 
