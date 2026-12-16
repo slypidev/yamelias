@@ -7,6 +7,7 @@ import re
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator
@@ -47,20 +48,22 @@ def expand_env_vars(value: Any, *, origin: str = "") -> Any:
 
 
 def _check_literal_passwords(raw: Any, origin: str = "") -> None:
-    """Reject literal plaintext password / api_key values in YAML configs."""
+    """Reject literal plaintext password / api_key values (including inline defaults) in YAML configs."""
     if isinstance(raw, dict):
         for key, val in raw.items():
             path = f"{origin}.{key}" if origin else str(key)
             key_lower = str(key).lower()
             if key_lower in {"password", "api_key", "secret_key", "access_token"} and isinstance(val, str):
                 stripped = val.strip()
-                if stripped and not _ENV_VAR_PATTERN.fullmatch(stripped):
-                    raise ConfigError(
-                        code="YAM-CFG-003",
-                        origin=path,
-                        cause=f"Literal plaintext secret detected in YAML field '{key}'.",
-                        hint="Use an environment variable placeholder such as '${YAMELIAS_DB_PASSWORD}' or an *_env variable name.",
-                    )
+                if stripped:
+                    match = _ENV_VAR_PATTERN.fullmatch(stripped)
+                    if match is None or (match.group(2) is not None and match.group(2).strip() != ""):
+                        raise ConfigError(
+                            code="YAM-CFG-003",
+                            origin=path,
+                            cause=f"Literal plaintext secret detected in YAML field '{key}'.",
+                            hint="Use an environment variable placeholder such as '${YAMELIAS_DB_PASSWORD}' without an embedded secret default.",
+                        )
             else:
                 _check_literal_passwords(val, path)
     elif isinstance(raw, list):
@@ -824,10 +827,20 @@ class RAGGeneratorConfig(BaseModel):
             )
         if self.backend == "openai_compatible":
             url = (self.api_base_url or "").strip()
-            if not (url.startswith("https://") or url.startswith("http://")):
+            parsed = urlparse(url)
+            if parsed.scheme not in {"https", "http"} or not parsed.netloc:
                 raise ValueError(
                     "rag.generator.api_base_url must be a valid 'https://' or 'http://' URL "
                     "when backend='openai_compatible'."
+                )
+            if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+                raise ValueError(
+                    "rag.generator.api_base_url must not contain embedded credentials ('user:pass@host')."
+                )
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme == "http" and self.api_key_env is not None and host not in {"localhost", "127.0.0.1", "::1"}:
+                raise ValueError(
+                    "rag.generator.api_base_url must use 'https://' for non-localhost endpoints when api_key_env is set."
                 )
             self.api_base_url = url.rstrip("/")
             if not self.model_name.strip():
@@ -987,10 +1000,13 @@ def load_and_validate_config(
     _check_literal_passwords(raw)
     expanded = expand_env_vars(raw)
 
+    validation_error: ConfigError | None = None
     try:
         config = PipelineConfig.model_validate(expanded)
     except ValidationError as exc:
-        raise _format_pydantic_error(exc) from None
+        validation_error = _format_pydantic_error(exc)
+    if validation_error is not None:
+        raise validation_error
 
     if check_files and config.preprocessing.enabled:
         for idx, ds in enumerate(config.preprocessing.datasets):

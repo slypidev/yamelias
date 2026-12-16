@@ -333,8 +333,12 @@ class LocalVectorStore:
             )
 
         t0 = time.perf_counter()
-        hw = detect_hardware(requested_device, probe_gpu=(requested_device != "cpu"))
-        device_used = resolve_backend_device(requested_device, backend="torch", hardware=hw)
+        needs_torch = embed_cfg.backend == "sentence_transformers" and embed_fn is None
+        if needs_torch and requested_device != "cpu":
+            hw = detect_hardware(requested_device, probe_gpu=True)
+            device_used = resolve_backend_device(requested_device, backend="torch", hardware=hw)
+        else:
+            device_used = "cpu"
         texts = [c.text for c in chunks]
         total_words = sum(c.word_count for c in chunks)
 
@@ -497,12 +501,51 @@ class LocalVectorStore:
                 hint="Pass a valid run's 'rag/index' directory produced by yamelias.",
             )
 
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        embed_cfg = RAGEmbeddingConfig.model_validate(meta["embedding"])
-        store_cfg = RAGVectorStoreConfig.model_validate(meta["vector_store"])
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            embed_cfg = RAGEmbeddingConfig.model_validate(meta["embedding"])
+            store_cfg = RAGVectorStoreConfig.model_validate(meta["vector_store"])
+        except Exception as exc:
+            raise DataError(
+                code="YAM-DAT-008",
+                origin=str(meta_path),
+                cause=f"Corrupt or invalid RAG index metadata in '{meta_path}': {exc}",
+                hint="Rebuild the RAG index with 'yamelias run <config.yml> --only rag'.",
+            ) from None
+
+        recorded_hashes = meta.get("files_sha256")
+        if isinstance(recorded_hashes, dict):
+            for fname, expected_digest in recorded_hashes.items():
+                if fname == "index_meta.json":
+                    continue
+                target_file = root / str(fname)
+                if not target_file.exists():
+                    raise DataError(
+                        code="YAM-DAT-008",
+                        origin=str(target_file),
+                        cause=f"Persisted RAG index file missing: '{fname}'.",
+                        hint="Rebuild the RAG index with 'yamelias run <config.yml> --only rag'.",
+                    )
+                actual_digest = sha256_file(target_file)
+                if actual_digest != str(expected_digest):
+                    raise DataError(
+                        code="YAM-DAT-008",
+                        origin=str(target_file),
+                        cause=f"SHA-256 integrity mismatch for RAG index file '{fname}'.",
+                        hint="Do not load tampered or corrupted index files; rebuild the RAG index.",
+                    )
+
         storage_format = str(meta.get("storage_format", "dense_npy"))
 
-        df = pd.read_parquet(chunks_path)
+        try:
+            df = pd.read_parquet(chunks_path)
+        except Exception as exc:
+            raise DataError(
+                code="YAM-DAT-008",
+                origin=str(chunks_path),
+                cause=f"Could not read RAG chunks parquet '{chunks_path}': {exc}",
+            ) from None
+
         chunks = [
             RAGChunk(
                 chunk_id=str(row["chunk_id"]),
@@ -517,8 +560,12 @@ class LocalVectorStore:
             for _, row in df.iterrows()
         ]
 
-        hw = detect_hardware(requested_device, probe_gpu=(requested_device != "cpu"))
-        device_used = resolve_backend_device(requested_device, backend="torch", hardware=hw)
+        needs_torch = embed_cfg.backend == "sentence_transformers" and embed_fn is None
+        if needs_torch and requested_device != "cpu":
+            hw = detect_hardware(requested_device, probe_gpu=True)
+            device_used = resolve_backend_device(requested_device, backend="torch", hardware=hw)
+        else:
+            device_used = "cpu"
 
         tfidf_embedder: TfidfChunkEmbedder | None = None
         tfidf_matrix: sparse.csr_matrix | None = None
@@ -585,7 +632,7 @@ class LocalVectorStore:
             q_csr = self._tfidf_embedder.transform_csr([query])
             scores = np.asarray((self._tfidf_matrix @ q_csr.T).toarray(), dtype=np.float64).ravel()
             order = np.argsort(-scores, kind="mergesort")[:k]
-            return [(int(i), float(scores[i])) for i in order]
+            return [(int(i), float(scores[i])) for i in order if scores[i] > 0.0]
 
         q_vec = self._encode_query_dense(query)
         if self._faiss_index is not None:
@@ -593,7 +640,7 @@ class LocalVectorStore:
             return [
                 (int(idx), float(score))
                 for idx, score in zip(idxs[0].tolist(), dists[0].tolist())
-                if idx >= 0
+                if idx >= 0 and float(score) > 0.0
             ]
 
         if self._chroma_collection is not None:
@@ -603,15 +650,16 @@ class LocalVectorStore:
             out: list[tuple[int, float]] = []
             for m, d in zip(metas, dists):
                 idx = int(m.get("idx", -1))
-                if 0 <= idx < len(self.chunks):
-                    out.append((idx, float(1.0 - float(d))))
+                sim = float(1.0 - float(d))
+                if 0 <= idx < len(self.chunks) and sim > 0.0:
+                    out.append((idx, sim))
             return out
 
         if self._dense_embeddings is None:
             return []
         scores = (self._dense_embeddings @ q_vec[0]).astype(np.float64)
         order = np.argsort(-scores, kind="mergesort")[:k]
-        return [(int(i), float(scores[i])) for i in order]
+        return [(int(i), float(scores[i])) for i in order if scores[i] > 0.0]
 
     def _rerank(
         self,

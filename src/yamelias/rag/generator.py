@@ -173,6 +173,7 @@ def _generate_openai_compatible(
         )
 
     headers: dict[str, str] = {"Content-Type": "application/json"}
+    auth_header: str | None = None
     if cfg.api_key_env:
         api_key = os.environ.get(cfg.api_key_env, "").strip()
         if not api_key:
@@ -182,7 +183,7 @@ def _generate_openai_compatible(
                 cause=f"Required API key environment variable '{cfg.api_key_env}' is not set.",
                 hint=f"Export '{cfg.api_key_env}' before running the RAG stage.",
             )
-        headers["Authorization"] = f"Bearer {api_key}"
+        auth_header = f"Bearer {api_key}"
 
     system_msg, user_msg = build_rag_prompt(
         question,
@@ -206,6 +207,9 @@ def _generate_openai_compatible(
         headers=headers,
         method="POST",
     )
+    if auth_header is not None:
+        # Unredirected header ensures urllib never leaks the Bearer token across HTTP redirects.
+        req.add_unredirected_header("Authorization", auth_header)
 
     t0 = time.perf_counter()
     try:
@@ -229,7 +233,10 @@ def _generate_openai_compatible(
     elapsed_sec = max(1e-6, time.perf_counter() - t0)
     try:
         data = json.loads(raw_body)
-        answer = str(data["choices"][0]["message"]["content"]).strip()
+        raw_content = data["choices"][0]["message"].get("content")
+        if not isinstance(raw_content, str):
+            raise ValueError("Missing or non-string message.content in response.")
+        answer = raw_content.strip()
     except Exception as exc:
         raise StepExecutionError(
             code="YAM-RUN-014",
@@ -316,9 +323,11 @@ def _generate_hf_local(
 
     max_ctx_chars = cfg.max_context_chars
     model_max = getattr(tok, "model_max_length", None)
+    effective_max_new_tokens = int(cfg.max_new_tokens)
     max_prompt_tokens: int | None = None
     if isinstance(model_max, int) and 64 <= model_max <= 1_000_000:
-        max_prompt_tokens = max(32, model_max - int(cfg.max_new_tokens))
+        effective_max_new_tokens = min(effective_max_new_tokens, max(1, model_max // 2))
+        max_prompt_tokens = max(32, model_max - effective_max_new_tokens)
 
     while True:
         system_msg, user_msg = build_rag_prompt(
@@ -332,7 +341,19 @@ def _generate_hf_local(
         prompt_len = int(enc["input_ids"].shape[1])
         if max_prompt_tokens is None or prompt_len <= max_prompt_tokens or max_ctx_chars <= 200:
             if max_prompt_tokens is not None and prompt_len > max_prompt_tokens:
-                enc = tok(full_prompt, return_tensors="pt", truncation=True, max_length=max_prompt_tokens)
+                # Fallback: drop context chunks first so Question + Answer survive.
+                _, minimal_user = build_rag_prompt(
+                    question,
+                    [],
+                    system_prompt=cfg.system_prompt,
+                    max_context_chars=200,
+                )
+                enc = tok(
+                    f"{system_msg}\n\n{minimal_user}",
+                    return_tensors="pt",
+                    truncation=True,
+                    max_length=max_prompt_tokens,
+                )
                 prompt_len = int(enc["input_ids"].shape[1])
             break
         max_ctx_chars = max(200, int(max_ctx_chars * 0.7))
@@ -342,7 +363,7 @@ def _generate_hf_local(
     t0 = time.perf_counter()
     with torch.no_grad():
         gen_kwargs: dict[str, Any] = {
-            "max_new_tokens": int(cfg.max_new_tokens),
+            "max_new_tokens": effective_max_new_tokens,
             "do_sample": bool(cfg.temperature > 0.0),
             "pad_token_id": tok.pad_token_id,
         }

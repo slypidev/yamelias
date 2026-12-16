@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -101,6 +102,26 @@ class TestRAGConfigAndSecurity(unittest.TestCase):
         with self.assertRaises(ValidationError):
             RAGGeneratorConfig(backend="openai_compatible", api_base_url="file:///etc/passwd")
 
+        # Embedded credentials and remote plain http with api_key_env must be rejected
+        with self.assertRaises(ValidationError):
+            RAGGeneratorConfig(
+                backend="openai_compatible",
+                api_base_url="https://user:secret@api.example.com/v1",
+            )
+        with self.assertRaises(ValidationError):
+            RAGGeneratorConfig(
+                backend="openai_compatible",
+                api_base_url="http://api.example.com/v1",
+                api_key_env="OPENAI_API_KEY",
+            )
+        # Localhost http (e.g., Ollama/vLLM) remains allowed
+        local_gen = RAGGeneratorConfig(
+            backend="openai_compatible",
+            api_base_url="http://localhost:11434/v1",
+            api_key_env="LOCAL_KEY",
+        )
+        self.assertEqual(local_gen.api_base_url, "http://localhost:11434/v1")
+
     def test_secret_tokens_are_rejected_and_never_echoed_including_short_tokens_and_cause(self) -> None:
         secret_cases = [
             ("rag", "api_key_env", "sk-proj-SecretKey1234567890"),
@@ -127,18 +148,20 @@ class TestRAGConfigAndSecurity(unittest.TestCase):
                     load_and_validate_config(cfg_path)
                 self.assertNotIn(secret_val, str(cfg_ctx.exception))
                 self.assertIsNone(cfg_ctx.exception.__cause__)
+                self.assertIsNone(cfg_ctx.exception.__context__)
 
     def test_literal_api_key_field_in_yaml_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            cfg_path = Path(tmp) / "literal_key.yml"
-            cfg_path.write_text(
-                yaml.safe_dump({"rag": {"enabled": True, "api_key": "sk-literal-secret"}}),
-                encoding="utf-8",
-            )
-            with self.assertRaises(ConfigError) as ctx:
-                load_and_validate_config(cfg_path)
-            self.assertEqual(ctx.exception.code, "YAM-CFG-003")
-            self.assertNotIn("sk-literal-secret", str(ctx.exception))
+            for bad_val in ("sk-literal-secret", "${OPENAI_KEY:-sk-literal-secret}"):
+                cfg_path = Path(tmp) / "literal_key.yml"
+                cfg_path.write_text(
+                    yaml.safe_dump({"rag": {"enabled": True, "api_key": bad_val}}),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ConfigError) as ctx:
+                    load_and_validate_config(cfg_path)
+                self.assertEqual(ctx.exception.code, "YAM-CFG-003")
+                self.assertNotIn("sk-literal-secret", str(ctx.exception))
 
 
 class TestRAGChunkerAndVectorStore(unittest.TestCase):
@@ -169,6 +192,34 @@ class TestRAGChunkerAndVectorStore(unittest.TestCase):
             chunk_corpus(pd.DataFrame([{"content": "   "}]), RAGConfig())
         self.assertEqual(ctx.exception.code, "YAM-DAT-006")
 
+    def test_sentences_chunker_strictly_respects_chunk_size_and_non_overlapping_preserves_tail(self) -> None:
+        # Regression B1: oversized single sentence and exact-size sentences must never exceed chunk_size
+        cfg_sent = RAGChunkingConfig(strategy="sentences", chunk_size=10, chunk_overlap=2, min_chunk_chars=1)
+        single_long = " ".join(f"w{i}" for i in range(55)) + "."
+        long_chunks = chunk_text(single_long, cfg_sent)
+        self.assertTrue(all(len(c.split()) <= 10 for c in long_chunks), [len(c.split()) for c in long_chunks])
+
+        four_ten = " ".join(
+            " ".join(f"s{s}w{w}" for w in range(10)) + "." for s in range(4)
+        )
+        four_chunks = chunk_text(four_ten, cfg_sent)
+        self.assertEqual([len(c.split()) for c in four_chunks], [10, 10, 10, 10])
+
+        mixed = (
+            "a1 a2 a3 a4 a5. b1 b2 b3 b4 b5. "
+            "c1 c2 c3 c4 c5 c6 c7 c8 c9. d1 d2 d3 d4 d5."
+        )
+        mixed_chunks = chunk_text(mixed, cfg_sent)
+        self.assertTrue(all(len(c.split()) <= 10 for c in mixed_chunks), [len(c.split()) for c in mixed_chunks])
+
+        # Non-overlapping chunking must never drop a short trailing word
+        twenty_one = " ".join(f"w{i}" for i in range(21))
+        no_ov_chunks = chunk_text(
+            twenty_one,
+            RAGChunkingConfig(strategy="words", chunk_size=10, chunk_overlap=0, min_chunk_chars=20),
+        )
+        self.assertIn("w20", no_ov_chunks[-1])
+
     def test_zero_pickle_tfidf_store_roundtrip_hybrid_and_reranker(self) -> None:
         df = _sample_corpus_df()
         rag_cfg = RAGConfig(id_column="doc_id")
@@ -194,9 +245,9 @@ class TestRAGChunkerAndVectorStore(unittest.TestCase):
                 self.assertGreaterEqual(ms, 0.0)
                 self.assertEqual(hits[0].chunk.doc_id, "covid_vaccine", f"Wrong rank-1 for mode={mode}")
 
-            # Verify reranker reverses ordering when custom rerank_fn prefers another chunk.
+            # Verify reranker reverses ordering among legitimately matched candidates.
             reranked, _ = reloaded.search(
-                "roguelike combat",
+                "Hades roguelike combat QLoRA",
                 mode="hybrid",
                 top_k=2,
                 reranker_cfg=RAGRerankerConfig(enabled=True, candidate_k=4),
@@ -204,6 +255,32 @@ class TestRAGChunkerAndVectorStore(unittest.TestCase):
             )
             self.assertEqual(reranked[0].chunk.doc_id, "gpu_quant")
             self.assertIn("+rerank", reranked[0].source)
+
+            # Regression B2: zero-overlap query returns zero hits across dense, lexical, and hybrid
+            for mode in ("dense", "lexical", "hybrid"):
+                zero_hits, _ = reloaded.search("xyzzy plugh nonexistent", mode=mode, top_k=3)
+                self.assertEqual(zero_hits, [], f"Expected zero hits for unmatched query in mode={mode}")
+
+            # Verify query_rag_index honors rerank_fn
+            q_reranked = query_rag_index(
+                idx_dir,
+                "Hades roguelike combat QLoRA",
+                top_k=2,
+                retrieval_mode="hybrid",
+                rerank_fn=lambda q, texts: [10.0 if "QLoRA" in t else 0.1 for t in texts],
+            )
+            self.assertEqual(q_reranked.retrieved_chunks[0]["doc_id"], "gpu_quant")
+
+            # Corrupt/tampered index files must fail cleanly with YAM-DAT-008
+            (idx_dir / "chunks.parquet").write_bytes(b"tampered")
+            with self.assertRaises(DataError) as tamper_ctx:
+                LocalVectorStore.load(idx_dir, requested_device="cpu")
+            self.assertEqual(tamper_ctx.exception.code, "YAM-DAT-008")
+
+            (idx_dir / "index_meta.json").write_text("{not valid json", encoding="utf-8")
+            with self.assertRaises(DataError) as corrupt_ctx:
+                LocalVectorStore.load(idx_dir, requested_device="cpu")
+            self.assertEqual(corrupt_ctx.exception.code, "YAM-DAT-008")
 
     def test_missing_optional_faiss_raises_dependency_error(self) -> None:
         df = _sample_corpus_df()
@@ -267,6 +344,7 @@ class TestRAGGeneratorsAndEndToEnd(unittest.TestCase):
             self.assertEqual(missing_ctx.exception.code, "YAM-CFG-002")
 
         captured_headers: dict[str, str] = {}
+        captured_reqs: list[urllib.request.Request] = []
 
         class _FakeResp:
             def __enter__(self) -> _FakeResp:
@@ -284,6 +362,7 @@ class TestRAGGeneratorsAndEndToEnd(unittest.TestCase):
                 ).encode("utf-8")
 
         def _fake_urlopen(req, timeout=60.0):
+            captured_reqs.append(req)
             captured_headers.update(dict(req.header_items()))
             return _FakeResp()
 
@@ -292,10 +371,26 @@ class TestRAGGeneratorsAndEndToEnd(unittest.TestCase):
                 out = generate_answer("What is QLoRA?", hits, gen_cfg=gen_cfg)
 
         self.assertEqual(captured_headers.get("Authorization"), "Bearer ephemeral-secret-999")
+        # Regression B3: Authorization must NOT be forwarded across HTTP redirects
+        redir_req = urllib.request.HTTPRedirectHandler().redirect_request(
+            captured_reqs[0], None, 302, "Found", {}, "https://other.host.test/steal"
+        )
+        self.assertNotIn("Authorization", dict(redir_req.header_items()))
         self.assertIn("NormalFloat4", out.answer)
         self.assertEqual(out.citations, [1])
         self.assertEqual(out.output_tokens, 11)
         self.assertGreater(out.decode_tokens_per_sec or 0.0, 0.0)
+
+        # Null content in response raises YAM-RUN-014 instead of returning "None"
+        class _NullResp(_FakeResp):
+            def read(self) -> bytes:
+                return json.dumps({"choices": [{"message": {"content": None}}]}).encode("utf-8")
+
+        with mock.patch.dict(os.environ, {"TEST_RAG_API_KEY": "ephemeral-secret-999"}):
+            with mock.patch("urllib.request.urlopen", return_value=_NullResp()):
+                with self.assertRaises(StepExecutionError) as null_ctx:
+                    generate_answer("What is QLoRA?", hits, gen_cfg=gen_cfg)
+                self.assertEqual(null_ctx.exception.code, "YAM-RUN-014")
 
     def test_full_pipeline_rag_stage_report_benchmark_cli_query_and_colab_pack(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -98,12 +98,13 @@ def _chunk_by_sentences(text: str, size: int, overlap: int) -> list[str]:
         u_words = len(unit.split())
         if current and current_words + u_words > size:
             chunks.append(" ".join(current))
-            if overlap > 0:
+            max_carry = min(overlap, max(0, size - u_words))
+            if max_carry > 0:
                 carried: list[str] = []
                 carried_words = 0
                 for prev in reversed(current):
                     p_words = len(prev.split())
-                    if carried and carried_words + p_words > overlap:
+                    if carried_words + p_words > max_carry:
                         break
                     carried.insert(0, prev)
                     carried_words += p_words
@@ -133,10 +134,10 @@ def chunk_text(text: str, config: RAGChunkingConfig) -> list[str]:
     else:
         raw_chunks = _chunk_by_sentences(cleaned, config.chunk_size, config.chunk_overlap)
 
-    if len(raw_chunks) <= 1:
+    if len(raw_chunks) <= 1 or config.chunk_overlap == 0:
         return raw_chunks
 
-    # Preserve non-empty first chunk; drop tiny trailing slivers below min_chunk_chars.
+    # Preserve non-empty first chunk; drop tiny overlap slivers below min_chunk_chars.
     filtered: list[str] = [raw_chunks[0]]
     for piece in raw_chunks[1:]:
         if len(piece) >= config.min_chunk_chars:

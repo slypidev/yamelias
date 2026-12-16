@@ -15,6 +15,7 @@ from yamelias.core.config import (
     RAGConfig,
     RAGEvalQuery,
     RAGGeneratorConfig,
+    RAGRerankerConfig,
     RAGRetrievalMode,
     RuntimeConfig,
 )
@@ -367,6 +368,7 @@ def query_rag_index(
     top_k: int = 5,
     retrieval_mode: RAGRetrievalMode = "dense",
     rrf_k: int = 60,
+    reranker_cfg: RAGRerankerConfig | None = None,
     generator_cfg: RAGGeneratorConfig | None = None,
     requested_device: DeviceMode = "auto",
     embed_fn: EmbedFn | None = None,
@@ -380,11 +382,15 @@ def query_rag_index(
         embed_fn=embed_fn,
     )
     gen_cfg = generator_cfg if generator_cfg is not None else RAGGeneratorConfig(backend="extractive")
+    effective_reranker = reranker_cfg
+    if effective_reranker is None and rerank_fn is not None:
+        effective_reranker = RAGRerankerConfig(enabled=True, candidate_k=max(top_k, top_k * 2))
     hits, retrieval_ms = store.search(
         question,
         mode=retrieval_mode,
         top_k=top_k,
         rrf_k=rrf_k,
+        reranker_cfg=effective_reranker,
         rerank_fn=rerank_fn,
     )
     gen = generate_answer(
