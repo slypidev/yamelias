@@ -371,10 +371,13 @@ def _execute_llm_stage(
     run_dir: Path,
     *,
     backend_fn: Any = None,
+    benchmark_generate_fn: Any = None,
 ) -> dict[str, Any]:
     from yamelias.llm.pipeline import run_llm_finetuning
     from yamelias.report.charts import (
         build_interactive_confusion_matrix_chart,
+        build_llm_prompt_benchmark_score_chart,
+        build_llm_prompt_benchmark_speed_chart,
         build_llm_training_curve_chart,
     )
 
@@ -386,6 +389,7 @@ def _execute_llm_stage(
         runtime,
         output_dir=llm_dir,
         backend_fn=backend_fn,
+        benchmark_generate_fn=benchmark_generate_fn,
     )
     artifacts = {f"llm:{k}": v["sha256"] for k, v in llm_result.artifacts.items()}
     m = llm_result.metrics
@@ -395,10 +399,8 @@ def _execute_llm_stage(
     rep.add_section(
         "LLM Evaluation",
         "Headline Metrics & Efficiency",
-        description=f"Mode: {m['mode']} · Base model: {m['base_model']} · Device: {m['device_used']}",
+        description=f"Task: {m.get('task', 'classification')} · Mode: {m['mode']} · Base model: {m['base_model']} · Device: {m['device_used']}",
     )
-    gap_val = float(m.get("f1_gap", 0.0))
-    gap_tone = "neg" if gap_val < -0.05 else "pos"
     speed_label = (
         f"{m['decode_tokens_per_sec']:,.1f} decode tok/s"
         if m.get("decode_tokens_per_sec") is not None
@@ -408,25 +410,46 @@ def _execute_llm_stage(
             else "n/a"
         )
     )
-    kpi_cards: list[dict[str, Any]] = [
-        {"label": "Test F1 Macro", "value": f"{float(m['test_f1_macro']):.4f}", "tone": "pos"},
-        {
-            "label": "Test − Train F1 Gap",
-            "value": f"{gap_val:+.4f}",
-            "delta": "Overfit warning" if gap_val < -0.05 else "Healthy generalization",
-            "tone": gap_tone,
-        },
-        {
-            "label": "Trainable Params",
-            "value": f"{float(m['trainable_pct']):.2f}%",
-            "delta": f"{int(m['trainable_params']):,} / {int(m['total_params']):,}",
-        },
-        {
-            "label": "Subword Throughput",
-            "value": speed_label,
-            "delta": f"{float(m['predict_ms_per_doc']):.2f} ms/doc",
-        },
-    ]
+    kpi_cards: list[dict[str, Any]] = []
+    if m.get("task") == "instruction_sft":
+        eval_loss_v = m.get("eval_loss")
+        eval_ppl_v = m.get("eval_perplexity")
+        kpi_cards.append(
+            {
+                "label": "Held-Out Eval Loss",
+                "value": f"{float(eval_loss_v):.4f}" if eval_loss_v is not None else "n/a",
+                "delta": f"Perplexity: {float(eval_ppl_v):.2f}" if eval_ppl_v is not None else "",
+                "tone": "pos",
+            }
+        )
+    else:
+        gap_val = float(m.get("f1_gap", 0.0))
+        gap_tone = "neg" if gap_val < -0.05 else "pos"
+        kpi_cards.extend(
+            [
+                {"label": "Test F1 Macro", "value": f"{float(m['test_f1_macro']):.4f}", "tone": "pos"},
+                {
+                    "label": "Test − Train F1 Gap",
+                    "value": f"{gap_val:+.4f}",
+                    "delta": "Overfit warning" if gap_val < -0.05 else "Healthy generalization",
+                    "tone": gap_tone,
+                },
+            ]
+        )
+    kpi_cards.extend(
+        [
+            {
+                "label": "Trainable Params",
+                "value": f"{float(m['trainable_pct']):.2f}%",
+                "delta": f"{int(m['trainable_params']):,} / {int(m['total_params']):,}",
+            },
+            {
+                "label": "Subword Throughput",
+                "value": speed_label,
+                "delta": f"{float(m['predict_ms_per_doc']):.2f} ms/doc",
+            },
+        ]
+    )
     if m.get("peak_vram_mb") is not None:
         kpi_cards.append({"label": "Peak GPU VRAM", "value": f"{float(m['peak_vram_mb']):.1f} MB"})
     rep.add_metrics("LLM Evaluation", "Headline Metrics & Efficiency", kpi_cards)
@@ -476,13 +499,82 @@ def _execute_llm_stage(
         rows=[{"metric": k, "value": str(v)} for k, v in m.items()],
     )
 
-    rep.add_label("Failure Analysis", hide_label_badge=True)
-    if not llm_result.failures_df.empty:
-        rep.add_section("Failure Analysis", "Misclassified Examples")
-        rep.add_df_as_table("Failure Analysis", "Misclassified Examples", llm_result.failures_df, max_rows=100)
-    else:
-        rep.add_section("Failure Analysis", "Error Summary")
-        rep.add_text("Failure Analysis", "Error Summary", "Zero misclassifications recorded on the held-out test set.")
+    if llm_result.prompt_benchmark is not None:
+        pb = llm_result.prompt_benchmark
+        pbm = pb.summary_metrics
+        rep.add_label("Prompt Benchmark", hide_label_badge=True)
+        rep.add_section(
+            "Prompt Benchmark",
+            "Base vs. Fine-Tuned Prompt Comparison",
+            description=(
+                f"Prompts: {pbm.get('prompts_evaluated', 0)} · "
+                f"Variants: {' vs '.join(str(v) for v in pbm.get('variants_evaluated', []))}"
+            ),
+        )
+        pb_cards: list[dict[str, Any]] = []
+        if pbm.get("base_pass_rate") is not None and pbm.get("tuned_pass_rate") is not None:
+            d_pr = float(pbm.get("pass_rate_delta", 0.0))
+            pb_cards.append(
+                {
+                    "label": "Pass Rate (Base → Tuned)",
+                    "value": f"{float(pbm['base_pass_rate']) * 100:.1f}% → {float(pbm['tuned_pass_rate']) * 100:.1f}%",
+                    "delta": f"{d_pr * 100:+.1f} pp",
+                    "tone": "pos" if d_pr >= 0 else "neg",
+                }
+            )
+        if pbm.get("base_mean_score") is not None and pbm.get("tuned_mean_score") is not None:
+            d_sc = float(pbm.get("score_delta", 0.0))
+            pb_cards.append(
+                {
+                    "label": "Mean Prompt Score",
+                    "value": f"{float(pbm['base_mean_score']):.3f} → {float(pbm['tuned_mean_score']):.3f}",
+                    "delta": f"{d_sc:+.3f}",
+                    "tone": "pos" if d_sc >= 0 else "neg",
+                }
+            )
+        if pbm.get("base_mean_decode_tok_s") is not None and pbm.get("tuned_mean_decode_tok_s") is not None:
+            pb_cards.append(
+                {
+                    "label": "Decode Speed (tok/s)",
+                    "value": f"{float(pbm['base_mean_decode_tok_s']):.1f} → {float(pbm['tuned_mean_decode_tok_s']):.1f}",
+                    "delta": "Base → Tuned",
+                }
+            )
+        if pb_cards:
+            rep.add_metrics("Prompt Benchmark", "Base vs. Fine-Tuned Prompt Comparison", pb_cards)
+
+        score_fig = build_llm_prompt_benchmark_score_chart(pb.comparison_df)
+        if score_fig is not None:
+            rep.add_plotly(
+                "Prompt Benchmark",
+                "Base vs. Fine-Tuned Prompt Comparison",
+                score_fig,
+                title="Per-prompt Quality Score (Base vs. Tuned)",
+            )
+        speed_fig = build_llm_prompt_benchmark_speed_chart(pb.comparison_df)
+        if speed_fig is not None:
+            rep.add_plotly(
+                "Prompt Benchmark",
+                "Base vs. Fine-Tuned Prompt Comparison",
+                speed_fig,
+                title="Per-prompt Decode Throughput (tokens/s)",
+            )
+        rep.add_section("Prompt Benchmark", "Side-by-Side Prompt Outputs")
+        rep.add_df_as_table(
+            "Prompt Benchmark",
+            "Side-by-Side Prompt Outputs",
+            pb.comparison_df,
+            max_rows=100,
+        )
+
+    if m.get("task") != "instruction_sft":
+        rep.add_label("Failure Analysis", hide_label_badge=True)
+        if not llm_result.failures_df.empty:
+            rep.add_section("Failure Analysis", "Misclassified Examples")
+            rep.add_df_as_table("Failure Analysis", "Misclassified Examples", llm_result.failures_df, max_rows=100)
+        else:
+            rep.add_section("Failure Analysis", "Error Summary")
+            rep.add_text("Failure Analysis", "Error Summary", "Zero misclassifications recorded on the held-out test set.")
 
     html_p, _ = rep.render()
     return {
@@ -491,6 +583,7 @@ def _execute_llm_stage(
         "adapter_dir": str(llm_result.adapter_dir) if llm_result.adapter_dir else None,
         "metrics": m,
         "hardware_stats": llm_result.hardware_stats,
+        "prompt_benchmark": llm_result.prompt_benchmark.summary_metrics if llm_result.prompt_benchmark else None,
     }
 
 
@@ -670,6 +763,7 @@ def run_pipeline(
     plugin_registry: PluginRegistry | None = None,
     benchmark: bool | None = None,
     llm_backend_fn: Any = None,
+    llm_benchmark_generate_fn: Any = None,
     rag_embed_fn: Any = None,
     rag_rerank_fn: Any = None,
     rag_generate_fn: Any = None,
@@ -996,6 +1090,7 @@ def run_pipeline(
                     cfg.runtime,
                     run_dir,
                     backend_fn=llm_backend_fn,
+                    benchmark_generate_fn=llm_benchmark_generate_fn,
                 )
                 bench_rec.extra.update(llm_out.get("hardware_stats", {}))
         else:
@@ -1005,12 +1100,15 @@ def run_pipeline(
                 cfg.runtime,
                 run_dir,
                 backend_fn=llm_backend_fn,
+                benchmark_generate_fn=llm_benchmark_generate_fn,
             )
         summary["reports"].append(llm_out["report"])
         artifacts_map.update(llm_out["artifacts"])
         if llm_out.get("adapter_dir"):
             summary["llm_adapter_dir"] = llm_out["adapter_dir"]
         summary["llm_metrics"] = llm_out["metrics"]
+        if llm_out.get("prompt_benchmark") is not None:
+            summary["llm_prompt_benchmark"] = llm_out["prompt_benchmark"]
 
     # Stage 5: Optional RAG Indexing, Retrieval & Evaluation
     if run_rag and corpus_df is not None:

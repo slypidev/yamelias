@@ -1037,3 +1037,96 @@ def build_rag_retrieval_scores_chart(eval_df: pd.DataFrame) -> go.Figure | None:
         yaxis={"range": [0.0, 1.08]},
     )
     return fig
+
+
+def build_llm_prompt_benchmark_score_chart(comparison_df: pd.DataFrame) -> go.Figure | None:
+    """Grouped bar chart comparing Base vs. Fine-Tuned quality scores per benchmark prompt."""
+    if comparison_df.empty or "prompt_id" not in comparison_df.columns:
+        return None
+
+    pids = comparison_df["prompt_id"].astype(str).tolist()
+    prompts = (
+        comparison_df["prompt"].astype(str).str.slice(0, 90).tolist()
+        if "prompt" in comparison_df.columns
+        else pids
+    )
+    traces: list[go.Bar] = []
+    for col, label, color in (
+        ("base_score", "Base Model", _PALETTE[4]),
+        ("tuned_score", "Fine-Tuned Adapter", _PALETTE[0]),
+    ):
+        if col not in comparison_df.columns:
+            continue
+        series = pd.to_numeric(comparison_df[col], errors="coerce")
+        if series.dropna().empty:
+            continue
+        vals = [None if pd.isna(v) else float(v) for v in series.tolist()]
+        traces.append(
+            go.Bar(
+                name=label,
+                x=pids,
+                y=vals,
+                customdata=prompts,
+                marker_color=color,
+                hovertemplate=f"<b>%{{x}}</b><br>%{{customdata}}<br>{label}: %{{y:.3f}}<extra></extra>",
+            )
+        )
+    if not traces:
+        return None
+
+    fig = go.Figure(data=traces)
+    fig.update_layout(
+        **_base_layout(title="LLM Prompt Benchmark — Quality Score (Base vs. Tuned)", height=360),
+        barmode="group",
+        xaxis_title="Prompt ID",
+        yaxis_title="Score (0.0 – 1.0, higher is better)",
+        xaxis={"type": "category", "automargin": True},
+        yaxis={"range": [0.0, 1.08]},
+    )
+    return fig
+
+
+def build_llm_prompt_benchmark_speed_chart(comparison_df: pd.DataFrame) -> go.Figure | None:
+    """Grouped bar chart comparing Base vs. Fine-Tuned decode speed (tokens/s) per prompt."""
+    if comparison_df.empty or "prompt_id" not in comparison_df.columns:
+        return None
+
+    pids = comparison_df["prompt_id"].astype(str).tolist()
+    prompts = (
+        comparison_df["prompt"].astype(str).str.slice(0, 90).tolist()
+        if "prompt" in comparison_df.columns
+        else pids
+    )
+    traces: list[go.Bar] = []
+    for col, label, color in (
+        ("base_decode_tok_s", "Base Model (tok/s)", _PALETTE[4]),
+        ("tuned_decode_tok_s", "Fine-Tuned Adapter (tok/s)", _PALETTE[2]),
+    ):
+        if col not in comparison_df.columns:
+            continue
+        series = pd.to_numeric(comparison_df[col], errors="coerce")
+        if series.dropna().empty:
+            continue
+        vals = [None if pd.isna(v) else float(v) for v in series.tolist()]
+        traces.append(
+            go.Bar(
+                name=label,
+                x=pids,
+                y=vals,
+                customdata=prompts,
+                marker_color=color,
+                hovertemplate=f"<b>%{{x}}</b><br>%{{customdata}}<br>{label}: %{{y:.1f}} tok/s<extra></extra>",
+            )
+        )
+    if not traces:
+        return None
+
+    fig = go.Figure(data=traces)
+    fig.update_layout(
+        **_base_layout(title="LLM Prompt Benchmark — Decode Speed (tokens/sec)", height=360),
+        barmode="group",
+        xaxis_title="Prompt ID",
+        yaxis_title="Decode Throughput (tokens/s, higher is faster)",
+        xaxis={"type": "category", "automargin": True},
+    )
+    return fig

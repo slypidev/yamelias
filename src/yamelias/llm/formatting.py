@@ -54,6 +54,50 @@ def format_sft_example(
     return prompt, f"{str(label).strip()}"
 
 
+def format_instruction_prompt(
+    user_prompt: str,
+    *,
+    system_prompt: str = "You are a helpful, accurate assistant. Respond concisely and clearly.",
+) -> str:
+    """Format an instruction/code prompt ending at ``### Response:\\n``."""
+    sys_clean = str(system_prompt or "").strip()
+    user_clean = str(user_prompt or "").strip()
+    if sys_clean:
+        return f"### System:\n{sys_clean}\n\n### Prompt:\n{user_clean}\n\n### Response:\n"
+    return f"### Prompt:\n{user_clean}\n\n### Response:\n"
+
+
+def truncate_instruction_prompt(
+    user_prompt: str,
+    tokenizer: Any,
+    *,
+    max_length: int,
+    system_prompt: str = "You are a helpful, accurate assistant. Respond concisely and clearly.",
+    reserve_tokens: int = 32,
+) -> str:
+    """Truncate ONLY the user prompt body so ``### Response:\\n`` is never lost."""
+    empty_prompt = format_instruction_prompt("", system_prompt=system_prompt)
+    template_tokens = len(tokenizer.encode(empty_prompt, add_special_tokens=True))
+    body_budget = max(1, int(max_length) - template_tokens - max(0, int(reserve_tokens)))
+    body_ids = tokenizer.encode(str(user_prompt or "").strip(), add_special_tokens=False)
+    if len(body_ids) <= body_budget:
+        return str(user_prompt or "").strip()
+    return str(tokenizer.decode(body_ids[:body_budget], skip_special_tokens=True)).strip()
+
+
+def format_instruction_sft_example(
+    user_prompt: str,
+    target_response: str,
+    *,
+    system_prompt: str = "You are a helpful, accurate assistant. Respond concisely and clearly.",
+) -> tuple[str, str]:
+    """Return ``(prompt_prefix, target_completion)`` for generative/code instruction SFT."""
+    return (
+        format_instruction_prompt(user_prompt, system_prompt=system_prompt),
+        str(target_response or "").strip(),
+    )
+
+
 def parse_predicted_label(generated_text: str, valid_labels: Sequence[str]) -> str | None:
     """Parse a causal LLM completion into one of ``valid_labels`` or return ``None`` if unparsed.
 

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import math
 import os
+import random
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -17,13 +20,21 @@ from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precisio
 
 from yamelias.core.benchmark import detect_hardware, peak_cuda_vram_mb, resolve_backend_device
 from yamelias.core.config import LLMConfig, RuntimeConfig
-from yamelias.core.errors import StepExecutionError
+from yamelias.core.errors import DataError, StepExecutionError
 from yamelias.core.manifest import sha256_file
 from yamelias.core.splitting import SplitBundle, split_train_test_leak_free, split_train_test_temporal
+from yamelias.llm.benchmark import (
+    BenchmarkGenerateFn,
+    PromptBenchmarkSummary,
+    VariantName,
+    run_prompt_benchmark,
+)
 from yamelias.llm.formatting import (
     format_classification_prompt,
+    format_instruction_sft_example,
     format_sft_example,
     parse_predicted_label,
+    truncate_instruction_prompt,
     truncate_text_for_prompt,
 )
 
@@ -41,6 +52,7 @@ class LLMRunResult:
     adapter_dir: Path | None = None
     dropped_classes: dict[str, int] = field(default_factory=dict)
     hardware_stats: dict[str, Any] = field(default_factory=dict)
+    prompt_benchmark: PromptBenchmarkSummary | None = None
 
 
 def _count_trainable_params(model: Any) -> tuple[int, int, float]:
@@ -528,6 +540,22 @@ def _run_hf_causal_backend(
         model.save_pretrained(adapter_dir)
         tokenizer.save_pretrained(adapter_dir)
 
+    prompt_bench_summary: PromptBenchmarkSummary | None = None
+    if config.prompt_benchmark.enabled:
+        bench_variants: list[VariantName] = (
+            ["base", "tuned"] if config.prompt_benchmark.compare_base_vs_tuned else ["tuned"]
+        )
+        prompt_bench_summary = run_prompt_benchmark(
+            config.prompt_benchmark,
+            variants=bench_variants,
+            output_dir=adapter_dir.parent / "prompt_benchmark",
+            model=model,
+            tokenizer=tokenizer,
+            torch_mod=torch,
+            max_length=config.max_length,
+            base_model_name=config.base_model,
+        )
+
     return {
         "y_train_pred": y_train_pred,
         "y_train_true_slice": split.y_train[:train_eval_cap].tolist(),
@@ -544,6 +572,264 @@ def _run_hf_causal_backend(
         "total_params": total_params,
         "trainable_pct": trainable_pct,
         "peak_vram_mb": peak_cuda_vram_mb() if device == "cuda" else None,
+        "prompt_benchmark": prompt_bench_summary,
+    }
+
+
+def _split_instruction_sft_pairs(
+    df: pd.DataFrame,
+    config: LLMConfig,
+    runtime: RuntimeConfig,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Build deduplicated, leak-free train/eval ``(prompt, target)`` pairs for instruction SFT."""
+    missing_cols = [
+        col for col in (config.content_column, config.target_column) if col not in df.columns
+    ]
+    if missing_cols:
+        raise DataError(
+            code="YAM-DAT-003",
+            origin="llm.instruction_sft",
+            cause=f"Missing required column(s) for instruction SFT: {missing_cols}.",
+            hint=f"Available columns: {list(df.columns)}. Configure llm.content_column and llm.target_column.",
+        )
+
+    seen_hashes: set[str] = set()
+    pairs: list[tuple[str, str]] = []
+    for _, row in df.iterrows():
+        raw_p = row[config.content_column]
+        raw_t = row[config.target_column]
+        if pd.isna(raw_p) or pd.isna(raw_t):
+            continue
+        p_txt = str(raw_p).strip()
+        t_txt = str(raw_t).strip()
+        if not p_txt or not t_txt:
+            continue
+        digest = hashlib.sha256(p_txt.lower().encode("utf-8")).hexdigest()
+        if digest in seen_hashes:
+            continue
+        seen_hashes.add(digest)
+        pairs.append((p_txt, t_txt))
+        if len(pairs) >= config.elements:
+            break
+
+    if len(pairs) < 4:
+        raise DataError(
+            code="YAM-DAT-006",
+            origin="llm.instruction_sft",
+            cause=f"Instruction SFT requires at least 4 unique non-empty (prompt, target) rows; found {len(pairs)}.",
+            hint="Verify llm.content_column and llm.target_column contain non-empty pairs.",
+        )
+
+    rng = random.Random(int(runtime.random_state))
+    rng.shuffle(pairs)
+    n_eval = max(1, int(round(len(pairs) * float(config.test_size))))
+    if n_eval >= len(pairs):
+        n_eval = 1
+    return pairs[:-n_eval], pairs[-n_eval:]
+
+
+def _run_hf_instruction_sft_backend(
+    train_pairs: list[tuple[str, str]],
+    eval_pairs: list[tuple[str, str]],
+    config: LLMConfig,
+    runtime: RuntimeConfig,
+    *,
+    device: str,
+    adapter_dir: Path,
+    hf_token: str | None,
+) -> dict[str, Any]:
+    if config.mode == "causal_qlora" and device != "cuda":
+        raise StepExecutionError(
+            code="YAM-RUN-010",
+            origin="llm.mode",
+            cause="mode='causal_qlora' requires a CUDA-enabled GPU with bitsandbytes.",
+            hint="Run on a GPU (e.g., Colab T4/L4/A100) or use mode='causal_lora'.",
+        )
+
+    mods = _require_llm_deps(config.mode, require_peft=True)
+    torch = mods["torch"]
+    transformers = mods["transformers"]
+    peft_mod = mods["peft"]
+    use_fp16, use_bf16, compute_dtype = _resolve_precision(
+        config.precision, torch_mod=torch, device=device
+    )
+
+    tokenizer = transformers.AutoTokenizer.from_pretrained(config.base_model, token=hf_token)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = "right"
+
+    load_kwargs: dict[str, Any] = {"token": hf_token}
+    if config.mode == "causal_qlora":
+        load_kwargs["quantization_config"] = transformers.BitsAndBytesConfig(
+            load_in_4bit=config.qlora.load_in_4bit,
+            bnb_4bit_quant_type=config.qlora.bnb_4bit_quant_type,
+            bnb_4bit_use_double_quant=config.qlora.bnb_4bit_use_double_quant,
+            bnb_4bit_compute_dtype=compute_dtype,
+        )
+        load_kwargs["device_map"] = "auto"
+    elif device == "cuda":
+        load_kwargs["torch_dtype"] = compute_dtype
+
+    model = transformers.AutoModelForCausalLM.from_pretrained(config.base_model, **load_kwargs)
+    if config.mode == "causal_qlora" and hasattr(peft_mod, "prepare_model_for_kbit_training"):
+        model = peft_mod.prepare_model_for_kbit_training(model)
+    model = _apply_lora_adapter(model, config, peft_mod=peft_mod, task_type_name="CAUSAL_LM")
+    trainable_params, total_params, trainable_pct = _count_trainable_params(model)
+
+    eos_id = tokenizer.eos_token_id
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+    sys_prompt = config.prompt_benchmark.system_prompt
+
+    def _encode_pairs(items: list[tuple[str, str]]) -> tuple[list[dict[str, list[int]]], int]:
+        rows: list[dict[str, list[int]]] = []
+        tok_count = 0
+        for user_p, target_r in items:
+            target_ids = tokenizer.encode(target_r, add_special_tokens=False)
+            if eos_id is not None:
+                target_ids = target_ids + [int(eos_id)]
+            reserve = min(len(target_ids), max(16, config.max_length // 2))
+            trimmed_p = truncate_instruction_prompt(
+                user_p,
+                tokenizer,
+                max_length=config.max_length,
+                system_prompt=sys_prompt,
+                reserve_tokens=reserve,
+            )
+            prompt_str, _ = format_instruction_sft_example(
+                trimmed_p, target_r, system_prompt=sys_prompt
+            )
+            prompt_ids = tokenizer.encode(prompt_str, add_special_tokens=True)
+            input_ids = (prompt_ids + target_ids)[: config.max_length]
+            labels_ids = ([-100] * len(prompt_ids) + target_ids)[: config.max_length]
+            if not any(lbl != -100 for lbl in labels_ids):
+                continue
+            tok_count += len(input_ids)
+            rows.append(
+                {
+                    "input_ids": input_ids,
+                    "attention_mask": [1] * len(input_ids),
+                    "labels": labels_ids,
+                }
+            )
+        return rows, tok_count
+
+    train_rows, train_subword_tokens = _encode_pairs(train_pairs)
+    eval_rows, eval_subword_tokens = _encode_pairs(eval_pairs)
+    if not train_rows:
+        raise DataError(
+            code="YAM-DAT-006",
+            origin="llm.instruction_sft",
+            cause="Zero trainable instruction SFT examples remained within llm.max_length.",
+            hint="Increase llm.max_length or shorten system_prompt / input prompts.",
+        )
+
+    class _InstrDataset(torch.utils.data.Dataset):
+        def __init__(self, items: list[dict[str, list[int]]]) -> None:
+            self._items = items
+
+        def __len__(self) -> int:
+            return len(self._items)
+
+        def __getitem__(self, idx: int) -> dict[str, list[int]]:
+            return self._items[idx]
+
+    def _collate(batch: list[dict[str, list[int]]]) -> dict[str, Any]:
+        max_len = max(len(item["input_ids"]) for item in batch)
+        input_ids, attn_masks, labels_t = [], [], []
+        for item in batch:
+            pad_n = max_len - len(item["input_ids"])
+            input_ids.append(item["input_ids"] + [pad_id] * pad_n)
+            attn_masks.append(item["attention_mask"] + [0] * pad_n)
+            labels_t.append(item["labels"] + [-100] * pad_n)
+        return {
+            "input_ids": torch.tensor(input_ids, dtype=torch.long),
+            "attention_mask": torch.tensor(attn_masks, dtype=torch.long),
+            "labels": torch.tensor(labels_t, dtype=torch.long),
+        }
+
+    train_tmp = adapter_dir.parent / "_hf_tmp"
+    train_tmp.mkdir(parents=True, exist_ok=True)
+    try:
+        training_args = transformers.TrainingArguments(
+            output_dir=str(train_tmp),
+            num_train_epochs=float(config.epochs),
+            per_device_train_batch_size=int(config.batch_size),
+            gradient_accumulation_steps=int(config.gradient_accumulation_steps),
+            learning_rate=float(config.learning_rate),
+            warmup_ratio=float(config.warmup_ratio),
+            weight_decay=float(config.weight_decay),
+            logging_strategy="epoch",
+            save_strategy="no",
+            fp16=use_fp16,
+            bf16=use_bf16,
+            use_cpu=(device == "cpu"),
+            dataloader_num_workers=0,
+            seed=int(runtime.random_state),
+            report_to=[],
+        )
+        trainer = transformers.Trainer(
+            model=model,
+            args=training_args,
+            train_dataset=_InstrDataset(train_rows),
+            data_collator=_collate,
+        )
+        t_train = time.perf_counter()
+        trainer.train()
+        train_seconds = max(time.perf_counter() - t_train, 1e-6)
+        epoch_history = _extract_epoch_history(list(trainer.state.log_history))
+    finally:
+        shutil.rmtree(train_tmp, ignore_errors=True)
+
+    # Compute held-out eval loss after training (zero test leakage during training)
+    model.eval()
+    model_device = next(model.parameters()).device
+    eval_losses: list[float] = []
+    t_eval = time.perf_counter()
+    with torch.no_grad():
+        for item in eval_rows:
+            batch = _collate([item])
+            batch = {k: v.to(model_device) for k, v in batch.items()}
+            out = model(**batch)
+            loss_val = float(out.loss.detach().cpu().item())
+            if math.isfinite(loss_val):
+                eval_losses.append(loss_val)
+    eval_seconds = max(time.perf_counter() - t_eval, 1e-6)
+    mean_eval_loss = round(sum(eval_losses) / len(eval_losses), 6) if eval_losses else None
+
+    if config.save_adapter:
+        adapter_dir.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(adapter_dir)
+        tokenizer.save_pretrained(adapter_dir)
+
+    prompt_bench_summary: PromptBenchmarkSummary | None = None
+    if config.prompt_benchmark.enabled:
+        bench_variants: list[VariantName] = (
+            ["base", "tuned"] if config.prompt_benchmark.compare_base_vs_tuned else ["tuned"]
+        )
+        prompt_bench_summary = run_prompt_benchmark(
+            config.prompt_benchmark,
+            variants=bench_variants,
+            output_dir=adapter_dir.parent / "prompt_benchmark",
+            model=model,
+            tokenizer=tokenizer,
+            torch_mod=torch,
+            max_length=config.max_length,
+            base_model_name=config.base_model,
+        )
+
+    return {
+        "eval_loss": mean_eval_loss,
+        "epoch_history": epoch_history,
+        "train_seconds": round(train_seconds, 4),
+        "eval_seconds": round(eval_seconds, 4),
+        "train_subword_tokens": int(round(train_subword_tokens * config.epochs)),
+        "eval_subword_tokens": eval_subword_tokens,
+        "trainable_params": trainable_params,
+        "total_params": total_params,
+        "trainable_pct": trainable_pct,
+        "peak_vram_mb": peak_cuda_vram_mb() if device == "cuda" else None,
+        "prompt_benchmark": prompt_bench_summary,
     }
 
 
@@ -554,8 +840,158 @@ def run_llm_finetuning(
     *,
     output_dir: str | Path,
     backend_fn: Callable[..., dict[str, Any]] | None = None,
+    benchmark_generate_fn: BenchmarkGenerateFn | None = None,
 ) -> LLMRunResult:
-    """Fine-tune an encoder or causal LLM via LoRA/QLoRA on the leak-free yamelias split."""
+    """Fine-tune an encoder or causal LLM via LoRA/QLoRA (classification or instruction SFT) + optional prompt benchmark."""
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    adapter_dir = out_path / "adapter"
+
+    hw = detect_hardware(runtime.device, probe_gpu=(runtime.device != "cpu"))
+    torch_device = resolve_backend_device(runtime.device, backend="torch", hardware=hw)
+    hf_token = os.environ.get(config.hf_token_env) if config.hf_token_env else None
+
+    if config.task == "instruction_sft":
+        train_pairs, eval_pairs = _split_instruction_sft_pairs(df, config, runtime)
+        if backend_fn is not None:
+            raw_out = backend_fn(
+                train_pairs=train_pairs,
+                eval_pairs=eval_pairs,
+                config=config,
+                runtime=runtime,
+                device=torch_device,
+                adapter_dir=adapter_dir,
+                hf_token=hf_token,
+            )
+        else:
+            raw_out = _run_hf_instruction_sft_backend(
+                train_pairs,
+                eval_pairs,
+                config,
+                runtime,
+                device=torch_device,
+                adapter_dir=adapter_dir,
+                hf_token=hf_token,
+            )
+
+        prompt_bench: PromptBenchmarkSummary | None = raw_out.get("prompt_benchmark")
+        if prompt_bench is None and config.prompt_benchmark.enabled and benchmark_generate_fn is not None:
+            bench_variants: list[VariantName] = (
+                ["base", "tuned"] if config.prompt_benchmark.compare_base_vs_tuned else ["tuned"]
+            )
+            prompt_bench = run_prompt_benchmark(
+                config.prompt_benchmark,
+                variants=bench_variants,
+                output_dir=out_path / "prompt_benchmark",
+                base_model_name=config.base_model,
+                generate_fn=benchmark_generate_fn,
+            )
+
+        train_s = max(float(raw_out.get("train_seconds", 0.0)), 1e-6)
+        eval_s = max(float(raw_out.get("eval_seconds", 0.0)), 1e-6)
+        train_toks = int(raw_out.get("train_subword_tokens", 0))
+        eval_toks = int(raw_out.get("eval_subword_tokens", 0))
+        eval_loss = raw_out.get("eval_loss")
+        eval_ppl = (
+            round(min(math.exp(float(eval_loss)), 1e6), 4)
+            if eval_loss is not None and float(eval_loss) < 50.0
+            else None
+        )
+        train_tok_s = round(train_toks / train_s, 2) if train_toks > 0 else None
+        eval_tok_s = round(eval_toks / eval_s, 2) if eval_toks > 0 else None
+
+        bench_m = prompt_bench.summary_metrics if prompt_bench is not None else {}
+        decode_tok_s = bench_m.get("tuned_mean_decode_tok_s") or bench_m.get("base_mean_decode_tok_s")
+
+        metrics: dict[str, Any] = {
+            "task": "instruction_sft",
+            "mode": config.mode,
+            "base_model": config.base_model,
+            "lora_enabled": bool(config.lora.enabled),
+            "device_used": torch_device,
+            "train_samples": len(train_pairs),
+            "test_samples": len(eval_pairs),
+            "eval_loss": eval_loss,
+            "eval_perplexity": eval_ppl,
+            "train_seconds": round(train_s, 4),
+            "eval_seconds": round(eval_s, 4),
+            "predict_ms_per_doc": round((eval_s / max(1, len(eval_pairs))) * 1000.0, 4),
+            "train_subword_tokens": train_toks,
+            "train_subword_tokens_per_sec": train_tok_s,
+            "eval_subword_tokens": eval_toks,
+            "eval_subword_tokens_per_sec": eval_tok_s,
+            "decode_tokens_per_sec": decode_tok_s,
+            "trainable_params": int(raw_out.get("trainable_params", 0)),
+            "total_params": int(raw_out.get("total_params", 0)),
+            "trainable_pct": float(raw_out.get("trainable_pct", 0.0)),
+            "peak_vram_mb": raw_out.get("peak_vram_mb"),
+        }
+        if bench_m:
+            metrics["prompt_bench_base_pass_rate"] = bench_m.get("base_pass_rate")
+            metrics["prompt_bench_tuned_pass_rate"] = bench_m.get("tuned_pass_rate")
+            metrics["prompt_bench_score_delta"] = bench_m.get("score_delta")
+
+        pd.DataFrame([metrics]).to_csv(out_path / "llm_metrics.csv", index=False, encoding="utf-8")
+        meta_payload: dict[str, Any] = {
+            "task": "instruction_sft",
+            "mode": config.mode,
+            "base_model": config.base_model,
+            "lora": config.lora.model_dump(mode="json"),
+            "qlora": config.qlora.model_dump(mode="json"),
+            "max_length": config.max_length,
+            "metrics": metrics,
+            "epoch_history": raw_out.get("epoch_history", []),
+            "prompt_benchmark": bench_m or None,
+        }
+        meta_path = out_path / "llm_meta.json"
+        meta_path.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
+
+        artifacts: dict[str, dict[str, str]] = {
+            "meta": {"path": str(meta_path), "sha256": sha256_file(meta_path)},
+            "metrics": {
+                "path": str(out_path / "llm_metrics.csv"),
+                "sha256": sha256_file(out_path / "llm_metrics.csv"),
+            },
+        }
+        if adapter_dir.is_dir():
+            for file_p in sorted(adapter_dir.iterdir()):
+                if file_p.is_file() and file_p.name in {
+                    "adapter_config.json",
+                    "adapter_model.safetensors",
+                    "adapter_model.bin",
+                    "config.json",
+                    "model.safetensors",
+                    "pytorch_model.bin",
+                }:
+                    artifacts[f"adapter_{file_p.name}"] = {
+                        "path": str(file_p),
+                        "sha256": sha256_file(file_p),
+                    }
+        if prompt_bench is not None:
+            for k, v in prompt_bench.artifacts.items():
+                artifacts[f"prompt_benchmark_{k}"] = v
+
+        hardware_stats = {
+            "device_used": torch_device,
+            "train_subword_tokens": train_toks,
+            "train_subword_tokens_per_sec": train_tok_s,
+            "eval_subword_tokens": eval_toks,
+            "eval_subword_tokens_per_sec": eval_tok_s,
+            "decode_tokens_per_sec": decode_tok_s,
+            "peak_vram_mb": raw_out.get("peak_vram_mb"),
+            "trainable_params": metrics["trainable_params"],
+            "total_params": metrics["total_params"],
+            "trainable_pct": metrics["trainable_pct"],
+        }
+        return LLMRunResult(
+            metrics=metrics,
+            epoch_history=list(raw_out.get("epoch_history", [])),
+            artifacts=artifacts,
+            adapter_dir=adapter_dir if adapter_dir.is_dir() else None,
+            hardware_stats=hardware_stats,
+            prompt_benchmark=prompt_bench,
+        )
+
     if config.split.strategy == "temporal":
         split = split_train_test_temporal(
             df,
@@ -585,14 +1021,6 @@ def run_llm_finetuning(
             min_class_samples=config.min_class_samples,
             max_elements=config.elements,
         )
-
-    out_path = Path(output_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-    adapter_dir = out_path / "adapter"
-
-    hw = detect_hardware(runtime.device, probe_gpu=(runtime.device != "cpu"))
-    torch_device = resolve_backend_device(runtime.device, backend="torch", hardware=hw)
-    hf_token = os.environ.get(config.hf_token_env) if config.hf_token_env else None
 
     if backend_fn is not None:
         raw_out = backend_fn(
@@ -710,7 +1138,23 @@ def run_llm_finetuning(
     decode_tok_s = round(decode_toks / max(decode_s, 1e-6), 2) if decode_toks > 0 and decode_s > 0 else None
     predict_ms_per_doc = round((eval_s / n_test) * 1000.0, 4)
 
+    prompt_bench_cls: PromptBenchmarkSummary | None = raw_out.get("prompt_benchmark")
+    if prompt_bench_cls is None and config.prompt_benchmark.enabled and benchmark_generate_fn is not None:
+        bench_variants_cls: list[VariantName] = (
+            ["base", "tuned"] if config.prompt_benchmark.compare_base_vs_tuned else ["tuned"]
+        )
+        prompt_bench_cls = run_prompt_benchmark(
+            config.prompt_benchmark,
+            variants=bench_variants_cls,
+            output_dir=out_path / "prompt_benchmark",
+            base_model_name=config.base_model,
+            generate_fn=benchmark_generate_fn,
+        )
+
+    bench_m_cls = prompt_bench_cls.summary_metrics if prompt_bench_cls is not None else {}
+
     metrics = {
+        "task": "classification",
         "mode": config.mode,
         "base_model": config.base_model,
         "lora_enabled": bool(config.lora.enabled),
@@ -738,10 +1182,15 @@ def run_llm_finetuning(
         "trainable_pct": float(raw_out.get("trainable_pct", 0.0)),
         "peak_vram_mb": raw_out.get("peak_vram_mb"),
     }
+    if bench_m_cls:
+        metrics["prompt_bench_base_pass_rate"] = bench_m_cls.get("base_pass_rate")
+        metrics["prompt_bench_tuned_pass_rate"] = bench_m_cls.get("tuned_pass_rate")
+        metrics["prompt_bench_score_delta"] = bench_m_cls.get("score_delta")
 
     # Persist structured metrics CSV + llm_meta.json (never includes hf_token!)
     pd.DataFrame([metrics]).to_csv(out_path / "llm_metrics.csv", index=False, encoding="utf-8")
     meta_payload = {
+        "task": "classification",
         "mode": config.mode,
         "base_model": config.base_model,
         "label_classes": label_classes,
@@ -752,6 +1201,7 @@ def run_llm_finetuning(
         "max_length": config.max_length,
         "metrics": metrics,
         "epoch_history": raw_out.get("epoch_history", []),
+        "prompt_benchmark": bench_m_cls or None,
     }
     meta_path = out_path / "llm_meta.json"
     meta_path.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
@@ -777,6 +1227,9 @@ def run_llm_finetuning(
                     "path": str(file_p),
                     "sha256": sha256_file(file_p),
                 }
+    if prompt_bench_cls is not None:
+        for k, v in prompt_bench_cls.artifacts.items():
+            artifacts[f"prompt_benchmark_{k}"] = v
 
     hardware_stats = {
         "device_used": torch_device,
@@ -802,4 +1255,5 @@ def run_llm_finetuning(
         adapter_dir=adapter_dir if adapter_dir.is_dir() else None,
         dropped_classes=split.dropped_classes,
         hardware_stats=hardware_stats,
+        prompt_benchmark=prompt_bench_cls,
     )

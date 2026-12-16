@@ -588,6 +588,7 @@ class ColabConfig(BaseModel):
 
 
 LLMMode = Literal["encoder_classification", "causal_lora", "causal_qlora"]
+LLMTask = Literal["classification", "instruction_sft"]
 PrecisionMode = Literal["auto", "fp16", "bf16", "fp32"]
 
 
@@ -625,6 +626,75 @@ class LLMPromptConfig(BaseModel):
     max_new_tokens: int = Field(default=16, ge=1, le=128)
 
 
+class LLMBenchmarkPrompt(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = ""
+    prompt: str = Field(min_length=1)
+    expected_keywords: list[str] = Field(default_factory=list)
+    expected_regex: str | None = None
+    expected_functions: list[str] = Field(default_factory=list)
+    check_python_syntax: bool = False
+    reference_output: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_null_lists(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            copied = dict(data)
+            for key in ("expected_keywords", "expected_functions"):
+                if key in copied and copied[key] is None:
+                    copied[key] = []
+            return copied
+        return data
+
+    @model_validator(mode="after")
+    def _validate_benchmark_prompt(self) -> LLMBenchmarkPrompt:
+        cleaned = self.prompt.strip()
+        if not cleaned:
+            raise ValueError("llm.prompt_benchmark.prompts[].prompt must be non-empty.")
+        self.prompt = cleaned
+        self.id = self.id.strip()
+        self.expected_keywords = [str(v).strip() for v in self.expected_keywords if str(v).strip()]
+        self.expected_functions = [str(v).strip() for v in self.expected_functions if str(v).strip()]
+        if self.expected_regex is not None:
+            try:
+                re.compile(self.expected_regex)
+            except re.error as exc:
+                raise ValueError(
+                    f"Invalid regular expression in llm.prompt_benchmark.prompts[].expected_regex: {exc}"
+                ) from None
+        return self
+
+
+class LLMPromptBenchmarkConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    compare_base_vs_tuned: bool = True
+    system_prompt: str = "You are a helpful, accurate assistant. Respond concisely and clearly."
+    max_new_tokens: int = Field(default=256, ge=16, le=4096)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    prompts: list[LLMBenchmarkPrompt] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_null_prompts(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "prompts" in data and data["prompts"] is None:
+            copied = dict(data)
+            copied["prompts"] = []
+            return copied
+        return data
+
+    @model_validator(mode="after")
+    def _validate_prompt_benchmark(self) -> LLMPromptBenchmarkConfig:
+        if self.enabled and not self.prompts:
+            raise ValueError(
+                "llm.prompt_benchmark.prompts must contain at least one prompt when enabled=True."
+            )
+        return self
+
+
 _SECRET_TOKEN_PREFIXES = (
     "hf_",
     "sk_",
@@ -657,10 +727,12 @@ class LLMConfig(BaseModel):
 
     enabled: bool = False
     mode: LLMMode = "encoder_classification"
+    task: LLMTask = "classification"
     base_model: str = "distilbert-base-uncased"
     title_column: str | None = "title"
     content_column: str = "content"
     label_column: str = "label"
+    target_column: str = "target"
     elements: int = Field(default=2000, ge=4)
     test_size: float = Field(default=0.2, gt=0.0, lt=1.0)
     balance_scope: Literal["train_only", "full_corpus"] = "train_only"
@@ -679,6 +751,7 @@ class LLMConfig(BaseModel):
     lora: LLMLoRAConfig = Field(default_factory=LLMLoRAConfig)
     qlora: LLMQLoRAConfig = Field(default_factory=LLMQLoRAConfig)
     prompt: LLMPromptConfig = Field(default_factory=LLMPromptConfig)
+    prompt_benchmark: LLMPromptBenchmarkConfig = Field(default_factory=LLMPromptBenchmarkConfig)
     hf_token_env: str | None = None
     save_adapter: bool = True
 
@@ -699,6 +772,14 @@ class LLMConfig(BaseModel):
                 raise ValueError("llm.mode='causal_qlora' requires llm.qlora.load_in_4bit=True.")
         if self.mode == "causal_lora" and not self.lora.enabled:
             raise ValueError("llm.mode='causal_lora' requires llm.lora.enabled=True.")
+        if self.task == "instruction_sft" and self.mode == "encoder_classification":
+            raise ValueError(
+                "llm.task='instruction_sft' requires a causal mode ('causal_lora' or 'causal_qlora')."
+            )
+        if self.prompt_benchmark.enabled and self.mode == "encoder_classification":
+            raise ValueError(
+                "llm.prompt_benchmark requires a causal mode ('causal_lora' or 'causal_qlora')."
+            )
         return self
 
 

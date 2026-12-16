@@ -296,6 +296,93 @@ def rag_query_cmd(
             click.echo(f"  [{ch['rank']}] {ch['chunk_id']} (score={ch['score']:.4f}): {ch['text'][:120]}")
 
 
+@cli.group("llm")
+def llm_group() -> None:
+    """Run standalone Base-vs-Tuned LLM prompt & code benchmarks."""
+
+
+@llm_group.command("benchmark")
+@click.option("--base-model", required=True, help="HuggingFace model ID or local path (e.g. Qwen/Qwen3.5-4B).")
+@click.option("--adapter", "adapter_dir", default=None, type=click.Path(exists=False), help="Optional LoRA/QLoRA adapter directory for Base-vs-Tuned comparison.")
+@click.option("--prompts", "prompts_file", default=None, type=click.Path(exists=False), help="YAML/JSON file with benchmark prompt specs.")
+@click.option("--prompt", "inline_prompts", multiple=True, help="One or more inline prompts to benchmark.")
+@click.option("--load-in-4bit", is_flag=True, help="Load base model in 4-bit NF4 quantization (QLoRA/CUDA).")
+@click.option(
+    "--device",
+    default="auto",
+    show_default=True,
+    type=click.Choice(["auto", "cpu", "cuda"]),
+    help="Target compute device.",
+)
+@click.option("--hf-token-env", default=None, help="Environment variable name holding a HuggingFace token (e.g. HF_TOKEN).")
+@click.option("--max-new-tokens", default=None, type=int, help="Override max_new_tokens for generation.")
+@click.option("--output-dir", default="llm_prompt_benchmark", show_default=True, type=click.Path(exists=False))
+@click.option("--json", "as_json", is_flag=True, help="Print summary metrics as JSON.")
+def llm_benchmark_cmd(
+    base_model: str,
+    adapter_dir: str | None,
+    prompts_file: str | None,
+    inline_prompts: tuple[str, ...],
+    load_in_4bit: bool,
+    device: str,
+    hf_token_env: str | None,
+    max_new_tokens: int | None,
+    output_dir: str,
+    as_json: bool,
+) -> None:
+    """Benchmark a base CausalLM (and optional LoRA/QLoRA adapter) on coding/reasoning prompts."""
+    import json
+
+    from yamelias.core.config import LLMBenchmarkPrompt, LLMPromptBenchmarkConfig
+    from yamelias.llm.benchmark import load_benchmark_prompts_file, run_standalone_prompt_benchmark
+
+    if not prompts_file and not inline_prompts:
+        click.echo("Provide either --prompts <file.yml> or at least one --prompt '...'.", err=True)
+        sys.exit(1)
+    if prompts_file and inline_prompts:
+        click.echo("Pass either --prompts or --prompt, not both.", err=True)
+        sys.exit(1)
+
+    try:
+        if prompts_file:
+            bench_cfg = load_benchmark_prompts_file(prompts_file)
+        else:
+            bench_cfg = LLMPromptBenchmarkConfig(
+                enabled=True,
+                prompts=[LLMBenchmarkPrompt(prompt=p) for p in inline_prompts],
+            )
+        if max_new_tokens is not None:
+            if not (16 <= max_new_tokens <= 4096):
+                click.echo("--max-new-tokens must be between 16 and 4096.", err=True)
+                sys.exit(1)
+            bench_cfg = bench_cfg.model_copy(update={"max_new_tokens": max_new_tokens})
+
+        res = run_standalone_prompt_benchmark(
+            base_model=base_model,
+            bench_cfg=bench_cfg,
+            output_dir=output_dir,
+            adapter_dir=adapter_dir,
+            load_in_4bit=load_in_4bit,
+            requested_device=device,  # type: ignore[arg-type]
+            hf_token_env=hf_token_env,
+        )
+    except YameliasError as exc:
+        click.echo(str(exc), err=True)
+        sys.exit(1)
+    except ValueError as exc:
+        click.echo(str(exc), err=True)
+        sys.exit(1)
+
+    if as_json:
+        click.echo(json.dumps(res.summary_metrics, indent=2))
+    else:
+        m = res.summary_metrics
+        click.echo(
+            f"Benchmarked {m['prompts_evaluated']} prompt(s) on {m['base_model']} "
+            f"({', '.join(m['variants_evaluated'])}). Report: {res.report_path}"
+        )
+
+
 @cli.command("benchmark")
 @click.option("--n-docs", default=1000, show_default=True, type=int, help="Synthetic documents for the probe.")
 @click.option(
