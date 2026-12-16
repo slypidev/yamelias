@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -288,7 +289,11 @@ def run_topic_modeling(
     from gensim import corpora
     from gensim.models import CoherenceModel, LdaModel, LdaMulticore
 
-    use_multicore = os.name != "nt" and runtime.n_jobs > 1
+    use_multicore = (
+        os.name != "nt"
+        and runtime.n_jobs > 1
+        and threading.current_thread() is threading.main_thread()
+    )
     coherence_procs = min(runtime.n_jobs, 4) if use_multicore else 1
 
     summaries: list[TopicLabelSummary] = []

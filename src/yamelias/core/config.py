@@ -119,6 +119,7 @@ class DatasetCleaningConfig(BaseModel):
     remove_stopwords: bool = True
     keep_negations: bool = True
     filter_english: bool = True
+    language_detector: Literal["langdetect", "langid"] = "langdetect"
     preserve_emojis: bool = True
     clean_n: bool = True
     clean_t: bool = True

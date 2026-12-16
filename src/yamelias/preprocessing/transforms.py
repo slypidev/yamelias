@@ -92,6 +92,17 @@ def normalize_characters(text: str, *, preserve_emojis: bool = True) -> str:
 
 
 @lru_cache(maxsize=1)
+def _get_langdetect_fn():
+    try:
+        from langdetect import DetectorFactory, detect
+
+        DetectorFactory.seed = 0
+        return detect
+    except Exception:
+        return None
+
+
+@lru_cache(maxsize=1)
 def _get_langid_identifier():
     try:
         from langid.langid import LanguageIdentifier, model
@@ -101,25 +112,34 @@ def _get_langid_identifier():
         return None
 
 
-def detect_language_code(text: str) -> str | None:
-    """Detect ISO language code using fast cached langid with langdetect fallback."""
-    ident = _get_langid_identifier()
-    if ident is not None:
+def detect_language_code(text: str, *, backend: str = "langdetect") -> str | None:
+    """Detect ISO language code using configured backend ('langdetect' default or fast 'langid')."""
+    if backend == "langid":
+        ident = _get_langid_identifier()
+        if ident is not None:
+            try:
+                lang, _prob = ident.classify(text)
+                return str(lang)
+            except Exception:
+                pass
+    detect_fn = _get_langdetect_fn()
+    if detect_fn is not None:
         try:
-            lang, _prob = ident.classify(text)
-            return str(lang)
+            return str(detect_fn(text))
         except Exception:
-            pass
-    try:
-        from langdetect import DetectorFactory, detect
+            return None
+    if backend != "langid":
+        ident = _get_langid_identifier()
+        if ident is not None:
+            try:
+                lang, _prob = ident.classify(text)
+                return str(lang)
+            except Exception:
+                pass
+    return None
 
-        DetectorFactory.seed = 0
-        return str(detect(text))
-    except Exception:
-        return None
 
-
-def is_english_text(text: str) -> bool:
+def is_english_text(text: str, *, backend: str = "langdetect") -> bool:
     """Detect whether cleaned text is English (short/numeric strings default to True)."""
     letter_count = 0
     for ch in text:
@@ -129,7 +149,7 @@ def is_english_text(text: str) -> bool:
                 break
     if letter_count < 4:
         return True
-    lang = detect_language_code(text)
+    lang = detect_language_code(text, backend=backend)
     return True if lang is None else lang == "en"
 
 
@@ -248,7 +268,7 @@ def clean_text_pipeline(
     # 3. Language check runs on URL-free raw text before punctuation stripping.
     if config.filter_english and detect_language:
         lang_probe = strip_mentions(value)
-        if not is_english_text(lang_probe):
+        if not is_english_text(lang_probe, backend=config.language_detector):
             return ""
 
     # 4. Normalize curly apostrophes before character filtering so contractions like "don’t" survive.

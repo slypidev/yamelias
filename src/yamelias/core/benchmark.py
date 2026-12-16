@@ -30,6 +30,8 @@ class HardwareInfo:
     gpu_name: str | None
     gpu_vram_gb: float | None
     cuda_version: str | None
+    torch_cuda_available: bool
+    xgboost_cuda_available: bool
     requested_device: str
     resolved_device: str
     device_fallback_reason: str | None = None
@@ -175,8 +177,7 @@ def current_rss_mb() -> float | None:
     return None
 
 
-def _detect_gpu() -> tuple[bool, str | None, float | None, str | None]:
-    """Detect CUDA GPU via torch.cuda first, falling back to nvidia-smi."""
+def _detect_torch_cuda() -> tuple[bool, str | None, float | None, str | None]:
     try:
         import torch
 
@@ -188,7 +189,10 @@ def _detect_gpu() -> tuple[bool, str | None, float | None, str | None]:
             return True, str(props.name), vram_gb, str(cuda_ver) if cuda_ver else None
     except Exception:
         pass
+    return False, None, None, None
 
+
+def _detect_nvidia_smi_gpu() -> tuple[bool, str | None, float | None]:
     try:
         proc = subprocess.run(
             [
@@ -211,11 +215,37 @@ def _detect_gpu() -> tuple[bool, str | None, float | None, str | None]:
                     vram_gb = round(float(parts[1]) / 1024.0, 2)
                 except ValueError:
                     vram_gb = None
-            return True, gpu_name, vram_gb, None
+            return True, gpu_name, vram_gb
     except Exception:
         pass
+    return False, None, None
 
-    return False, None, None, None
+
+def _detect_xgboost_cuda(gpu_avail: bool) -> bool:
+    if not gpu_avail:
+        return False
+    try:
+        import xgboost
+
+        info = xgboost.build_info()
+        return bool(info.get("USE_CUDA", False))
+    except Exception:
+        return False
+
+
+def _detect_gpu() -> tuple[bool, str | None, float | None, str | None, bool, bool]:
+    """Return (gpu_avail, gpu_name, vram_gb, cuda_ver, torch_cuda_avail, xgb_cuda_avail)."""
+    torch_cuda, gpu_name, gpu_vram, cuda_ver = _detect_torch_cuda()
+    if torch_cuda:
+        xgb_cuda = _detect_xgboost_cuda(True)
+        return True, gpu_name, gpu_vram, cuda_ver, True, xgb_cuda
+
+    smi_avail, smi_name, smi_vram = _detect_nvidia_smi_gpu()
+    if smi_avail:
+        xgb_cuda = _detect_xgboost_cuda(True)
+        return True, smi_name, smi_vram, None, False, xgb_cuda
+
+    return False, None, None, None, False, False
 
 
 def peak_cuda_vram_mb() -> float | None:
@@ -239,22 +269,46 @@ def _reset_cuda_peak_memory() -> None:
         pass
 
 
-def detect_hardware(requested_device: DevicePreference = "auto") -> HardwareInfo:
+def detect_hardware(
+    requested_device: DevicePreference = "auto",
+    *,
+    probe_gpu: bool = True,
+) -> HardwareInfo:
     """Capture a hardware fingerprint and resolve active compute device safely."""
-    gpu_avail, gpu_name, gpu_vram, cuda_ver = _detect_gpu()
+    if probe_gpu:
+        gpu_avail, gpu_name, gpu_vram, cuda_ver, torch_cuda, xgb_cuda = _detect_gpu()
+    else:
+        gpu_avail, gpu_name, gpu_vram, cuda_ver, torch_cuda, xgb_cuda = (
+            False,
+            None,
+            None,
+            None,
+            False,
+            False,
+        )
+
+    any_cuda_runtime = torch_cuda or xgb_cuda
     fallback_reason: str | None = None
 
     if requested_device == "cpu":
         resolved = "cpu"
     elif requested_device == "cuda":
-        if gpu_avail:
+        if any_cuda_runtime:
             resolved = "cuda"
+            if not torch_cuda:
+                fallback_reason = (
+                    "GPU detected (XGBoost CUDA available), but PyTorch CUDA is unavailable; "
+                    "PyTorch/SentenceTransformer stages will run on CPU."
+                )
         else:
             resolved = "cpu"
-            fallback_reason = "CUDA requested but no compatible GPU was detected; falling back to CPU."
+            fallback_reason = (
+                "CUDA requested but no CUDA-enabled runtime (PyTorch/XGBoost) was detected; "
+                "falling back to CPU."
+            )
             _LOGGER.warning("%s", fallback_reason)
     else:
-        resolved = "cuda" if gpu_avail else "cpu"
+        resolved = "cuda" if any_cuda_runtime else "cpu"
 
     return HardwareInfo(
         platform=f"{platform.system()} {platform.release()} ({platform.machine()})",
@@ -266,10 +320,29 @@ def detect_hardware(requested_device: DevicePreference = "auto") -> HardwareInfo
         gpu_name=gpu_name,
         gpu_vram_gb=gpu_vram,
         cuda_version=cuda_ver,
+        torch_cuda_available=torch_cuda,
+        xgboost_cuda_available=xgb_cuda,
         requested_device=requested_device,
         resolved_device=resolved,
         device_fallback_reason=fallback_reason,
     )
+
+
+def resolve_backend_device(
+    requested_device: DevicePreference,
+    *,
+    backend: Literal["torch", "xgboost"],
+    hardware: HardwareInfo | None = None,
+) -> str:
+    """Resolve safe device ('cuda' or 'cpu') for a specific ML backend."""
+    if requested_device == "cpu":
+        return "cpu"
+    hw = hardware or detect_hardware(requested_device)
+    if backend == "torch":
+        return "cuda" if hw.torch_cuda_available else "cpu"
+    if backend == "xgboost":
+        return "cuda" if hw.xgboost_cuda_available else "cpu"
+    return "cpu"
 
 
 def count_corpus_tokens(texts: Iterable[Any]) -> int:
@@ -318,7 +391,7 @@ class RunBenchmarkTracker:
             corpus_tokens=int(corpus_tokens),
             extra=dict(extra or {}),
         )
-        if self.hardware.resolved_device == "cuda":
+        if self.hardware.torch_cuda_available and self.hardware.resolved_device == "cuda":
             _reset_cuda_peak_memory()
         t0 = time.perf_counter()
         try:
@@ -328,7 +401,7 @@ class RunBenchmarkTracker:
             record.wall_seconds = round(raw_elapsed, 4)
             record.finalize_rates(raw_elapsed)
             record.rss_mb = current_rss_mb()
-            if self.hardware.resolved_device == "cuda":
+            if self.hardware.torch_cuda_available and self.hardware.resolved_device == "cuda":
                 record.peak_vram_mb = peak_cuda_vram_mb()
             with self._lock:
                 self.stages.append(record)
@@ -475,6 +548,8 @@ class RunBenchmarkTracker:
                 {"property": "gpu_name", "value": hw["gpu_name"] or "none"},
                 {"property": "gpu_vram_gb", "value": str(hw["gpu_vram_gb"]) if hw["gpu_vram_gb"] is not None else "none"},
                 {"property": "cuda_version", "value": hw["cuda_version"] or "none"},
+                {"property": "torch_cuda_available", "value": str(hw["torch_cuda_available"])},
+                {"property": "xgboost_cuda_available", "value": str(hw["xgboost_cuda_available"])},
                 {"property": "requested_device", "value": hw["requested_device"]},
                 {"property": "resolved_device", "value": hw["resolved_device"]},
                 {"property": "n_jobs", "value": str(payload["n_jobs"])},
@@ -497,7 +572,10 @@ def run_hardware_benchmark_probe(
     from yamelias.core.config import DatasetCleaningConfig
     from yamelias.preprocessing.transforms import clean_text_pipeline
 
-    n_docs = max(40, int(n_docs))
+    requested_n_docs = int(n_docs)
+    n_docs = max(40, requested_n_docs)
+    if requested_n_docs < 40:
+        _LOGGER.warning("benchmark probe --n-docs=%d clamped to minimum 40.", requested_n_docs)
     tracker = RunBenchmarkTracker(
         run_id="hardware_probe",
         requested_device=requested_device,
@@ -557,7 +635,7 @@ def run_hardware_benchmark_probe(
             "predict_ms_per_doc": round((pred_s / n_test) * 1000.0, 4),
         }
 
-    if tracker.hardware.resolved_device == "cuda":
+    if tracker.hardware.resolved_device == "cuda" and tracker.hardware.torch_cuda_available:
         try:
             import torch
 
@@ -577,6 +655,9 @@ def run_hardware_benchmark_probe(
             _LOGGER.warning("GPU matmul probe skipped: %s", exc)
 
     payload = tracker.to_dict()
+    payload["effective_n_docs"] = n_docs
+    if requested_n_docs < 40:
+        payload["n_docs_clamped_from"] = requested_n_docs
     if output_dir is not None:
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)

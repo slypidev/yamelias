@@ -606,7 +606,7 @@ def run_pipeline(
         bench_dir = run_dir / "benchmark"
         bench_json = tracker.write_json(run_dir / "benchmark.json")
         bench_html, _ = tracker.render_report(bench_dir)
-        artifacts_map["benchmark"] = sha256_file(bench_json)
+        artifacts_map["benchmark:summary"] = sha256_file(bench_json)
         summary["benchmark"] = str(bench_json)
         summary["reports"].append(str(bench_html))
 

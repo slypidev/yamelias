@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import re
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -152,29 +151,7 @@ def _clean_series_values(
     extra_stopwords: list[str],
     detect_language: bool,
     plugin_registry: object | None,
-    n_jobs: int,
 ) -> list[str]:
-    if n_jobs > 1 and len(values) >= 1000 and plugin_registry is None:
-        workers = min(n_jobs, 4)
-        chunk_size = max(250, (len(values) + workers - 1) // workers)
-        chunks = [values[i : i + chunk_size] for i in range(0, len(values), chunk_size)]
-
-        def _clean_chunk(chunk: list[Any]) -> list[str]:
-            return [
-                clean_text_pipeline(
-                    val,
-                    clean_cfg,
-                    extra_stopwords=extra_stopwords,
-                    detect_language=detect_language,
-                    plugin_registry=None,
-                )
-                for val in chunk
-            ]
-
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            parts = list(pool.map(_clean_chunk, chunks))
-        return [item for part in parts for item in part]
-
     return [
         clean_text_pipeline(
             val,
@@ -232,7 +209,6 @@ def preprocess_dataset(
         extra_stopwords=vars_cfg.stopwords,
         detect_language=detect_language,
         plugin_registry=plugin_registry,
-        n_jobs=n_jobs,
     )
     if title_col:
         cleaned_title = _clean_series_values(
@@ -241,7 +217,6 @@ def preprocess_dataset(
             extra_stopwords=vars_cfg.stopwords,
             detect_language=detect_language,
             plugin_registry=plugin_registry,
-            n_jobs=n_jobs,
         )
     else:
         cleaned_title = [""] * len(work)

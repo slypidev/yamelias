@@ -16,16 +16,21 @@ from yamelias.core.benchmark import (
     RunBenchmarkTracker,
     count_corpus_tokens,
     detect_hardware,
+    resolve_backend_device,
     run_hardware_benchmark_probe,
 )
 from yamelias.core.config import (
     ClassificationConfig,
     CVConfig,
+    DatasetCleaningConfig,
+    DatasetEntryConfig,
+    DatasetVariablesConfig,
     ModelSpecConfig,
     RuntimeConfig,
     SearchConfig,
     VectorizerSpecConfig,
 )
+from yamelias.preprocessing.pipeline import preprocess_dataset
 from yamelias.preprocessing.transforms import (
     detect_language_code,
     is_english_text,
@@ -38,22 +43,57 @@ from yamelias.report.engine import merge_reports
 
 class TestPerformanceAndBenchmarkPhase2(unittest.TestCase):
     def test_hardware_detection_device_resolution_and_cuda_fallback(self):
-        hw_cpu = detect_hardware("cpu")
+        with mock.patch("yamelias.core.benchmark._detect_gpu") as mock_gpu:
+            hw_cpu = detect_hardware("cpu", probe_gpu=False)
+            mock_gpu.assert_not_called()
         self.assertEqual(hw_cpu.resolved_device, "cpu")
         self.assertGreaterEqual(hw_cpu.cpu_logical_cores, 1)
         self.assertIsNone(hw_cpu.device_fallback_reason)
 
-        with mock.patch("yamelias.core.benchmark._detect_gpu", return_value=(False, None, None, None)):
+        # No GPU at all: cuda falls back to cpu with reason
+        with mock.patch(
+            "yamelias.core.benchmark._detect_gpu",
+            return_value=(False, None, None, None, False, False),
+        ):
             hw_fallback = detect_hardware("cuda")
             self.assertEqual(hw_fallback.resolved_device, "cpu")
             self.assertFalse(hw_fallback.gpu_available)
             self.assertIn("falling back to CPU", hw_fallback.device_fallback_reason or "")
 
-        with mock.patch("yamelias.core.benchmark._detect_gpu", return_value=(True, "Tesla T4", 15.0, "12.4")):
+        # Regression B1: nvidia-smi sees GPU + XGBoost CUDA works, but torch is CPU-only
+        with mock.patch(
+            "yamelias.core.benchmark._detect_gpu",
+            return_value=(True, "RTX 5070 Ti", 15.92, None, False, True),
+        ):
+            hw_mixed = detect_hardware("auto")
+            self.assertFalse(hw_mixed.torch_cuda_available)
+            self.assertTrue(hw_mixed.xgboost_cuda_available)
+            self.assertEqual(resolve_backend_device("auto", backend="torch", hardware=hw_mixed), "cpu")
+            self.assertEqual(resolve_backend_device("auto", backend="xgboost", hardware=hw_mixed), "cuda")
+
+            specs = build_search_pipelines(
+                models={"xgb": ModelSpecConfig(name="XGB", **{"class": "XGBClassifier", "parameters": {}})},
+                vectorizers={"SentenceTransformerVectorizer": VectorizerSpecConfig(parameters={})},
+                num_classes=2,
+                random_state=42,
+                torch_device=resolve_backend_device("auto", backend="torch", hardware=hw_mixed),
+                xgboost_device=resolve_backend_device("auto", backend="xgboost", hardware=hw_mixed),
+            )
+            st_vec = specs[0].pipeline.named_steps["SentenceTransformerVectorizer"]
+            xgb_clf = specs[0].pipeline.named_steps["clf"]
+            self.assertIsNone(st_vec.device)
+            self.assertEqual(xgb_clf.get_params().get("device"), "cuda")
+
+        # Full torch + xgboost CUDA available
+        with mock.patch(
+            "yamelias.core.benchmark._detect_gpu",
+            return_value=(True, "Tesla T4", 15.0, "12.4", True, True),
+        ):
             hw_auto = detect_hardware("auto")
             self.assertEqual(hw_auto.resolved_device, "cuda")
             self.assertEqual(hw_auto.gpu_name, "Tesla T4")
             self.assertEqual(hw_auto.gpu_vram_gb, 15.0)
+            self.assertEqual(resolve_backend_device("auto", backend="torch", hardware=hw_auto), "cuda")
 
     def test_fast_transforms_preserve_emoji_punctuation_stopwords_and_language(self):
         # ASCII fast path & emoji-preserving regex path match expected semantics
@@ -85,10 +125,30 @@ class TestPerformanceAndBenchmarkPhase2(unittest.TestCase):
         self.assertNotIn("story", cleaned.split())
         self.assertNotIn("this", cleaned.split())
 
-        # Language detection works on clear English/Spanish sentences
-        self.assertTrue(is_english_text("Clinical vaccine trial published in medical journal today."))
-        self.assertEqual(detect_language_code("El gobierno anunció nuevas medidas económicas hoy."), "es")
+        # Language detection works on both default 'langdetect' and opt-in fast 'langid'
+        self.assertEqual(DatasetCleaningConfig().language_detector, "langdetect")
+        self.assertTrue(is_english_text("Breaking: new study shows masks reduce transmission", backend="langdetect"))
+        self.assertTrue(is_english_text("Clinical vaccine trial published in medical journal today.", backend="langid"))
+        self.assertEqual(detect_language_code("El gobierno anunció nuevas medidas económicas hoy.", backend="langid"), "es")
         self.assertTrue(is_english_text("123"))
+
+        # Regression B2: preprocess_dataset with n_jobs=4 on >=1000 rows has no NLTK thread race & keeps order
+        large_df = pd.DataFrame(
+            {
+                "title": [f"Title {i}" for i in range(1100)],
+                "content_text": [f"Clinical study document {i}" for i in range(1100)],
+                "label": ["real" if i % 2 == 0 else "fake" for i in range(1100)],
+            }
+        )
+        entry = DatasetEntryConfig(
+            file="mem.csv",
+            config=DatasetCleaningConfig(filter_english=False, remove_stopwords=False, prepare_dataset=False),
+            variables=DatasetVariablesConfig(title_column="title", content_text_column="content_text", label_column="label"),
+        )
+        out_large = preprocess_dataset(large_df, entry, detect_language=False, n_jobs=4)
+        self.assertEqual(len(out_large), 1100)
+        self.assertEqual(out_large.iloc[0]["content"], "clinical study document 0")
+        self.assertEqual(out_large.iloc[-1]["content"], "clinical study document 1099")
 
     def test_tracker_json_report_chart_and_cli_probe(self):
         self.assertEqual(count_corpus_tokens(["one two", None, float("nan"), "three"]), 3)
@@ -191,6 +251,21 @@ class TestPerformanceAndBenchmarkPhase2(unittest.TestCase):
             loaded = joblib.load(model_path)
             self.assertIsNone(loaded.memory)
 
+            # Regression Nit 2: unpicklable lambda in param_grid safely disables cache instead of crashing
+            mem_cache = joblib.Memory(location=tmp, verbose=0)
+            unpicklable_specs = build_search_pipelines(
+                models={"lr": ModelSpecConfig(name="LR", **{"class": "LogisticRegression", "parameters": {}})},
+                vectorizers={
+                    "SentenceTransformerVectorizer": VectorizerSpecConfig(
+                        parameters={"SentenceTransformerVectorizer__encoder_fn": [lambda xs: [[1.0] for _ in xs]]}
+                    )
+                },
+                num_classes=2,
+                random_state=42,
+                memory=mem_cache,
+            )
+            self.assertIsNone(unpicklable_specs[0].pipeline.memory)
+
     def test_run_pipeline_emits_and_hashes_benchmark_when_enabled_and_skips_when_disabled(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -251,7 +326,7 @@ class TestPerformanceAndBenchmarkPhase2(unittest.TestCase):
             self.assertIn("benchmark", out_on)
             self.assertTrue(Path(out_on["benchmark"]).is_file())
             manifest = json.loads(Path(out_on["manifest"]).read_text(encoding="utf-8"))
-            self.assertIn("benchmark", manifest["artifacts"])
+            self.assertIn("benchmark:summary", manifest["artifacts"])
             bench_data = json.loads(Path(out_on["benchmark"]).read_text(encoding="utf-8"))
             self.assertEqual([s["stage"] for s in bench_data["stages"]], ["preprocessing", "classification"])
             self.assertTrue(len(bench_data["model_speeds"]) == 1)

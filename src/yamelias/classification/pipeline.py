@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -44,7 +45,7 @@ from sklearn.tree import DecisionTreeClassifier
 
 from yamelias.classification.search import OptunaSearchRunner, build_halving_searcher
 from yamelias.classification.vectorizers import SentenceTransformerVectorizer
-from yamelias.core.benchmark import detect_hardware
+from yamelias.core.benchmark import detect_hardware, resolve_backend_device
 from yamelias.core.config import (
     ClassificationConfig,
     CVConfig,
@@ -215,9 +216,13 @@ def build_search_pipelines(
     num_classes: int,
     random_state: int,
     device: str = "cpu",
+    torch_device: str | None = None,
+    xgboost_device: str | None = None,
     memory: Any = None,
 ) -> list[PipelineSpec]:
     """Build vectorizer x model sklearn Pipelines without mutating caller configs."""
+    eff_torch_device = torch_device if torch_device is not None else device
+    eff_xgb_device = xgboost_device if xgboost_device is not None else device
     specs: list[PipelineSpec] = []
     for vec_name, vec_cfg in vectorizers.items():
         vec_cls = VECTORIZER_MAP.get(vec_name)
@@ -233,8 +238,8 @@ def build_search_pipelines(
             if model_id in vec_cfg.incompatible_models:
                 continue
             vec_instance = (
-                SentenceTransformerVectorizer(device=device)
-                if vec_name == "SentenceTransformerVectorizer" and device == "cuda"
+                SentenceTransformerVectorizer(device="cuda")
+                if vec_name == "SentenceTransformerVectorizer" and eff_torch_device == "cuda"
                 else vec_cls()
             )
             steps: list[tuple[str, Any]] = [(vec_name, vec_instance)]
@@ -247,17 +252,28 @@ def build_search_pipelines(
                         model_cfg.class_name,
                         num_classes=num_classes,
                         random_state=random_state,
-                        device=device,
+                        device=eff_xgb_device,
                     ),
                 )
             )
             param_grid = {**vec_params, **_normalize_param_grid(model_cfg.parameters)}
+            spec_memory = memory
+            if spec_memory is not None:
+                try:
+                    joblib.hash((steps, param_grid))
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "Disabling pipeline cache for '%s_%s' because one or more steps or params are not picklable.",
+                        vec_name,
+                        model_id,
+                    )
+                    spec_memory = None
             specs.append(
                 PipelineSpec(
                     model_id=model_id,
                     model_name=model_cfg.name,
                     vectorizer_name=vec_name,
-                    pipeline=Pipeline(steps, memory=memory),
+                    pipeline=Pipeline(steps, memory=spec_memory),
                     param_grid=param_grid,
                 )
             )
@@ -302,15 +318,19 @@ def run_classification(
             max_elements=config.elements,
         )
 
-    hw = detect_hardware(runtime.device)
-    resolved_device = hw.resolved_device
+    hw = detect_hardware(runtime.device, probe_gpu=(runtime.device != "cpu"))
+    torch_device = resolve_backend_device(runtime.device, backend="torch", hardware=hw)
+    xgb_device = resolve_backend_device(runtime.device, backend="xgboost", hardware=hw)
     num_classes = len(split.label_encoder.classes_)
     cv_splitter = build_cv_splitter(config.cv, random_state=runtime.random_state)
 
     cache_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
     pipe_memory: Any = None
     if runtime.cache_pipelines:
-        cache_tmp_dir = tempfile.TemporaryDirectory(prefix="yamelias_pipe_cache_")
+        cache_tmp_dir = tempfile.TemporaryDirectory(
+            prefix="yamelias_pipe_cache_",
+            ignore_cleanup_errors=True,
+        )
         pipe_memory = joblib.Memory(location=cache_tmp_dir.name, verbose=0)
 
     try:
@@ -319,7 +339,8 @@ def run_classification(
             vectorizers=config.vectorizers,
             num_classes=num_classes,
             random_state=runtime.random_state,
-            device=resolved_device,
+            torch_device=torch_device,
+            xgboost_device=xgb_device,
             memory=pipe_memory,
         )
         if not specs:
@@ -412,6 +433,17 @@ def run_classification(
             best_model = searcher.best_estimator_
             if hasattr(best_model, "memory"):
                 best_model.memory = None
+            clf_step = (
+                best_model.named_steps.get("clf")
+                if hasattr(best_model, "named_steps")
+                else None
+            )
+            if clf_step is not None and type(clf_step).__name__ == "XGBClassifier":
+                if getattr(clf_step, "device", None) == "cuda":
+                    try:
+                        clf_step.set_params(device="cpu")
+                    except Exception:
+                        pass
 
             y_train_pred = best_model.predict(split.x_train)
             t_pred = time.perf_counter()
