@@ -233,7 +233,7 @@ class TopicOptionsConfig(BaseModel):
 
 
 class TopicModelingConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     enabled: bool = False
     engine: Literal["lda", "nmf"] = "lda"
@@ -247,14 +247,26 @@ class TopicModelingConfig(BaseModel):
 
 
 class SearchConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     method: Literal["grid", "randomized", "halving_grid", "halving_random", "optuna"] = "randomized"
     parameters: dict[str, Any] = Field(default_factory=dict)
 
+    @model_validator(mode="after")
+    def _validate_search_parameters(self) -> SearchConfig:
+        optuna_only = {"n_trials", "pruner", "timeout"}
+        if self.method != "optuna":
+            bad = sorted(optuna_only & set(self.parameters.keys()))
+            if bad:
+                raise ValueError(
+                    f"Search parameter(s) {bad} are only valid when classification.search.method='optuna' "
+                    f"(got method='{self.method}')."
+                )
+        return self
+
 
 class CVConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     method: str = "stratified_kfold"
     parameters: dict[str, Any] = Field(default_factory=lambda: {"n_splits": 5, "shuffle": True})
@@ -279,7 +291,7 @@ class CVConfig(BaseModel):
 
 
 class SplitConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     strategy: Literal["stratified", "temporal"] = "stratified"
     date_column: str = "published_at"

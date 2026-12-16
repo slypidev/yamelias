@@ -215,6 +215,16 @@ def _normalize_param_grid(raw_params: dict[str, list[Any]]) -> dict[str, list[An
     return normalized
 
 
+def _spec_uses_gpu_or_st(spec: PipelineSpec) -> bool:
+    """Return True when a pipeline uses SentenceTransformers or a CUDA classifier (avoid fork/loky contention)."""
+    if spec.vectorizer_name == "SentenceTransformerVectorizer":
+        return True
+    clf = spec.pipeline.named_steps.get("clf") if hasattr(spec.pipeline, "named_steps") else None
+    if clf is not None and getattr(clf, "device", None) == "cuda":
+        return True
+    return False
+
+
 def build_search_pipelines(
     *,
     models: dict[str, ModelSpecConfig],
@@ -243,11 +253,13 @@ def build_search_pipelines(
         for model_id, model_cfg in models.items():
             if model_id in vec_cfg.incompatible_models:
                 continue
-            vec_instance = (
-                SentenceTransformerVectorizer(device="cuda")
-                if vec_name == "SentenceTransformerVectorizer" and eff_torch_device == "cuda"
-                else vec_cls()
-            )
+            if vec_name == "SentenceTransformerVectorizer" and eff_torch_device == "cuda":
+                vec_instance = SentenceTransformerVectorizer(device="cuda")
+            elif vec_name == "CountVectorizer" and model_cfg.class_name == "LGBMClassifier":
+                # LightGBM requires float32/float64 CSR matrices; CountVectorizer defaults to int64.
+                vec_instance = CountVectorizer(dtype=np.float32)
+            else:
+                vec_instance = vec_cls()
             steps: list[tuple[str, Any]] = [(vec_name, vec_instance)]
             if model_id in vec_cfg.needs_dense:
                 steps.append(("to_dense", DenseTransformer()))
@@ -391,7 +403,7 @@ def run_classification(
 
         for spec in specs:
             search_kwargs = copy.deepcopy(config.search.parameters)
-            search_kwargs["n_jobs"] = n_jobs
+            search_kwargs["n_jobs"] = 1 if _spec_uses_gpu_or_st(spec) else n_jobs
             search_kwargs.setdefault("scoring", "f1_macro")
 
             if config.search.method == "randomized":

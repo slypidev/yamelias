@@ -270,6 +270,7 @@ def _generate_with_hf_model(
     use_disable = variant == "base" and hasattr(model, "disable_adapter")
     ctx_mgr = model.disable_adapter() if use_disable else contextlib.nullcontext()
 
+    stop_seqs = ["\n### System:", "\n### Prompt:"]
     gen_kwargs: dict[str, Any] = {
         "max_new_tokens": eff_new_tokens,
         "do_sample": bool(bench_cfg.temperature > 0.0),
@@ -277,6 +278,9 @@ def _generate_with_hf_model(
     }
     if bench_cfg.temperature > 0.0:
         gen_kwargs["temperature"] = float(bench_cfg.temperature)
+    if hasattr(tokenizer, "convert_tokens_to_ids"):
+        gen_kwargs["stop_strings"] = stop_seqs
+        gen_kwargs["tokenizer"] = tokenizer
 
     if reset_peak_memory and model_device.type == "cuda":
         try:
@@ -287,7 +291,12 @@ def _generate_with_hf_model(
     t0 = time.perf_counter()
     with torch_mod.no_grad():
         with ctx_mgr:
-            out_ids = model.generate(**enc, **gen_kwargs)
+            try:
+                out_ids = model.generate(**enc, **gen_kwargs)
+            except TypeError:
+                gen_kwargs.pop("stop_strings", None)
+                gen_kwargs.pop("tokenizer", None)
+                out_ids = model.generate(**enc, **gen_kwargs)
     elapsed_sec = max(time.perf_counter() - t0, 1e-6)
 
     new_ids = out_ids[0, prompt_tokens:]
@@ -296,6 +305,10 @@ def _generate_with_hf_model(
     else:
         output_tokens = int(new_ids.numel())
     text = tokenizer.decode(new_ids, skip_special_tokens=True).strip()
+    for stop_marker in ("### System:", "### Prompt:"):
+        idx = text.find(stop_marker)
+        if idx > 0:
+            text = text[:idx].strip()
     vram_mb = peak_cuda_vram_mb() if model_device.type == "cuda" else None
     return {
         "output": text,
@@ -772,7 +785,12 @@ def run_standalone_prompt_benchmark(
                 )
                 load_kwargs["device_map"] = "auto"
             else:
-                load_kwargs["torch_dtype"] = dtype
+                ver_str = str(getattr(transformers, "__version__", "4.0"))
+                try:
+                    tf_major = int(ver_str.split(".", 1)[0])
+                except ValueError:
+                    tf_major = 4
+                load_kwargs["dtype" if tf_major >= 5 else "torch_dtype"] = dtype
 
             model = transformers.AutoModelForCausalLM.from_pretrained(base_model, **load_kwargs)
             if not load_in_4bit:

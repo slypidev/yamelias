@@ -296,6 +296,7 @@ class _HFLocalGeneratorCache:
             cls.clear()
         try:
             import torch
+            import transformers
             from transformers import AutoModelForCausalLM, AutoTokenizer
         except ImportError as exc:
             raise StepExecutionError(
@@ -312,7 +313,13 @@ class _HFLocalGeneratorCache:
             dtype = torch.bfloat16 if cuda_native_bf16_supported(torch) else torch.float16
         else:
             dtype = torch.float32
-        model = AutoModelForCausalLM.from_pretrained(model_name, token=token, torch_dtype=dtype)
+        ver_str = str(getattr(transformers, "__version__", "4.0"))
+        try:
+            tf_major = int(ver_str.split(".", 1)[0])
+        except ValueError:
+            tf_major = 4
+        dtype_kw = {"dtype": dtype} if tf_major >= 5 else {"torch_dtype": dtype}
+        model = AutoModelForCausalLM.from_pretrained(model_name, token=token, **dtype_kw)
         model.to(device)
         model.eval()
         cls._cache[key] = (tok, model)

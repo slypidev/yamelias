@@ -14,19 +14,33 @@ import joblib
 import numpy as np
 import pandas as pd
 
+from yamelias.classification.ensemble import BaseCandidate, _members_use_gpu_or_st
+from yamelias.classification.pipeline import _spec_uses_gpu_or_st, build_search_pipelines
 from yamelias.classification.vectorizers import SentenceTransformerVectorizer
 from yamelias.colab.runner import generate_colab_notebook
 from yamelias.core.benchmark import cuda_native_bf16_supported
 from yamelias.core.config import (
+    CVConfig,
     ColabConfig,
     LLMConfig,
+    ModelSpecConfig,
     RAGConfig,
     RAGEmbeddingConfig,
     RAGVectorStoreConfig,
     RuntimeConfig,
+    SearchConfig,
+    SplitConfig,
+    TopicModelingConfig,
+    VectorizerSpecConfig,
 )
 from yamelias.core.errors import ConfigError
-from yamelias.llm.pipeline import _resolve_precision, run_llm_finetuning
+from yamelias.llm.pipeline import (
+    _build_training_args,
+    _hf_dtype_kwarg,
+    _resolve_precision,
+    run_llm_finetuning,
+)
+from pydantic import ValidationError
 from yamelias.rag.chunker import chunk_corpus
 from yamelias.rag.generator import _HFLocalGeneratorCache
 from yamelias.rag.store import LocalVectorStore
@@ -226,6 +240,148 @@ class TestPreColabHardening(unittest.TestCase):
             self.assertEqual(empty_calls, [1])
         finally:
             _HFLocalGeneratorCache._cache.clear()
+
+    def test_count_vectorizer_with_lightgbm_uses_float32_and_fits_cleanly(self) -> None:
+        specs = build_search_pipelines(
+            models={
+                "lgbm": ModelSpecConfig.model_validate(
+                    {"name": "LGBM", "class": "LGBMClassifier", "parameters": {"clf__n_estimators": [5]}}
+                ),
+                "lr": ModelSpecConfig.model_validate(
+                    {"name": "LR", "class": "LogisticRegression", "parameters": {}}
+                ),
+            },
+            vectorizers={"CountVectorizer": VectorizerSpecConfig()},
+            num_classes=2,
+            random_state=42,
+        )
+        lgbm_spec = next(s for s in specs if s.model_id == "lgbm")
+        vec = lgbm_spec.pipeline.named_steps["CountVectorizer"]
+        self.assertEqual(vec.dtype, np.float32)
+
+        texts = [f"covid vaccine study {i}" if i % 2 == 0 else f"miracle garlic hoax {i}" for i in range(24)]
+        y = np.array([i % 2 for i in range(24)])
+        lgbm_spec.pipeline.fit(texts, y)
+        preds = lgbm_spec.pipeline.predict(texts[:4])
+        self.assertEqual(len(preds), 4)
+
+    def test_gpu_and_sentence_transformer_pipelines_force_single_process_n_jobs(self) -> None:
+        specs = build_search_pipelines(
+            models={
+                "lr": ModelSpecConfig.model_validate({"name": "LR", "class": "LogisticRegression", "parameters": {}}),
+                "xgb": ModelSpecConfig.model_validate({"name": "XGB", "class": "XGBClassifier", "parameters": {}}),
+            },
+            vectorizers={
+                "TfidfVectorizer": VectorizerSpecConfig(),
+                "SentenceTransformerVectorizer": VectorizerSpecConfig(),
+            },
+            num_classes=2,
+            random_state=42,
+            torch_device="cuda",
+            xgboost_device="cuda",
+        )
+        by_key = {(s.vectorizer_name, s.model_id): s for s in specs}
+        self.assertFalse(_spec_uses_gpu_or_st(by_key[("TfidfVectorizer", "lr")]))
+        self.assertTrue(_spec_uses_gpu_or_st(by_key[("TfidfVectorizer", "xgb")]))
+        self.assertTrue(_spec_uses_gpu_or_st(by_key[("SentenceTransformerVectorizer", "lr")]))
+
+        cpu_cand = BaseCandidate(
+            slug="Tfidf_lr",
+            model_id="lr",
+            model_name="LR",
+            vectorizer="TfidfVectorizer",
+            cv_best_score=0.9,
+            test_f1_macro=0.9,
+            estimator=by_key[("TfidfVectorizer", "lr")].pipeline,
+        )
+        gpu_cand = BaseCandidate(
+            slug="ST_lr",
+            model_id="lr",
+            model_name="LR",
+            vectorizer="SentenceTransformerVectorizer",
+            cv_best_score=0.88,
+            test_f1_macro=0.88,
+            estimator=by_key[("SentenceTransformerVectorizer", "lr")].pipeline,
+        )
+        self.assertFalse(_members_use_gpu_or_st([cpu_cand]))
+        self.assertTrue(_members_use_gpu_or_st([cpu_cand, gpu_cand]))
+
+    def test_strict_config_forbids_typos_in_search_cv_topic_and_split(self) -> None:
+        with self.assertRaises(ValidationError):
+            SearchConfig.model_validate({"strategy": "optuna"})
+        with self.assertRaises(ValidationError):
+            SearchConfig.model_validate({"method": "randomized", "parameters": {"n_trials": 5}})
+        with self.assertRaises(ValidationError):
+            TopicModelingConfig.model_validate({"method": "nmf"})
+        with self.assertRaises(ValidationError):
+            CVConfig.model_validate({"strategy": "stratified_kfold"})
+        with self.assertRaises(ValidationError):
+            SplitConfig.model_validate({"unknown_key": True})
+
+        # Valid Optuna config passes cleanly
+        ok_search = SearchConfig(method="optuna", parameters={"n_trials": 4})
+        self.assertEqual(ok_search.method, "optuna")
+
+    def test_transformers_v5_training_args_warmup_steps_and_dtype_kwarg(self) -> None:
+        class _FakeV5Args:
+            def __init__(
+                self,
+                *,
+                output_dir,
+                num_train_epochs,
+                per_device_train_batch_size,
+                gradient_accumulation_steps,
+                learning_rate,
+                weight_decay,
+                logging_strategy,
+                save_strategy,
+                fp16,
+                bf16,
+                use_cpu,
+                dataloader_num_workers,
+                seed,
+                report_to,
+                warmup_steps=0,
+            ) -> None:
+                self.warmup_steps = warmup_steps
+
+        class _FakeV4Args:
+            def __init__(self, *, warmup_ratio=0.0, **kwargs: object) -> None:
+                self.warmup_ratio = warmup_ratio
+
+        tf5 = types.SimpleNamespace(__version__="5.24.1", TrainingArguments=_FakeV5Args)
+        tf4 = types.SimpleNamespace(__version__="4.49.0", TrainingArguments=_FakeV4Args)
+
+        cfg = LLMConfig(enabled=True, mode="causal_lora", epochs=2.0, batch_size=2, gradient_accumulation_steps=4, warmup_ratio=0.1)
+        rt = RuntimeConfig(device="cpu", random_state=42)
+        with tempfile.TemporaryDirectory() as tmp:
+            a5 = _build_training_args(
+                tf5,
+                output_dir=Path(tmp),
+                config=cfg,
+                runtime=rt,
+                use_fp16=False,
+                use_bf16=True,
+                device="cuda",
+                num_train_examples=80,
+            )
+            self.assertIsInstance(a5.warmup_steps, int)
+            self.assertEqual(a5.warmup_steps, 2)  # 80/(2*4)=10 steps/epoch * 2 = 20 * 0.1 = 2
+
+            a4 = _build_training_args(
+                tf4,
+                output_dir=Path(tmp),
+                config=cfg,
+                runtime=rt,
+                use_fp16=False,
+                use_bf16=True,
+                device="cuda",
+                num_train_examples=80,
+            )
+            self.assertAlmostEqual(a4.warmup_ratio, 0.1)
+
+        self.assertEqual(_hf_dtype_kwarg(tf5, "bf16"), {"dtype": "bf16"})
+        self.assertEqual(_hf_dtype_kwarg(tf4, "bf16"), {"torch_dtype": "bf16"})
 
 
 if __name__ == "__main__":

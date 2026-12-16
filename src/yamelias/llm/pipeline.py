@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -77,6 +78,64 @@ def _release_cuda_memory(torch_mod: Any) -> None:
             cuda.empty_cache()
     except Exception:
         pass
+
+
+def _hf_dtype_kwarg(transformers_mod: Any, dtype: Any) -> dict[str, Any]:
+    """Use ``dtype=`` on transformers >= 5.x and ``torch_dtype=`` on 4.x."""
+    ver_str = str(getattr(transformers_mod, "__version__", "4.0"))
+    try:
+        major = int(ver_str.split(".", 1)[0])
+    except ValueError:
+        major = 4
+    return {"dtype": dtype} if major >= 5 else {"torch_dtype": dtype}
+
+
+def _build_training_args(
+    transformers_mod: Any,
+    *,
+    output_dir: Path,
+    config: LLMConfig,
+    runtime: RuntimeConfig,
+    use_fp16: bool,
+    use_bf16: bool,
+    device: str,
+    num_train_examples: int,
+    include_eval_batch_size: bool = False,
+) -> Any:
+    """Build ``TrainingArguments`` compatible with both transformers 4.x (warmup_ratio) and 5.x (warmup_steps)."""
+    kwargs: dict[str, Any] = {
+        "output_dir": str(output_dir),
+        "num_train_epochs": float(config.epochs),
+        "per_device_train_batch_size": int(config.batch_size),
+        "gradient_accumulation_steps": int(config.gradient_accumulation_steps),
+        "learning_rate": float(config.learning_rate),
+        "weight_decay": float(config.weight_decay),
+        "logging_strategy": "epoch",
+        "save_strategy": "no",
+        "fp16": use_fp16,
+        "bf16": use_bf16,
+        "use_cpu": (device == "cpu"),
+        "dataloader_num_workers": 0,
+        "seed": int(runtime.random_state),
+        "report_to": [],
+    }
+    if include_eval_batch_size:
+        kwargs["per_device_eval_batch_size"] = int(config.eval_batch_size)
+
+    try:
+        params = inspect.signature(transformers_mod.TrainingArguments.__init__).parameters
+    except (TypeError, ValueError):
+        params = {}
+
+    if "warmup_ratio" in params:
+        kwargs["warmup_ratio"] = float(config.warmup_ratio)
+    elif "warmup_steps" in params:
+        eff_bs = max(1, int(config.batch_size) * int(config.gradient_accumulation_steps))
+        steps_per_epoch = max(1, math.ceil(max(1, num_train_examples) / eff_bs))
+        total_steps = max(1, int(math.ceil(steps_per_epoch * float(config.epochs))))
+        kwargs["warmup_steps"] = int(round(total_steps * float(config.warmup_ratio)))
+
+    return transformers_mod.TrainingArguments(**kwargs)
 
 
 def _resolve_precision(precision: str, *, torch_mod: Any, device: str) -> tuple[bool, bool, Any]:
@@ -255,23 +314,16 @@ def _run_hf_encoder_backend(
     train_tmp = adapter_dir.parent / "_hf_tmp"
     train_tmp.mkdir(parents=True, exist_ok=True)
     try:
-        training_args = transformers.TrainingArguments(
-            output_dir=str(train_tmp),
-            num_train_epochs=float(config.epochs),
-            per_device_train_batch_size=int(config.batch_size),
-            per_device_eval_batch_size=int(config.eval_batch_size),
-            gradient_accumulation_steps=int(config.gradient_accumulation_steps),
-            learning_rate=float(config.learning_rate),
-            warmup_ratio=float(config.warmup_ratio),
-            weight_decay=float(config.weight_decay),
-            logging_strategy="epoch",
-            save_strategy="no",
-            fp16=use_fp16,
-            bf16=use_bf16,
-            use_cpu=(device == "cpu"),
-            dataloader_num_workers=0,
-            seed=int(runtime.random_state),
-            report_to=[],
+        training_args = _build_training_args(
+            transformers,
+            output_dir=train_tmp,
+            config=config,
+            runtime=runtime,
+            use_fp16=use_fp16,
+            use_bf16=use_bf16,
+            device=device,
+            num_train_examples=len(train_ds),
+            include_eval_batch_size=True,
         )
 
         trainer = transformers.Trainer(
@@ -376,7 +428,7 @@ def _run_hf_causal_backend(
         )
         load_kwargs["device_map"] = "auto"
     elif device == "cuda":
-        load_kwargs["torch_dtype"] = compute_dtype
+        load_kwargs.update(_hf_dtype_kwarg(transformers, compute_dtype))
 
     model = transformers.AutoModelForCausalLM.from_pretrained(config.base_model, **load_kwargs)
     if config.mode == "causal_qlora" and hasattr(peft_mod, "prepare_model_for_kbit_training"):
@@ -457,22 +509,15 @@ def _run_hf_causal_backend(
     train_tmp = adapter_dir.parent / "_hf_tmp"
     train_tmp.mkdir(parents=True, exist_ok=True)
     try:
-        training_args = transformers.TrainingArguments(
-            output_dir=str(train_tmp),
-            num_train_epochs=float(config.epochs),
-            per_device_train_batch_size=int(config.batch_size),
-            gradient_accumulation_steps=int(config.gradient_accumulation_steps),
-            learning_rate=float(config.learning_rate),
-            warmup_ratio=float(config.warmup_ratio),
-            weight_decay=float(config.weight_decay),
-            logging_strategy="epoch",
-            save_strategy="no",
-            fp16=use_fp16,
-            bf16=use_bf16,
-            use_cpu=(device == "cpu"),
-            dataloader_num_workers=0,
-            seed=int(runtime.random_state),
-            report_to=[],
+        training_args = _build_training_args(
+            transformers,
+            output_dir=train_tmp,
+            config=config,
+            runtime=runtime,
+            use_fp16=use_fp16,
+            use_bf16=use_bf16,
+            device=device,
+            num_train_examples=len(train_rows),
         )
 
         trainer = transformers.Trainer(
@@ -702,7 +747,7 @@ def _run_hf_instruction_sft_backend(
         )
         load_kwargs["device_map"] = "auto"
     elif device == "cuda":
-        load_kwargs["torch_dtype"] = compute_dtype
+        load_kwargs.update(_hf_dtype_kwarg(transformers, compute_dtype))
 
     model = transformers.AutoModelForCausalLM.from_pretrained(config.base_model, **load_kwargs)
     if config.mode == "causal_qlora" and hasattr(peft_mod, "prepare_model_for_kbit_training"):
@@ -784,22 +829,15 @@ def _run_hf_instruction_sft_backend(
     train_tmp = adapter_dir.parent / "_hf_tmp"
     train_tmp.mkdir(parents=True, exist_ok=True)
     try:
-        training_args = transformers.TrainingArguments(
-            output_dir=str(train_tmp),
-            num_train_epochs=float(config.epochs),
-            per_device_train_batch_size=int(config.batch_size),
-            gradient_accumulation_steps=int(config.gradient_accumulation_steps),
-            learning_rate=float(config.learning_rate),
-            warmup_ratio=float(config.warmup_ratio),
-            weight_decay=float(config.weight_decay),
-            logging_strategy="epoch",
-            save_strategy="no",
-            fp16=use_fp16,
-            bf16=use_bf16,
-            use_cpu=(device == "cpu"),
-            dataloader_num_workers=0,
-            seed=int(runtime.random_state),
-            report_to=[],
+        training_args = _build_training_args(
+            transformers,
+            output_dir=train_tmp,
+            config=config,
+            runtime=runtime,
+            use_fp16=use_fp16,
+            use_bf16=use_bf16,
+            device=device,
+            num_train_examples=len(train_rows),
         )
         trainer = transformers.Trainer(
             model=model,

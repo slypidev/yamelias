@@ -264,6 +264,17 @@ def _reset_cuda_xgb_to_cpu(estimator: Any) -> None:
             _reset_cuda_xgb_to_cpu(getattr(cal, "estimator", None))
 
 
+def _members_use_gpu_or_st(members: list[BaseCandidate]) -> bool:
+    for cand in members:
+        if cand.vectorizer == "SentenceTransformerVectorizer":
+            return True
+        est = cand.estimator
+        clf = est.named_steps.get("clf") if hasattr(est, "named_steps") else None
+        if clf is not None and getattr(clf, "device", None) == "cuda":
+            return True
+    return False
+
+
 def _build_ensemble_estimator(
     method: str,
     members: list[BaseCandidate],
@@ -378,10 +389,11 @@ def run_ensemble_tournament(
             ens_slug = f"ensemble_{_sanitize_slug(sel.name)}_{_sanitize_slug(method)}"
 
             try:
+                cv_jobs = 1 if _members_use_gpu_or_st(sel.members) else n_jobs
                 cv_kwargs: dict[str, Any] = {
                     "cv": cv_splitter,
                     "scoring": scoring,
-                    "n_jobs": n_jobs,
+                    "n_jobs": cv_jobs,
                 }
                 if groups is not None:
                     cv_kwargs["groups"] = groups
