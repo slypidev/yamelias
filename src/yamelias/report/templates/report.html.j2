@@ -298,7 +298,7 @@
       font-weight: 600;
       flex-shrink: 0;
     }
-    .label-toggle h2 {
+    .label-toggle .label-heading {
       margin: 0;
       font-size: var(--text-heading);
       font-weight: 700;
@@ -334,7 +334,7 @@
       transition: background-color 150ms var(--ease-out);
     }
     .section-toggle:hover { background: var(--surface-alt); }
-    .section-toggle h3 {
+    .section-toggle .section-heading {
       margin: 0;
       font-size: var(--text-body);
       font-weight: 650;
@@ -454,6 +454,24 @@
     .table-export-btn:hover {
       background: var(--surface-hover);
       border-color: var(--accent);
+    }
+    .csv-fallback {
+      margin-bottom: 0.55rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+    }
+    .csv-fallback textarea {
+      width: 100%;
+      min-height: 110px;
+      padding: 0.55rem 0.7rem;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      resize: vertical;
     }
     .table-wrapper {
       width: 100%;
@@ -655,12 +673,12 @@
           aria-expanded="{{ 'false' if label_collapsed else 'true' }}"
           {% endif %}
         >
-          <div class="label-toggle-left">
+          <span class="label-toggle-left">
             {% if not label.hide_label_badge %}
               <span class="label-badge">Label</span>
             {% endif %}
-            <h2>{{ label.name }}</h2>
-          </div>
+            <span class="label-heading" role="heading" aria-level="2">{{ label.name }}</span>
+          </span>
           {% if label_collapsible %}
             <span class="label-toggle-icon" aria-hidden="true">▾</span>
           {% endif %}
@@ -680,7 +698,7 @@
                 aria-expanded="{{ 'false' if collapsed else 'true' }}"
                 {% endif %}
               >
-                <h3>{{ section.title }}</h3>
+                <span class="section-heading" role="heading" aria-level="3">{{ section.title }}</span>
                 {% if collapsible %}<span class="toggle-icon" aria-hidden="true">▾</span>{% endif %}
               </button>
 
@@ -710,8 +728,12 @@
                           <input type="search" class="table-filter" placeholder="Filter rows..." aria-label="Filter table rows" />
                           <div class="table-tools-right">
                             <span class="table-count">{{ item.rows | length }} rows</span>
-                            <button type="button" class="table-export-btn">Export CSV</button>
+                            <button type="button" class="table-export-btn" data-csv-action="download">Export CSV</button>
+                            <button type="button" class="table-export-btn" data-csv-action="view">View CSV</button>
                           </div>
+                        </div>
+                        <div class="csv-fallback hidden">
+                          <textarea readonly aria-label="CSV table data"></textarea>
                         </div>
                         <div class="table-wrapper">
                           <table class="sortable-table">
@@ -1025,12 +1047,12 @@
       try {
         const targets = document.querySelectorAll(".section-card[id], .label-card[id]");
         const observer = new IntersectionObserver(entries => {
-          const visible = entries
-            .filter(e => e.isIntersecting)
-            .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
-          if (visible.length) {
-            setActiveTocButton(visible[0].target.id);
-          }
+          const visible = entries.filter(e => e.isIntersecting);
+          if (!visible.length) return;
+          const sections = visible.filter(e => e.target.classList.contains("section-card"));
+          const pool = sections.length ? sections : visible;
+          pool.sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+          setActiveTocButton(pool[0].target.id);
         }, { rootMargin: "-15% 0px -70% 0px", threshold: 0 });
         targets.forEach(t => observer.observe(t));
       } catch {}
@@ -1073,11 +1095,42 @@
   document.querySelectorAll(".table-block").forEach(block => {
     const input = block.querySelector(".table-filter");
     const countEl = block.querySelector(".table-count");
-    const exportBtn = block.querySelector(".table-export-btn");
+    const downloadBtn = block.querySelector('[data-csv-action="download"]');
+    const viewBtn = block.querySelector('[data-csv-action="view"]');
+    const csvFallback = block.querySelector(".csv-fallback");
+    const csvTextarea = csvFallback && csvFallback.querySelector("textarea");
     const table = block.querySelector("table.sortable-table");
     if (!table) return;
     const tbody = table.querySelector("tbody");
     const allRows = Array.from(tbody.querySelectorAll("tr"));
+
+    function buildCsvText() {
+      const esc = rawVal => {
+        let s = String(rawVal == null ? "" : rawVal);
+        const trimmed = s.trim();
+        const isPlainNumber = trimmed !== "" && /^[+-]?\d+(\.\d+)?$/.test(trimmed);
+        if (!isPlainNumber && /^[=+\-@\t\r]/.test(s)) {
+          s = "'" + s;
+        }
+        return `"${s.replace(/"/g, '""')}"`;
+      };
+      const headers = Array.from(table.querySelectorAll("thead th")).map(th => esc(th.textContent.trim()));
+      const rows = Array.from(tbody.querySelectorAll("tr"))
+        .filter(tr => tr.style.display !== "none")
+        .map(tr => Array.from(tr.children).map(td => esc(td.textContent)).join(","));
+      return [headers.join(","), ...rows].join("\r\n");
+    }
+
+    function csvFilename() {
+      const sec = block.closest(".section-card");
+      const heading = sec && sec.querySelector(".section-heading");
+      const slug = ((heading && heading.textContent) || "table")
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "_")
+        .replace(/^_+|_+$/g, "");
+      return `yamelias_${slug || "table"}.csv`;
+    }
 
     if (input) {
       input.addEventListener("input", () => {
@@ -1092,29 +1145,38 @@
       });
     }
 
-    if (exportBtn) {
-      exportBtn.addEventListener("click", () => {
-        const esc = v => `"${String(v).replace(/"/g, '""')}"`;
-        const headers = Array.from(table.querySelectorAll("thead th")).map(th => esc(th.textContent.trim()));
-        const rows = Array.from(tbody.querySelectorAll("tr"))
-          .filter(tr => tr.style.display !== "none")
-          .map(tr => Array.from(tr.children).map(td => esc(td.textContent.trim())).join(","));
-        const csv = [headers.join(","), ...rows].join("\n");
+    if (downloadBtn) {
+      downloadBtn.addEventListener("click", () => {
+        const csv = buildCsvText();
         try {
-          const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+          const blob = new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8;" });
           const url = URL.createObjectURL(blob);
           const a = document.createElement("a");
           a.href = url;
-          a.download = "yamelias_table.csv";
+          a.download = csvFilename();
           document.body.appendChild(a);
           a.click();
           document.body.removeChild(a);
           setTimeout(() => URL.revokeObjectURL(url), 1000);
         } catch {
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(csv).catch(() => {});
+          if (csvFallback && csvTextarea) {
+            csvTextarea.value = csv;
+            csvFallback.classList.remove("hidden");
+            csvTextarea.select();
           }
         }
+      });
+    }
+
+    if (viewBtn && csvFallback && csvTextarea) {
+      viewBtn.addEventListener("click", () => {
+        const opening = csvFallback.classList.contains("hidden");
+        if (opening) {
+          csvTextarea.value = buildCsvText();
+        }
+        csvFallback.classList.toggle("hidden", !opening);
+        viewBtn.textContent = opening ? "Hide CSV" : "View CSV";
+        if (opening) csvTextarea.select();
       });
     }
 
@@ -1125,12 +1187,22 @@
         table.querySelectorAll("thead th").forEach(h => h.classList.remove("sort-asc", "sort-desc"));
         th.classList.add(asc ? "sort-asc" : "sort-desc");
 
-        const sorted = Array.from(tbody.querySelectorAll("tr")).sort((a, b) => {
+        const rows = Array.from(tbody.querySelectorAll("tr"));
+        const nonEmpty = rows
+          .map(tr => (tr.children[col]?.textContent || "").trim())
+          .filter(v => v !== "");
+        const isNumericCol = nonEmpty.length > 0 && nonEmpty.every(v => !Number.isNaN(Number(v)));
+
+        const sorted = rows.sort((a, b) => {
           const va = (a.children[col]?.textContent || "").trim();
           const vb = (b.children[col]?.textContent || "").trim();
-          const na = Number(va), nb = Number(vb);
-          if (va !== "" && vb !== "" && !Number.isNaN(na) && !Number.isNaN(nb)) {
-            return asc ? na - nb : nb - na;
+          if (isNumericCol) {
+            const ea = va === "", eb = vb === "";
+            if (ea && eb) return 0;
+            if (ea) return 1;
+            if (eb) return -1;
+            const diff = Number(va) - Number(vb);
+            return asc ? diff : -diff;
           }
           return asc ? va.localeCompare(vb) : vb.localeCompare(va);
         });

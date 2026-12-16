@@ -270,8 +270,13 @@ def merge_reports(
                 '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8" />'
                 f"{head_styles}</head>{body}</html>"
             )
-        else:
+        elif html.lstrip().lower().startswith("<!doctype"):
             content = html
+        else:
+            content = (
+                '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8" />'
+                f"{head_styles}</head><body>{html}</body></html>"
+            )
         h1 = soup.find("h1")
         h1_text = h1.get_text() if h1 else ""
         if "Preprocessing" in h1_text:

@@ -46,7 +46,7 @@ class TestReportSecurityAndRendering(unittest.TestCase):
             merged_path = merge_reports([r1], output_dir=tmp)
             merged_html = merged_path.read_text(encoding="utf-8")
 
-            self.assertIn('sandbox="allow-scripts"', merged_html)
+            self.assertIn('sandbox="allow-scripts allow-downloads"', merged_html)
             self.assertNotIn("allow-same-origin", merged_html)
             # Must NOT have broken tojson double-quote inside srcdoc="..."
             self.assertNotIn('srcdoc=""<style>', merged_html)
@@ -151,8 +151,40 @@ class TestReportSecurityAndRendering(unittest.TestCase):
             self.assertIn('id="sidebar-toggle"', merged_html)
             self.assertIn("yamelias-resize", merged_html)
             self.assertIn("Topic modeling", merged_html)
-            self.assertIn('sandbox="allow-scripts"', merged_html)
+            self.assertIn('sandbox="allow-scripts allow-downloads"', merged_html)
             self.assertNotIn("allow-same-origin", merged_html)
+
+            # Body-less HTML fragment also receives HTML5 Standards Mode wrapper
+            frag = Path(tmp) / "frag.html"
+            frag.write_text("<h1>Classification Report</h1><p>Fragment only</p>", encoding="utf-8")
+            merged_frag = merge_reports([frag], output_dir=tmp).read_text(encoding="utf-8")
+            self.assertIn("&lt;!DOCTYPE html&gt;&lt;html lang=&#34;en&#34;&gt;", merged_frag)
+            self.assertIn("&lt;body&gt;&lt;h1&gt;Classification Report&lt;/h1&gt;", merged_frag)
+
+    def test_phase1_nit_fixes_valid_button_markup_csv_safety_scrollspy_and_transitive_sort(self):
+        from bs4 import BeautifulSoup
+
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = ReportEngine(title="Classification Report", output_dir=tmp)
+            eng.add_label("Overview")
+            eng.add_section("Overview", "Leaderboard")
+            eng.add_table("Overview", "Leaderboard", ["text", "score"], [{"text": "=SUM(A1)", "score": -0.14}])
+            html_path, _ = eng.render()
+            html = html_path.read_text(encoding="utf-8")
+
+            # Valid HTML5: no block <div>/<h2>/<h3> inside <button>
+            soup = BeautifulSoup(html, "html.parser")
+            for btn in soup.find_all("button"):
+                self.assertEqual(btn.find_all(["div", "h2", "h3"]), [])
+
+            # CSV formula-injection guard, UTF-8 BOM + CRLF, fallback viewer, scrollspy priority & column-wide sort
+            self.assertIn("isPlainNumber", html)
+            self.assertIn("\\uFEFF", html)
+            self.assertIn("\\r\\n", html)
+            self.assertIn('data-csv-action="view"', html)
+            self.assertIn('class="csv-fallback hidden"', html)
+            self.assertIn("const sections = visible.filter", html)
+            self.assertIn("const isNumericCol =", html)
 
 
 if __name__ == "__main__":
