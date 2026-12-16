@@ -43,6 +43,11 @@ from sklearn.pipeline import Pipeline
 from sklearn.svm import LinearSVC, SVC
 from sklearn.tree import DecisionTreeClassifier
 
+from yamelias.classification.ensemble import (
+    BaseCandidate,
+    EnsembleTournamentResult,
+    run_ensemble_tournament,
+)
 from yamelias.classification.search import OptunaSearchRunner, build_halving_searcher
 from yamelias.classification.vectorizers import SentenceTransformerVectorizer
 from yamelias.core.benchmark import detect_hardware, resolve_backend_device
@@ -87,6 +92,7 @@ class ClassificationRunResult:
     best_confusion_matrix: list[list[int]] | None = None
     confusion_matrices: dict[str, list[list[int]]] = field(default_factory=dict)
     dropped_classes: dict[str, int] = field(default_factory=dict)
+    ensemble_result: EnsembleTournamentResult | None = None
 
 
 VECTORIZER_MAP: dict[str, Any] = {
@@ -380,6 +386,7 @@ def run_classification(
         artifacts: dict[str, dict[str, str]] = {}
         failure_rows: list[dict[str, Any]] = []
         confusion_matrices: dict[str, list[list[int]]] = {}
+        base_candidates: list[BaseCandidate] = []
         label_indices = list(range(len(split.label_encoder.classes_)))
 
         for spec in specs:
@@ -468,6 +475,17 @@ def run_classification(
                 "path": str(model_file),
                 "sha256": sha256_file(model_file),
             }
+            base_candidates.append(
+                BaseCandidate(
+                    slug=slug,
+                    model_id=spec.model_id,
+                    model_name=spec.model_name,
+                    vectorizer=spec.vectorizer_name,
+                    cv_best_score=round(float(searcher.best_score_), 6),
+                    test_f1_macro=test_f1,
+                    estimator=best_model,
+                )
+            )
 
             records.append(
                 {
@@ -530,6 +548,20 @@ def run_classification(
         top = results_df.iloc[0]
         best_slug = f"{top['vectorizer']}_{top['model_id']}".replace(" ", "_")
 
+    ensemble_result: EnsembleTournamentResult | None = None
+    if config.ensembles.enabled and base_candidates:
+        scoring = str(config.search.parameters.get("scoring", "f1_macro"))
+        ensemble_result = run_ensemble_tournament(
+            base_candidates,
+            split,
+            config=config.ensembles,
+            cv_splitter=cv_splitter,
+            scoring=scoring,
+            runtime=runtime,
+            output_dir=out_path / "ensembles",
+            groups=fit_kwargs.get("groups"),
+        )
+
     return ClassificationRunResult(
         results_df=results_df,
         model_artifacts=artifacts,
@@ -539,4 +571,5 @@ def run_classification(
         best_confusion_matrix=ordered_cms.get(best_slug) if best_slug else None,
         confusion_matrices=ordered_cms,
         dropped_classes=split.dropped_classes,
+        ensemble_result=ensemble_result,
     )

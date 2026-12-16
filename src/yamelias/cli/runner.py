@@ -110,6 +110,7 @@ def _execute_classification_stage(
     from yamelias.report.charts import (
         build_classification_comparison_chart,
         build_efficiency_scatter_chart,
+        build_ensemble_tournament_chart,
         build_fails_per_model_chart,
         build_failures_per_text_dist_chart,
         build_interactive_confusion_matrix_chart,
@@ -127,6 +128,12 @@ def _execute_classification_stage(
         output_dir=cls_dir,
     )
     artifacts = {f"model:{slug}": info["sha256"] for slug, info in cls_result.model_artifacts.items()}
+    model_paths = {slug: info["path"] for slug, info in cls_result.model_artifacts.items()}
+    ens_res = cls_result.ensemble_result
+    if ens_res is not None:
+        for slug, info in ens_res.model_artifacts.items():
+            artifacts[f"ensemble:{slug}"] = info["sha256"]
+            model_paths[slug] = info["path"]
 
     rep = ReportEngine(title="Classification Report", output_dir=cls_dir)
     rep.add_label("Model Performance", hide_label_badge=True)
@@ -210,21 +217,81 @@ def _execute_classification_stage(
             ],
         )
 
-    if cls_result.confusion_matrices and cls_result.label_classes:
+    if ens_res is not None:
+        rep.add_label("Ensemble Tournament", hide_label_badge=True)
+        if not ens_res.results_df.empty:
+            champ = ens_res.results_df.iloc[0]
+            delta = float(champ.get("delta_vs_best_base", 0.0))
+            delta_tone = "pos" if delta > 0 else ("neg" if delta < 0 else "")
+            rep.add_section(
+                "Ensemble Tournament",
+                "Tournament Champion & Comparison",
+                description=(
+                    "Base members selected strictly by train-CV score (zero test leakage) "
+                    "and compared head-to-head against the best individual base model."
+                ),
+            )
+            rep.add_metrics(
+                "Ensemble Tournament",
+                "Tournament Champion & Comparison",
+                [
+                    {"label": "Tournament Champion", "value": str(champ["ensemble_id"]).removeprefix("ensemble_")},
+                    {"label": "Champion Test F1", "value": f"{float(champ['test_f1_macro']):.4f}", "tone": "pos"},
+                    {
+                        "label": "Delta vs Best Base",
+                        "value": f"{delta:+.4f}",
+                        "delta": f"Base: {ens_res.best_base_slug} ({ens_res.best_base_test_f1:.4f})",
+                        "tone": delta_tone,
+                    },
+                    {"label": "Ensembles Evaluated", "value": str(len(ens_res.results_df))},
+                ],
+            )
+            rep.add_plotly(
+                "Ensemble Tournament",
+                "Tournament Champion & Comparison",
+                build_ensemble_tournament_chart(
+                    ens_res.results_df,
+                    best_base_f1=ens_res.best_base_test_f1,
+                    best_base_slug=ens_res.best_base_slug,
+                ),
+                title="Ensemble Contenders vs Best Single Model",
+            )
+            rep.add_section("Ensemble Tournament", "Tournament Leaderboard")
+            rep.add_df_as_table("Ensemble Tournament", "Tournament Leaderboard", ens_res.results_df)
+        else:
+            rep.add_section("Ensemble Tournament", "Tournament Diagnostics")
+            rep.add_text(
+                "Ensemble Tournament",
+                "Tournament Diagnostics",
+                "No ensemble contenders completed evaluation.",
+            )
+        if ens_res.skipped_notes:
+            rep.add_section("Ensemble Tournament", "Skipped Contenders & Notes", collapsed=True)
+            rep.add_text(
+                "Ensemble Tournament",
+                "Skipped Contenders & Notes",
+                "\n".join(ens_res.skipped_notes),
+            )
+
+    combined_cms = dict(cls_result.confusion_matrices)
+    if ens_res is not None and ens_res.confusion_matrices:
+        combined_cms.update(ens_res.confusion_matrices)
+
+    if combined_cms and cls_result.label_classes:
         rep.add_label("Confusion Matrix", hide_label_badge=True)
         rep.add_section(
             "Confusion Matrix",
             "Interactive Per-Model Confusion Matrix",
-            description="Use the dropdown inside the chart to inspect any evaluated vectorizer × model pipeline.",
+            description="Use the dropdown inside the chart to inspect any evaluated vectorizer × model pipeline or ensemble.",
         )
         rep.add_plotly(
             "Confusion Matrix",
             "Interactive Per-Model Confusion Matrix",
             build_interactive_confusion_matrix_chart(
-                cls_result.confusion_matrices,
+                combined_cms,
                 cls_result.label_classes,
             ),
-            height=440 if len(cls_result.confusion_matrices) > 1 else 390,
+            height=440 if len(combined_cms) > 1 else 390,
             title="Per-Model Confusion Matrix",
         )
 
@@ -274,13 +341,25 @@ def _execute_classification_stage(
                     "model_size_mb": row.get("model_size_mb", "—"),
                 }
             )
+    if ens_res is not None and not ens_res.results_df.empty:
+        for _, row in ens_res.results_df.iterrows():
+            model_speeds.append(
+                {
+                    "pipeline": str(row["ensemble_id"]),
+                    "fit_seconds": row.get("fit_seconds", "—"),
+                    "predict_seconds": row.get("predict_seconds", "—"),
+                    "predict_docs_per_sec": row.get("predict_docs_per_sec", "—"),
+                    "predict_ms_per_doc": row.get("predict_ms_per_doc", "—"),
+                    "model_size_mb": row.get("model_size_mb", "—"),
+                }
+            )
 
     html_p, _ = rep.render()
     return {
         "report": str(html_p),
         "artifacts": artifacts,
         "label_classes": cls_result.label_classes,
-        "model_paths": {slug: info["path"] for slug, info in cls_result.model_artifacts.items()},
+        "model_paths": model_paths,
         "model_speeds": model_speeds,
     }
 

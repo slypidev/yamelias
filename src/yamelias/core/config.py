@@ -338,6 +338,98 @@ class VectorizerSpecConfig(BaseModel):
         return data
 
 
+EnsemblePreset = Literal["top_k", "bottom_k", "mid_k", "first_mid_bottom", "all"]
+EnsembleMethod = Literal["hard_voting", "soft_voting", "stacking"]
+StackingMetaLearner = Literal["logistic_regression", "ridge", "random_forest"]
+
+
+def _validate_unique_member_ids(ids: list[Any], *, origin: str) -> list[str]:
+    cleaned = [str(item).strip() for item in ids]
+    if any(not item for item in cleaned):
+        raise ValueError(f"{origin} cannot contain empty model IDs.")
+    seen: set[str] = set()
+    dups: list[str] = []
+    for item in cleaned:
+        if item in seen and item not in dups:
+            dups.append(item)
+        seen.add(item)
+    if dups:
+        raise ValueError(
+            f"Duplicate model ID(s) in {origin}: {dups}. Each base estimator in an ensemble must be unique."
+        )
+    if len(cleaned) < 2:
+        raise ValueError(f"{origin} requires at least 2 distinct model IDs; got {len(cleaned)}.")
+    return cleaned
+
+
+class EnsembleConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    k: int = Field(default=3, ge=2)
+    presets: list[EnsemblePreset] = Field(
+        default_factory=lambda: ["top_k", "mid_k", "bottom_k", "first_mid_bottom"]
+    )
+    model_ids: list[str] = Field(default_factory=list)
+    custom_sets: dict[str, list[str]] = Field(default_factory=dict)
+    methods: list[EnsembleMethod] = Field(
+        default_factory=lambda: ["hard_voting", "soft_voting", "stacking"]
+    )
+    deduplicate_by_model_id: bool = True
+    calibrate_for_soft_voting: bool = True
+    stacking_final_estimator: StackingMetaLearner = "logistic_regression"
+    cv_folds: int = Field(default=3, ge=2)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_nulls_and_ids(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        copied = dict(data)
+        if "presets" in copied and copied["presets"] is None:
+            copied["presets"] = []
+        if "model_ids" in copied:
+            if copied["model_ids"] is None:
+                copied["model_ids"] = []
+            elif isinstance(copied["model_ids"], list):
+                copied["model_ids"] = [str(item) for item in copied["model_ids"]]
+        if "custom_sets" in copied:
+            if copied["custom_sets"] is None:
+                copied["custom_sets"] = {}
+            elif isinstance(copied["custom_sets"], dict):
+                copied["custom_sets"] = {
+                    str(name): [str(item) for item in members] if isinstance(members, list) else members
+                    for name, members in copied["custom_sets"].items()
+                }
+        if "methods" in copied and copied["methods"] is None:
+            copied["methods"] = []
+        return copied
+
+    @model_validator(mode="after")
+    def _validate_ensemble_rules(self) -> EnsembleConfig:
+        if self.model_ids:
+            self.model_ids = _validate_unique_member_ids(
+                self.model_ids, origin="classification.ensembles.model_ids"
+            )
+        for set_name, members in list(self.custom_sets.items()):
+            if not set_name.strip():
+                raise ValueError("classification.ensembles.custom_sets keys must be non-empty.")
+            self.custom_sets[set_name] = _validate_unique_member_ids(
+                members, origin=f"classification.ensembles.custom_sets.{set_name}"
+            )
+        # Preserve order while deduplicating presets and methods.
+        self.presets = list(dict.fromkeys(self.presets))
+        self.methods = list(dict.fromkeys(self.methods))
+        if self.enabled:
+            if not self.methods:
+                raise ValueError("classification.ensembles.methods must include at least one method when enabled.")
+            if not self.presets and not self.model_ids and not self.custom_sets:
+                raise ValueError(
+                    "classification.ensembles requires at least one preset, model_ids list, or custom_sets entry."
+                )
+        return self
+
+
 class ClassificationConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -355,6 +447,7 @@ class ClassificationConfig(BaseModel):
     cv: CVConfig = Field(default_factory=CVConfig)
     models: dict[str, ModelSpecConfig] = Field(default_factory=dict)
     vectorizers: dict[str, VectorizerSpecConfig] = Field(default_factory=dict)
+    ensembles: EnsembleConfig = Field(default_factory=EnsembleConfig)
 
     @model_validator(mode="before")
     @classmethod
@@ -364,6 +457,31 @@ class ClassificationConfig(BaseModel):
             copied["models"] = {str(k): v for k, v in copied["models"].items()}
             return copied
         return data
+
+    @model_validator(mode="after")
+    def _validate_ensemble_member_references(self) -> ClassificationConfig:
+        if not self.ensembles.enabled or not self.models:
+            return self
+        valid_model_ids = set(self.models.keys())
+        valid_slugs = {
+            f"{vec_name}_{model_id}".replace(" ", "_")
+            for vec_name in self.vectorizers
+            for model_id in self.models
+        }
+        valid_all = valid_model_ids | valid_slugs
+        named_lists: list[tuple[str, list[str]]] = []
+        if self.ensembles.model_ids:
+            named_lists.append(("classification.ensembles.model_ids", self.ensembles.model_ids))
+        for set_name, members in self.ensembles.custom_sets.items():
+            named_lists.append((f"classification.ensembles.custom_sets.{set_name}", members))
+        for origin, members in named_lists:
+            unknown = [m for m in members if m not in valid_all]
+            if unknown:
+                raise ValueError(
+                    f"Unknown model ID(s) in {origin}: {unknown}. "
+                    f"Available model IDs: {sorted(valid_model_ids)}."
+                )
+        return self
 
     @model_validator(mode="after")
     def _validate_split_and_cv_alignment(self) -> ClassificationConfig:

@@ -800,3 +800,90 @@ def build_benchmark_stage_chart(stages: list[dict[str, Any]]) -> go.Figure | Non
         }
     fig.update_layout(**layout_kwargs)
     return fig
+
+
+def build_ensemble_tournament_chart(
+    ensemble_df: pd.DataFrame,
+    *,
+    best_base_f1: float,
+    best_base_slug: str | None = None,
+) -> go.Figure | None:
+    """Bar chart of ensemble tournament Test F1 Macro vs best single base model baseline."""
+    if ensemble_df is None or ensemble_df.empty or "test_f1_macro" not in ensemble_df.columns:
+        return None
+
+    method_colors = {
+        "hard_voting": "#38bdf8",
+        "soft_voting": "#34d399",
+        "stacking": "#a855f7",
+    }
+    ordered = ensemble_df.sort_values("test_f1_macro", ascending=False).reset_index(drop=True)
+    x_labels = [
+        str(r.get("ensemble_id", f"ens_{i}")).removeprefix("ensemble_")
+        for i, r in ordered.iterrows()
+    ]
+    y_vals = [float(v) for v in ordered["test_f1_macro"].tolist()]
+
+    fig = go.Figure()
+    for method in ("hard_voting", "soft_voting", "stacking"):
+        subset_idx = [i for i, m in enumerate(ordered["method"].tolist()) if m == method]
+        if not subset_idx:
+            continue
+        fig.add_trace(
+            go.Bar(
+                name=method.replace("_", " ").title(),
+                x=[x_labels[i] for i in subset_idx],
+                y=[y_vals[i] for i in subset_idx],
+                marker_color=method_colors.get(method, _PALETTE[0]),
+                text=[f"{y_vals[i]:.4f}" for i in subset_idx],
+                textposition="outside",
+                customdata=[
+                    [
+                        str(ordered.iloc[i].get("members", "")),
+                        float(ordered.iloc[i].get("delta_vs_best_base", 0.0)),
+                    ]
+                    for i in subset_idx
+                ],
+                hovertemplate=(
+                    "<b>%{x}</b><br>"
+                    "Test F1 Macro: %{y:.4f}<br>"
+                    "Delta vs Best Base: %{customdata[1]:+.4f}<br>"
+                    "Members: %{customdata[0]}<extra></extra>"
+                ),
+            )
+        )
+
+    base_label = f"Best Base ({best_base_slug}: {best_base_f1:.4f})" if best_base_slug else f"Best Base ({best_base_f1:.4f})"
+    fig.add_trace(
+        go.Scatter(
+            x=[0.0, 1.0],
+            y=[float(best_base_f1), float(best_base_f1)],
+            xaxis="x2",
+            mode="lines",
+            name=base_label,
+            line={"color": "#f59e0b", "width": 2.4, "dash": "dash"},
+            hoverinfo="skip",
+            showlegend=True,
+        )
+    )
+
+    y_min = max(0.0, min(min(y_vals), float(best_base_f1)) - 0.08)
+    y_max = min(1.08, max(max(y_vals), float(best_base_f1)) + 0.08)
+    layout = _base_layout(title="Ensemble Tournament — Test F1 Macro vs Best Single Model", height=440)
+    layout["margin"] = {"l": 64, "r": 28, "t": 84, "b": 96}
+    fig.update_layout(
+        **layout,
+        barmode="group",
+        xaxis_title="Ensemble Contender (Selection & Method)",
+        yaxis_title="Test F1 Macro",
+        xaxis={"type": "category", "automargin": True, "tickangle": -22},
+        xaxis2={
+            "overlaying": "x",
+            "range": [0.0, 1.0],
+            "visible": False,
+            "showgrid": False,
+            "zeroline": False,
+        },
+        yaxis={"range": [y_min, y_max]},
+    )
+    return fig

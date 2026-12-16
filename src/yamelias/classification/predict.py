@@ -36,6 +36,7 @@ def _resolve_manifest_path(model_path: Path, manifest_path: str | Path | None) -
     candidates = [
         model_path.parent.parent / "manifest.json",
         model_path.parent / "manifest.json",
+        model_path.parent.parent.parent / "manifest.json",
     ]
     for candidate in candidates:
         if candidate.is_file():
@@ -149,8 +150,14 @@ def load_verified_model_bundle(
         ) from exc
 
     artifacts = manifest.get("artifacts") or {}
-    artifact_key = f"model:{m_path.stem}"
-    expected_sha = artifacts.get(artifact_key)
+    candidate_keys = (f"model:{m_path.stem}", f"ensemble:{m_path.stem}")
+    artifact_key = candidate_keys[0]
+    expected_sha: Any = None
+    for key in candidate_keys:
+        if key in artifacts:
+            artifact_key = key
+            expected_sha = artifacts.get(key)
+            break
     if not isinstance(expected_sha, str) or len(expected_sha) != 64:
         raise StepExecutionError(
             code="YAM-RUN-006",
