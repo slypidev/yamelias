@@ -36,6 +36,7 @@ BenchmarkGenerateFn = Callable[[str, VariantName, LLMBenchmarkPrompt, LLMPromptB
 
 _FENCED_PY_RE = re.compile(r"```(?:python|py)\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _FENCED_ANY_RE = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
+_UNCLOSED_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*)$", re.DOTALL | re.IGNORECASE)
 _TOKEN_RE = re.compile(r"[^\W\d_]{2,}|[0-9]+", re.UNICODE)
 
 
@@ -91,7 +92,7 @@ class PromptBenchmarkSummary:
 
 
 def extract_python_code(text: str) -> str:
-    """Extract the first Python fenced code block if present, otherwise return stripped text."""
+    """Extract the first Python fenced code block (closed or unclosed) if present, else stripped text."""
     raw = str(text or "").strip()
     if not raw:
         return ""
@@ -101,6 +102,9 @@ def extract_python_code(text: str) -> str:
     any_match = _FENCED_ANY_RE.search(raw)
     if any_match:
         return any_match.group(1).strip()
+    unclosed = _UNCLOSED_FENCE_RE.search(raw)
+    if unclosed:
+        return unclosed.group(1).strip()
     return raw
 
 
@@ -114,11 +118,16 @@ def verify_python_ast(text: str) -> tuple[bool, str | None, set[str]]:
     except SyntaxError as exc:
         msg = f"SyntaxError: {exc.msg}" + (f" (line {exc.lineno})" if exc.lineno else "")
         return False, msg, set()
+    except (ValueError, RecursionError, MemoryError) as exc:
+        return False, f"{type(exc).__name__}: {exc}", set()
 
     defined: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            defined.add(node.name)
+    try:
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defined.add(node.name)
+    except (RecursionError, MemoryError) as exc:
+        return False, f"{type(exc).__name__}: {exc}", set()
     return True, None, defined
 
 
@@ -201,13 +210,16 @@ def evaluate_prompt_response(
 
 
 def _assign_unique_prompt_ids(prompts: list[LLMBenchmarkPrompt]) -> list[tuple[str, LLMBenchmarkPrompt]]:
-    seen: dict[str, int] = {}
+    used: set[str] = set()
     out: list[tuple[str, LLMBenchmarkPrompt]] = []
     for idx, spec in enumerate(prompts, start=1):
         base_id = spec.id or f"P{idx}"
-        count = seen.get(base_id, 0)
-        seen[base_id] = count + 1
-        pid = base_id if count == 0 else f"{base_id}_{count + 1}"
+        pid = base_id
+        suffix = 2
+        while pid in used:
+            pid = f"{base_id}_{suffix}"
+            suffix += 1
+        used.add(pid)
         out.append((pid, spec))
     return out
 
@@ -221,6 +233,7 @@ def _generate_with_hf_model(
     variant: VariantName,
     torch_mod: Any,
     max_length: int = 2048,
+    reset_peak_memory: bool = True,
 ) -> dict[str, Any]:
     """Run one prompt through an already-loaded CausalLM/PeftModel with zero-extra-VRAM base toggling."""
     model_max = getattr(tokenizer, "model_max_length", None)
@@ -260,7 +273,7 @@ def _generate_with_hf_model(
     if bench_cfg.temperature > 0.0:
         gen_kwargs["temperature"] = float(bench_cfg.temperature)
 
-    if model_device.type == "cuda":
+    if reset_peak_memory and model_device.type == "cuda":
         try:
             torch_mod.cuda.reset_peak_memory_stats()
         except Exception:
@@ -313,6 +326,7 @@ def run_prompt_benchmark(
     torch_mod: Any = None,
     max_length: int = 2048,
     base_model_name: str = "",
+    reset_peak_memory: bool = True,
     generate_fn: BenchmarkGenerateFn | None = None,
 ) -> PromptBenchmarkSummary:
     """Run all configured benchmark prompts across ``variants`` (e.g. ``['base', 'tuned']``) and persist artifacts."""
@@ -360,6 +374,7 @@ def run_prompt_benchmark(
                     variant=variant,
                     torch_mod=torch_mod,
                     max_length=max_length,
+                    reset_peak_memory=reset_peak_memory,
                 )
                 out_text = gen["output"]
                 lat_ms = gen["latency_ms"]
@@ -557,7 +572,11 @@ def render_prompt_benchmark_report(
         tps = tuned_tps if tuned_tps is not None else base_tps
         cards.append({"label": "Decode Speed", "value": f"{float(tps):.1f} tok/s"})
 
-    peak_vram = m.get("tuned_peak_vram_mb") or m.get("base_peak_vram_mb")
+    peak_vram = (
+        m["tuned_peak_vram_mb"]
+        if m.get("tuned_peak_vram_mb") is not None
+        else m.get("base_peak_vram_mb")
+    )
     if peak_vram is not None:
         cards.append({"label": "Peak GPU VRAM", "value": f"{float(peak_vram):.1f} MB"})
 
@@ -727,37 +746,45 @@ def run_standalone_prompt_benchmark(
                 hint="Run on a Colab GPU runtime or omit --load-in-4bit for CPU benchmarking.",
             )
 
-        tokenizer = transformers.AutoTokenizer.from_pretrained(base_model, token=hf_token)
-        if tokenizer.pad_token is None and tokenizer.eos_token is not None:
-            tokenizer.pad_token = tokenizer.eos_token
+        try:
+            tokenizer = transformers.AutoTokenizer.from_pretrained(base_model, token=hf_token)
+            if tokenizer.pad_token is None and tokenizer.eos_token is not None:
+                tokenizer.pad_token = tokenizer.eos_token
 
-        bf16_ok = device == "cuda" and bool(
-            hasattr(torch_mod.cuda, "is_bf16_supported") and torch_mod.cuda.is_bf16_supported()
-        )
-        dtype = (
-            torch_mod.bfloat16
-            if bf16_ok
-            else (torch_mod.float16 if device == "cuda" else torch_mod.float32)
-        )
-        load_kwargs: dict[str, Any] = {"token": hf_token}
-        if load_in_4bit:
-            load_kwargs["quantization_config"] = transformers.BitsAndBytesConfig(
-                load_in_4bit=True,
-                bnb_4bit_quant_type="nf4",
-                bnb_4bit_use_double_quant=True,
-                bnb_4bit_compute_dtype=dtype,
+            bf16_ok = device == "cuda" and bool(
+                hasattr(torch_mod.cuda, "is_bf16_supported") and torch_mod.cuda.is_bf16_supported()
             )
-            load_kwargs["device_map"] = "auto"
-        else:
-            load_kwargs["torch_dtype"] = dtype
+            dtype = (
+                torch_mod.bfloat16
+                if bf16_ok
+                else (torch_mod.float16 if device == "cuda" else torch_mod.float32)
+            )
+            load_kwargs: dict[str, Any] = {"token": hf_token}
+            if load_in_4bit:
+                load_kwargs["quantization_config"] = transformers.BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                    bnb_4bit_compute_dtype=dtype,
+                )
+                load_kwargs["device_map"] = "auto"
+            else:
+                load_kwargs["torch_dtype"] = dtype
 
-        model = transformers.AutoModelForCausalLM.from_pretrained(base_model, **load_kwargs)
-        if not load_in_4bit:
-            model.to(device)
-        if has_adapter and adapter_dir is not None:
-            peft_mod = mods["peft"]
-            model = peft_mod.PeftModel.from_pretrained(model, str(adapter_dir))
-        model.eval()
+            model = transformers.AutoModelForCausalLM.from_pretrained(base_model, **load_kwargs)
+            if not load_in_4bit:
+                model.to(device)
+            if has_adapter and adapter_dir is not None:
+                peft_mod = mods["peft"]
+                model = peft_mod.PeftModel.from_pretrained(model, str(adapter_dir))
+            model.eval()
+        except Exception as exc:
+            raise StepExecutionError(
+                code="YAM-RUN-015",
+                origin="llm.benchmark.load_model",
+                cause=f"Failed to load model/adapter for prompt benchmark: {type(exc).__name__}: {exc}",
+                hint="Verify --base-model, --adapter path, GPU VRAM availability, and HF_TOKEN if gated.",
+            ) from None
 
     summary = run_prompt_benchmark(
         bench_cfg,

@@ -23,6 +23,7 @@ from yamelias.core.config import (
 )
 from yamelias.core.errors import ConfigError, DataError, StepExecutionError
 from yamelias.llm.benchmark import (
+    _assign_unique_prompt_ids,
     _generate_with_hf_model,
     evaluate_prompt_response,
     load_benchmark_prompts_file,
@@ -220,6 +221,82 @@ class TestLLMPromptBenchmarkAndSFT(unittest.TestCase):
         self.assertFalse(bad_eval["python_syntax_valid"])
         self.assertEqual(bad_eval["expected_functions_hit_rate"], 0.0)
         self.assertIn("SyntaxError", bad_eval["syntax_error"] or "")
+
+        # Regression M1: deeply nested degenerate operator output must not crash with RecursionError
+        ok_deep, err_deep, names_deep = verify_python_ast("-" * 3000 + "1")
+        self.assertFalse(ok_deep)
+        self.assertIsNotNone(err_deep)
+        self.assertEqual(names_deep, set())
+
+        # Unclosed code fence (when generation stops at max_new_tokens) still parses cleanly
+        ok_unclosed, err_unclosed, names_unclosed = verify_python_ast(
+            "```python\ndef solve(x):\n    return x * 2"
+        )
+        self.assertTrue(ok_unclosed)
+        self.assertIsNone(err_unclosed)
+        self.assertIn("solve", names_unclosed)
+
+    def test_prompt_id_disambiguation_and_cuda_peak_memory_preservation(self) -> None:
+        # Regression M3: colliding explicit and auto IDs stay strictly unique
+        paired = _assign_unique_prompt_ids(
+            [
+                LLMBenchmarkPrompt(id="a", prompt="p1"),
+                LLMBenchmarkPrompt(id="a", prompt="p2"),
+                LLMBenchmarkPrompt(id="a_2", prompt="p3"),
+                LLMBenchmarkPrompt(id="", prompt="p4"),
+                LLMBenchmarkPrompt(id="P4", prompt="p5"),
+            ]
+        )
+        ids = [pid for pid, _ in paired]
+        self.assertEqual(len(ids), len(set(ids)), f"Duplicate IDs generated: {ids}")
+
+        # Regression B1: reset_peak_memory=False preserves CUDA training peak counter
+        reset_calls: list[int] = []
+
+        class _CudaDevice:
+            type = "cuda"
+
+        class _CudaParam:
+            device = _CudaDevice()
+
+        class _CudaTorch(_FakeTorch):
+            class cuda:
+                @staticmethod
+                def reset_peak_memory_stats() -> None:
+                    reset_calls.append(1)
+
+        class _CudaPeftModel(_FakePeftModel):
+            def parameters(self):
+                return iter([_CudaParam()])
+
+        bench_cfg = LLMPromptBenchmarkConfig(
+            enabled=True,
+            prompts=[LLMBenchmarkPrompt(id="p", prompt="Write code")],
+        )
+        with mock.patch("yamelias.llm.benchmark.peak_cuda_vram_mb", return_value=4096.0):
+            _generate_with_hf_model(
+                _CudaPeftModel(),
+                _FakeWordTokenizer(),
+                user_prompt="Write code",
+                bench_cfg=bench_cfg,
+                variant="tuned",
+                torch_mod=_CudaTorch(),
+                max_length=128,
+                reset_peak_memory=False,
+            )
+            self.assertEqual(reset_calls, [])
+
+            _generate_with_hf_model(
+                _CudaPeftModel(),
+                _FakeWordTokenizer(),
+                user_prompt="Write code",
+                bench_cfg=bench_cfg,
+                variant="tuned",
+                torch_mod=_CudaTorch(),
+                max_length=128,
+                reset_peak_memory=True,
+            )
+            self.assertEqual(reset_calls, [1])
 
     def test_truncate_instruction_prompt_preserves_response_boundary(self) -> None:
         tok = _FakeWordTokenizer()
@@ -463,6 +540,21 @@ class TestLLMPromptBenchmarkAndSFT(unittest.TestCase):
                 ],
             )
             self.assertNotEqual(bad_toks.exit_code, 0)
+
+            bad_len = runner.invoke(
+                cli,
+                [
+                    "llm",
+                    "benchmark",
+                    "--base-model",
+                    "Qwen/Qwen3.5-4B",
+                    "--prompt",
+                    "Hello",
+                    "--max-length",
+                    "32",
+                ],
+            )
+            self.assertNotEqual(bad_len.exit_code, 0)
 
 
 if __name__ == "__main__":

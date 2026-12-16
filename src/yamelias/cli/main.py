@@ -316,6 +316,7 @@ def llm_group() -> None:
 )
 @click.option("--hf-token-env", default=None, help="Environment variable name holding a HuggingFace token (e.g. HF_TOKEN).")
 @click.option("--max-new-tokens", default=None, type=int, help="Override max_new_tokens for generation.")
+@click.option("--max-length", default=2048, show_default=True, type=int, help="Total context + generation token budget.")
 @click.option("--output-dir", default="llm_prompt_benchmark", show_default=True, type=click.Path(exists=False))
 @click.option("--json", "as_json", is_flag=True, help="Print summary metrics as JSON.")
 def llm_benchmark_cmd(
@@ -327,6 +328,7 @@ def llm_benchmark_cmd(
     device: str,
     hf_token_env: str | None,
     max_new_tokens: int | None,
+    max_length: int,
     output_dir: str,
     as_json: bool,
 ) -> None:
@@ -351,6 +353,9 @@ def llm_benchmark_cmd(
                 enabled=True,
                 prompts=[LLMBenchmarkPrompt(prompt=p) for p in inline_prompts],
             )
+        if max_length < 64:
+            click.echo("--max-length must be >= 64.", err=True)
+            sys.exit(1)
         if max_new_tokens is not None:
             if not (16 <= max_new_tokens <= 4096):
                 click.echo("--max-new-tokens must be between 16 and 4096.", err=True)
@@ -365,6 +370,7 @@ def llm_benchmark_cmd(
             load_in_4bit=load_in_4bit,
             requested_device=device,  # type: ignore[arg-type]
             hf_token_env=hf_token_env,
+            max_length=max_length,
         )
     except YameliasError as exc:
         click.echo(str(exc), err=True)

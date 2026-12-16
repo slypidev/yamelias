@@ -78,7 +78,8 @@ def truncate_instruction_prompt(
     """Truncate ONLY the user prompt body so ``### Response:\\n`` is never lost."""
     empty_prompt = format_instruction_prompt("", system_prompt=system_prompt)
     template_tokens = len(tokenizer.encode(empty_prompt, add_special_tokens=True))
-    body_budget = max(1, int(max_length) - template_tokens - max(0, int(reserve_tokens)))
+    # Leave a small BPE boundary safety margin so merged tokens never clip the trailing newline.
+    body_budget = max(1, int(max_length) - template_tokens - max(0, int(reserve_tokens)) - 4)
     body_ids = tokenizer.encode(str(user_prompt or "").strip(), add_special_tokens=False)
     if len(body_ids) <= body_budget:
         return str(user_prompt or "").strip()

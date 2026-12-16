@@ -540,6 +540,9 @@ def _run_hf_causal_backend(
         model.save_pretrained(adapter_dir)
         tokenizer.save_pretrained(adapter_dir)
 
+    # Capture peak training/eval VRAM BEFORE prompt benchmark (and never reset CUDA peak stats).
+    stage_peak_vram = peak_cuda_vram_mb() if device == "cuda" else None
+
     prompt_bench_summary: PromptBenchmarkSummary | None = None
     if config.prompt_benchmark.enabled:
         bench_variants: list[VariantName] = (
@@ -554,7 +557,15 @@ def _run_hf_causal_backend(
             torch_mod=torch,
             max_length=config.max_length,
             base_model_name=config.base_model,
+            reset_peak_memory=False,
         )
+        post_bench_vram = peak_cuda_vram_mb() if device == "cuda" else None
+        if post_bench_vram is not None:
+            stage_peak_vram = (
+                max(stage_peak_vram, post_bench_vram)
+                if stage_peak_vram is not None
+                else post_bench_vram
+            )
 
     return {
         "y_train_pred": y_train_pred,
@@ -571,7 +582,7 @@ def _run_hf_causal_backend(
         "trainable_params": trainable_params,
         "total_params": total_params,
         "trainable_pct": trainable_pct,
-        "peak_vram_mb": peak_cuda_vram_mb() if device == "cuda" else None,
+        "peak_vram_mb": stage_peak_vram,
         "prompt_benchmark": prompt_bench_summary,
     }
 
@@ -802,6 +813,9 @@ def _run_hf_instruction_sft_backend(
         model.save_pretrained(adapter_dir)
         tokenizer.save_pretrained(adapter_dir)
 
+    # Capture peak training/eval VRAM BEFORE prompt benchmark (and never reset CUDA peak stats).
+    stage_peak_vram = peak_cuda_vram_mb() if device == "cuda" else None
+
     prompt_bench_summary: PromptBenchmarkSummary | None = None
     if config.prompt_benchmark.enabled:
         bench_variants: list[VariantName] = (
@@ -816,7 +830,15 @@ def _run_hf_instruction_sft_backend(
             torch_mod=torch,
             max_length=config.max_length,
             base_model_name=config.base_model,
+            reset_peak_memory=False,
         )
+        post_bench_vram = peak_cuda_vram_mb() if device == "cuda" else None
+        if post_bench_vram is not None:
+            stage_peak_vram = (
+                max(stage_peak_vram, post_bench_vram)
+                if stage_peak_vram is not None
+                else post_bench_vram
+            )
 
     return {
         "eval_loss": mean_eval_loss,
@@ -828,7 +850,7 @@ def _run_hf_instruction_sft_backend(
         "trainable_params": trainable_params,
         "total_params": total_params,
         "trainable_pct": trainable_pct,
-        "peak_vram_mb": peak_cuda_vram_mb() if device == "cuda" else None,
+        "peak_vram_mb": stage_peak_vram,
         "prompt_benchmark": prompt_bench_summary,
     }
 
