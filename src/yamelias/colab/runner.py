@@ -15,7 +15,7 @@ from yamelias.core.errors import StepExecutionError
 from yamelias.core.manifest import sha256_file
 from yamelias.core.storage import StorageAdapter
 
-StageName = Literal["preprocessing", "topic_modeling", "classification", "llm"]
+StageName = Literal["preprocessing", "topic_modeling", "classification", "llm", "rag"]
 
 
 @dataclass(frozen=True)
@@ -66,6 +66,8 @@ def generate_colab_notebook(
     extras = list(colab_config.extras)
     if stage == "llm" and "llm" not in extras:
         extras.append("llm")
+    if stage == "rag" and "rag" not in extras:
+        extras.append("rag")
     extras_suffix = f"[{','.join(extras)}]" if extras else ""
     install_target = f".{extras_suffix}"
     drive_base = f"/content/drive/{colab_config.drive_root}" if colab_config.drive_root else None

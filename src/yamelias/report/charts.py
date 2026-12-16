@@ -942,3 +942,98 @@ def build_llm_training_curve_chart(
         hovermode="x unified",
     )
     return fig
+
+
+def build_rag_latency_breakdown_chart(eval_df: pd.DataFrame) -> go.Figure | None:
+    """Stacked bar chart showing Retrieval vs Generation latency (ms) per RAG query."""
+    if eval_df.empty or not {"query_id", "retrieval_ms", "generation_ms"}.issubset(eval_df.columns):
+        return None
+
+    q_ids = eval_df["query_id"].astype(str).tolist()
+    questions = (
+        eval_df["question"].astype(str).str.slice(0, 90).tolist()
+        if "question" in eval_df.columns
+        else q_ids
+    )
+    ret_ms = [float(v) for v in eval_df["retrieval_ms"].fillna(0.0).tolist()]
+    gen_ms = [float(v) for v in eval_df["generation_ms"].fillna(0.0).tolist()]
+
+    fig = go.Figure(
+        data=[
+            go.Bar(
+                name="Retrieval (ms)",
+                x=q_ids,
+                y=ret_ms,
+                customdata=questions,
+                marker_color=_PALETTE[0],
+                hovertemplate="<b>%{x}</b><br>%{customdata}<br>Retrieval: %{y:.2f} ms<extra></extra>",
+            ),
+            go.Bar(
+                name="Generation (ms)",
+                x=q_ids,
+                y=gen_ms,
+                customdata=questions,
+                marker_color=_PALETTE[2],
+                hovertemplate="<b>%{x}</b><br>%{customdata}<br>Generation: %{y:.2f} ms<extra></extra>",
+            ),
+        ]
+    )
+    fig.update_layout(
+        **_base_layout(title="RAG Latency Breakdown per Query (Retrieval vs Generation)", height=360),
+        barmode="stack",
+        xaxis_title="Evaluation Query",
+        yaxis_title="Latency (ms, lower is faster)",
+        xaxis={"type": "category", "automargin": True},
+    )
+    return fig
+
+
+def build_rag_retrieval_scores_chart(eval_df: pd.DataFrame) -> go.Figure | None:
+    """Grouped bar chart of Recall@K, MRR, and Groundedness across RAG evaluation queries."""
+    if eval_df.empty or "query_id" not in eval_df.columns:
+        return None
+
+    q_ids = eval_df["query_id"].astype(str).tolist()
+    questions = (
+        eval_df["question"].astype(str).str.slice(0, 90).tolist()
+        if "question" in eval_df.columns
+        else q_ids
+    )
+
+    series_specs = [
+        ("recall_at_k", "Recall@K", _PALETTE[0]),
+        ("mrr", "MRR", _PALETTE[1]),
+        ("groundedness", "Groundedness", _PALETTE[2]),
+    ]
+    traces: list[go.Bar] = []
+    for col, label, color in series_specs:
+        if col not in eval_df.columns:
+            continue
+        series = pd.to_numeric(eval_df[col], errors="coerce")
+        if series.dropna().empty:
+            continue
+        vals = [None if pd.isna(v) else float(v) for v in series.tolist()]
+        traces.append(
+            go.Bar(
+                name=label,
+                x=q_ids,
+                y=vals,
+                customdata=questions,
+                marker_color=color,
+                hovertemplate=f"<b>%{{x}}</b><br>%{{customdata}}<br>{label}: %{{y:.3f}}<extra></extra>",
+            )
+        )
+
+    if not traces:
+        return None
+
+    fig = go.Figure(data=traces)
+    fig.update_layout(
+        **_base_layout(title="RAG Quality Metrics per Query (Recall@K, MRR, Groundedness)", height=360),
+        barmode="group",
+        xaxis_title="Evaluation Query",
+        yaxis_title="Score (0.0 – 1.0, higher is better)",
+        xaxis={"type": "category", "automargin": True},
+        yaxis={"range": [0.0, 1.08]},
+    )
+    return fig

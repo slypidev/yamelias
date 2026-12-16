@@ -47,18 +47,19 @@ def expand_env_vars(value: Any, *, origin: str = "") -> Any:
 
 
 def _check_literal_passwords(raw: Any, origin: str = "") -> None:
-    """Reject literal plaintext password values in YAML configs."""
+    """Reject literal plaintext password / api_key values in YAML configs."""
     if isinstance(raw, dict):
         for key, val in raw.items():
             path = f"{origin}.{key}" if origin else str(key)
-            if str(key).lower() == "password" and isinstance(val, str):
+            key_lower = str(key).lower()
+            if key_lower in {"password", "api_key", "secret_key", "access_token"} and isinstance(val, str):
                 stripped = val.strip()
                 if stripped and not _ENV_VAR_PATTERN.fullmatch(stripped):
                     raise ConfigError(
                         code="YAM-CFG-003",
                         origin=path,
-                        cause="Literal plaintext password detected in YAML configuration.",
-                        hint="Use an environment variable placeholder such as '${YAMELIAS_DB_PASSWORD}'.",
+                        cause=f"Literal plaintext secret detected in YAML field '{key}'.",
+                        hint="Use an environment variable placeholder such as '${YAMELIAS_DB_PASSWORD}' or an *_env variable name.",
                     )
             else:
                 _check_literal_passwords(val, path)
@@ -621,8 +622,35 @@ class LLMPromptConfig(BaseModel):
     max_new_tokens: int = Field(default=16, ge=1, le=128)
 
 
+_SECRET_TOKEN_PREFIXES = (
+    "hf_",
+    "sk_",
+    "sk-",
+    "ghp_",
+    "github_pat_",
+    "AIza",
+    "xoxb-",
+    "xoxp-",
+)
+_RAG_COLLECTION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+
+
+def _validate_env_var_name(raw_value: str, *, field_path: str, example: str = "HF_TOKEN") -> str:
+    """Validate that a secret reference is an env-var identifier, never a literal token."""
+    cleaned = raw_value.strip()
+    looks_like_token = any(
+        cleaned.startswith(prefix) and len(cleaned) >= max(16, len(prefix) + 8)
+        for prefix in _SECRET_TOKEN_PREFIXES
+    )
+    if not _COLAB_IDENT_RE.fullmatch(cleaned) or looks_like_token:
+        raise ValueError(
+            f"{field_path} must be an environment variable name (e.g. '{example}'), not a literal token."
+        )
+    return cleaned
+
+
 class LLMConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     enabled: bool = False
     mode: LLMMode = "encoder_classification"
@@ -656,14 +684,11 @@ class LLMConfig(BaseModel):
         if not self.base_model.strip():
             raise ValueError("llm.base_model must be a non-empty HuggingFace model ID or local path.")
         if self.hf_token_env is not None:
-            cleaned = self.hf_token_env.strip()
-            if not _COLAB_IDENT_RE.fullmatch(cleaned) or (
-                cleaned.startswith("hf_") and len(cleaned) >= 16
-            ):
-                raise ValueError(
-                    "llm.hf_token_env must be an environment variable name (e.g. 'HF_TOKEN'), not a literal token."
-                )
-            self.hf_token_env = cleaned
+            self.hf_token_env = _validate_env_var_name(
+                self.hf_token_env,
+                field_path="llm.hf_token_env",
+                example="HF_TOKEN",
+            )
         if self.mode == "causal_qlora":
             if not self.lora.enabled:
                 raise ValueError("llm.mode='causal_qlora' requires llm.lora.enabled=True.")
@@ -674,8 +699,222 @@ class LLMConfig(BaseModel):
         return self
 
 
+RAGChunkStrategy = Literal["words", "sentences", "characters"]
+RAGEmbeddingBackend = Literal["tfidf", "sentence_transformers"]
+RAGVectorStoreBackend = Literal["numpy", "faiss", "chroma"]
+RAGRetrievalMode = Literal["dense", "lexical", "hybrid"]
+RAGGeneratorBackend = Literal["extractive", "hf_local", "openai_compatible"]
+
+
+class RAGChunkingConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    strategy: RAGChunkStrategy = "words"
+    chunk_size: int = Field(default=200, ge=10, le=8192)
+    chunk_overlap: int = Field(default=40, ge=0, le=4096)
+    min_chunk_chars: int = Field(default=20, ge=1, le=2000)
+
+    @model_validator(mode="after")
+    def _validate_overlap(self) -> RAGChunkingConfig:
+        if self.chunk_overlap >= self.chunk_size:
+            raise ValueError(
+                f"rag.chunking.chunk_overlap ({self.chunk_overlap}) must be strictly smaller "
+                f"than rag.chunking.chunk_size ({self.chunk_size})."
+            )
+        return self
+
+
+class RAGEmbeddingConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    backend: RAGEmbeddingBackend = "tfidf"
+    model_name: str = "sentence-transformers/all-MiniLM-L6-v2"
+    batch_size: int = Field(default=64, ge=1, le=1024)
+    normalize: bool = True
+    max_features: int = Field(default=20000, ge=100, le=500000)
+
+    @model_validator(mode="after")
+    def _validate_model_name(self) -> RAGEmbeddingConfig:
+        if self.backend == "sentence_transformers" and not self.model_name.strip():
+            raise ValueError("rag.embedding.model_name must be non-empty for sentence_transformers backend.")
+        return self
+
+
+class RAGVectorStoreConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    backend: RAGVectorStoreBackend = "numpy"
+    collection_name: str = "yamelias_rag"
+    persist: bool = True
+
+    @model_validator(mode="after")
+    def _validate_collection_name(self) -> RAGVectorStoreConfig:
+        cleaned = self.collection_name.strip()
+        if not _RAG_COLLECTION_RE.fullmatch(cleaned):
+            raise ValueError(
+                "rag.vector_store.collection_name must start with an alphanumeric character and "
+                "contain only letters, digits, '.', '_', or '-' (max 63 chars)."
+            )
+        self.collection_name = cleaned
+        return self
+
+
+class RAGRerankerConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    model_name: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    candidate_k: int = Field(default=20, ge=1, le=500)
+
+    @model_validator(mode="after")
+    def _validate_reranker(self) -> RAGRerankerConfig:
+        if self.enabled and not self.model_name.strip():
+            raise ValueError("rag.retrieval.reranker.model_name must be non-empty when reranker is enabled.")
+        return self
+
+
+class RAGRetrievalConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: RAGRetrievalMode = "dense"
+    top_k: int = Field(default=5, ge=1, le=100)
+    rrf_k: int = Field(default=60, ge=1, le=1000)
+    reranker: RAGRerankerConfig = Field(default_factory=RAGRerankerConfig)
+
+    @model_validator(mode="after")
+    def _validate_retrieval(self) -> RAGRetrievalConfig:
+        if self.reranker.enabled and self.reranker.candidate_k < self.top_k:
+            raise ValueError(
+                f"rag.retrieval.reranker.candidate_k ({self.reranker.candidate_k}) must be >= "
+                f"rag.retrieval.top_k ({self.top_k})."
+            )
+        return self
+
+
+class RAGGeneratorConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    backend: RAGGeneratorBackend = "extractive"
+    model_name: str = "Qwen/Qwen2.5-1.5B-Instruct"
+    api_base_url: str | None = None
+    api_key_env: str | None = None
+    hf_token_env: str | None = None
+    system_prompt: str = (
+        "Answer the question concisely using only the provided context. "
+        "Cite supporting chunks inline using [1], [2], etc."
+    )
+    max_context_chars: int = Field(default=4000, ge=200, le=100000)
+    max_new_tokens: int = Field(default=256, ge=16, le=4096)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    timeout_seconds: float = Field(default=60.0, ge=1.0, le=600.0)
+
+    @model_validator(mode="after")
+    def _validate_generator(self) -> RAGGeneratorConfig:
+        if self.api_key_env is not None:
+            self.api_key_env = _validate_env_var_name(
+                self.api_key_env,
+                field_path="rag.generator.api_key_env",
+                example="OPENAI_API_KEY",
+            )
+        if self.hf_token_env is not None:
+            self.hf_token_env = _validate_env_var_name(
+                self.hf_token_env,
+                field_path="rag.generator.hf_token_env",
+                example="HF_TOKEN",
+            )
+        if self.backend == "openai_compatible":
+            url = (self.api_base_url or "").strip()
+            if not (url.startswith("https://") or url.startswith("http://")):
+                raise ValueError(
+                    "rag.generator.api_base_url must be a valid 'https://' or 'http://' URL "
+                    "when backend='openai_compatible'."
+                )
+            self.api_base_url = url.rstrip("/")
+            if not self.model_name.strip():
+                raise ValueError("rag.generator.model_name must be non-empty for openai_compatible backend.")
+        elif self.backend == "hf_local":
+            if not self.model_name.strip():
+                raise ValueError("rag.generator.model_name must be non-empty for hf_local backend.")
+        return self
+
+
+class RAGEvalQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(min_length=1)
+    expected_doc_ids: list[str] = Field(default_factory=list)
+    expected_keywords: list[str] = Field(default_factory=list)
+    reference_answer: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_null_lists(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            copied = dict(data)
+            for key in ("expected_doc_ids", "expected_keywords"):
+                if key in copied and copied[key] is None:
+                    copied[key] = []
+            return copied
+        return data
+
+    @model_validator(mode="after")
+    def _validate_question(self) -> RAGEvalQuery:
+        cleaned = self.question.strip()
+        if not cleaned:
+            raise ValueError("rag.evaluation.queries[].question must be non-empty.")
+        self.question = cleaned
+        self.expected_doc_ids = [str(v).strip() for v in self.expected_doc_ids if str(v).strip()]
+        self.expected_keywords = [str(v).strip() for v in self.expected_keywords if str(v).strip()]
+        return self
+
+
+class RAGEvalConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    queries: list[RAGEvalQuery] = Field(default_factory=list)
+    auto_sample_queries: int = Field(default=10, ge=0, le=200)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_null_queries(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "queries" in data and data["queries"] is None:
+            copied = dict(data)
+            copied["queries"] = []
+            return copied
+        return data
+
+
+class RAGConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    enabled: bool = False
+    id_column: str | None = None
+    title_column: str | None = "title"
+    content_column: str = "content"
+    label_column: str | None = "label"
+    max_documents: int | None = Field(default=None, ge=1)
+    chunking: RAGChunkingConfig = Field(default_factory=RAGChunkingConfig)
+    embedding: RAGEmbeddingConfig = Field(default_factory=RAGEmbeddingConfig)
+    vector_store: RAGVectorStoreConfig = Field(default_factory=RAGVectorStoreConfig)
+    retrieval: RAGRetrievalConfig = Field(default_factory=RAGRetrievalConfig)
+    generator: RAGGeneratorConfig = Field(default_factory=RAGGeneratorConfig)
+    evaluation: RAGEvalConfig = Field(default_factory=RAGEvalConfig)
+
+    @model_validator(mode="after")
+    def _validate_rag_rules(self) -> RAGConfig:
+        if not self.content_column.strip():
+            raise ValueError("rag.content_column must be non-empty.")
+        if self.embedding.backend == "tfidf" and self.vector_store.backend in {"faiss", "chroma"}:
+            raise ValueError(
+                f"rag.vector_store.backend='{self.vector_store.backend}' requires dense embeddings "
+                "(rag.embedding.backend='sentence_transformers'). Use vector_store.backend='numpy' with tfidf."
+            )
+        return self
+
+
 class PipelineConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", hide_input_in_errors=True)
 
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     plugins: PluginsConfig = Field(default_factory=PluginsConfig)
@@ -685,6 +924,7 @@ class PipelineConfig(BaseModel):
     topic_modeling: TopicModelingConfig = Field(default_factory=TopicModelingConfig)
     classification: ClassificationConfig = Field(default_factory=ClassificationConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
+    rag: RAGConfig = Field(default_factory=RAGConfig)
     wordclouds: WordcloudConfig = Field(default_factory=WordcloudConfig)
     colab: ColabConfig = Field(default_factory=ColabConfig)
 
@@ -750,7 +990,7 @@ def load_and_validate_config(
     try:
         config = PipelineConfig.model_validate(expanded)
     except ValidationError as exc:
-        raise _format_pydantic_error(exc) from exc
+        raise _format_pydantic_error(exc) from None
 
     if check_files and config.preprocessing.enabled:
         for idx, ds in enumerate(config.preprocessing.datasets):

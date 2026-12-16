@@ -293,6 +293,8 @@ def merge_reports(
             report_type = "Benchmark"
         elif "LLM" in h1_text:
             report_type = "LLM fine-tuning"
+        elif "RAG" in h1_text:
+            report_type = "RAG evaluation"
         else:
             report_type = ""
         reports.append(

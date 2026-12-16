@@ -31,11 +31,12 @@ class TestLLMFineTuningPhase4(unittest.TestCase):
         cfg = LLMConfig(enabled=True, base_model="distilbert-base-uncased", hf_token_env="HF_TOKEN")
         self.assertEqual(cfg.hf_token_env, "HF_TOKEN")
 
-        # Regression B1: literal hf_... token rejected AND NEVER echoed in error message
+        # Regression B1: literal hf_... token rejected AND NEVER echoed in error message or cause
         secret_tok = "hf_aBcDeFgHiJkLmNoPqRsTuVwXyZ012345"
         with self.assertRaises(ValidationError) as v_ctx:
             LLMConfig(enabled=True, hf_token_env=secret_tok)
         self.assertNotIn(secret_tok, str(v_ctx.exception))
+        self.assertNotIn("012345", str(v_ctx.exception))
 
         with tempfile.TemporaryDirectory() as tmp:
             bad_cfg = Path(tmp) / "bad_tok.yml"
@@ -46,6 +47,8 @@ class TestLLMFineTuningPhase4(unittest.TestCase):
             with self.assertRaises(ConfigError) as c_ctx:
                 load_and_validate_config(bad_cfg)
             self.assertNotIn(secret_tok, str(c_ctx.exception))
+            self.assertNotIn("012345", str(c_ctx.exception))
+            self.assertIsNone(c_ctx.exception.__cause__)
 
         # Empty base_model rejected
         with self.assertRaises(ValidationError):

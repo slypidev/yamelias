@@ -1,4 +1,4 @@
-"""Standalone per-step CLI entry points (yamelias-preprocess, -topic, -classify, -report)."""
+"""Standalone per-step CLI entry points (yamelias-preprocess, -topic, -classify, -llm, -rag, -report)."""
 
 from __future__ import annotations
 
@@ -48,6 +48,13 @@ def classify_cli(config_path: str) -> None:
 def llm_cli(config_path: str) -> None:
     """Run ONLY the LLM fine-tuning stage for CONFIG_PATH."""
     _run_single_stage(config_path, "llm")
+
+
+@click.command("yamelias-rag")
+@click.argument("config_path", type=click.Path(exists=False))
+def rag_cli(config_path: str) -> None:
+    """Run ONLY the RAG indexing & evaluation stage for CONFIG_PATH."""
+    _run_single_stage(config_path, "rag")
 
 
 @click.group("yamelias-report")

@@ -17,7 +17,7 @@ from yamelias.core.plugins import PluginRegistry
 from yamelias.core.storage import StorageAdapter
 from yamelias.report.engine import ReportEngine
 
-StageName = Literal["preprocessing", "topic_modeling", "classification", "llm"]
+StageName = Literal["preprocessing", "topic_modeling", "classification", "llm", "rag"]
 
 
 def _execute_topic_stage(
@@ -494,6 +494,173 @@ def _execute_llm_stage(
     }
 
 
+def _execute_rag_stage(
+    corpus_df: pd.DataFrame,
+    cfg: PipelineConfig,
+    runtime: RuntimeConfig,
+    run_dir: Path,
+    *,
+    embed_fn: Any = None,
+    rerank_fn: Any = None,
+    generate_fn: Any = None,
+) -> dict[str, Any]:
+    from yamelias.rag.pipeline import run_rag_pipeline
+    from yamelias.report.charts import (
+        build_rag_latency_breakdown_chart,
+        build_rag_retrieval_scores_chart,
+    )
+
+    rag_dir = run_dir / "rag"
+    rag_dir.mkdir(parents=True, exist_ok=True)
+    rag_result = run_rag_pipeline(
+        corpus_df.copy(),
+        cfg.rag,
+        runtime,
+        output_dir=rag_dir,
+        embed_fn=embed_fn,
+        rerank_fn=rerank_fn,
+        generate_fn=generate_fn,
+    )
+    artifacts = {f"rag:{k}": v["sha256"] for k, v in rag_result.artifacts.items()}
+    m = rag_result.metrics
+
+    rep = ReportEngine(title="RAG Evaluation Report", output_dir=rag_dir)
+    rep.add_label("RAG Evaluation", hide_label_badge=True)
+    rep.add_section(
+        "RAG Evaluation",
+        "Index & Retrieval Overview",
+        description=(
+            f"Embedder: {m['embedding_backend']} ({m['embedding_model']}) · "
+            f"Store: {m['vector_store_backend']} · Retrieval: {m['retrieval_mode']} (top_k={m['top_k']}) · "
+            f"Generator: {m['generator_backend']}"
+        ),
+    )
+
+    recall_display = f"{float(m['mean_recall_at_k']):.3f}" if m.get("mean_recall_at_k") is not None else "n/a"
+    mrr_display = f"{float(m['mean_mrr']):.3f}" if m.get("mean_mrr") is not None else "n/a"
+    grounded_display = (
+        f"{float(m['mean_groundedness']):.3f}" if m.get("mean_groundedness") is not None else "n/a"
+    )
+    ret_ms_display = (
+        f"{float(m['mean_retrieval_ms']):.2f} ms" if m.get("mean_retrieval_ms") is not None else "n/a"
+    )
+    gen_ms_display = (
+        f"{float(m['mean_generation_ms']):.2f} ms" if m.get("mean_generation_ms") is not None else "n/a"
+    )
+
+    kpi_cards: list[dict[str, Any]] = [
+        {
+            "label": "Indexed Chunks",
+            "value": f"{int(m['total_chunks']):,}",
+            "delta": f"{int(m['indexed_documents']):,} docs · {float(m['chunks_per_sec']):,.1f} chunks/s",
+        },
+        {
+            "label": "Mean Recall@K",
+            "value": recall_display,
+            "delta": f"MRR: {mrr_display}",
+            "tone": "pos" if (m.get("mean_recall_at_k") or 0.0) >= 0.7 else "neutral",
+        },
+        {
+            "label": "Groundedness",
+            "value": grounded_display,
+            "delta": f"{int(m['evaluated_queries'])} queries ({m['eval_source']})",
+            "tone": "pos" if (m.get("mean_groundedness") or 0.0) >= 0.7 else "neutral",
+        },
+        {
+            "label": "Mean Latency",
+            "value": f"{ret_ms_display} / {gen_ms_display}",
+            "delta": "Retrieval / Generation",
+        },
+    ]
+    if m.get("mean_decode_tokens_per_sec") is not None:
+        kpi_cards.append(
+            {
+                "label": "Decode Throughput",
+                "value": f"{float(m['mean_decode_tokens_per_sec']):,.1f} tok/s",
+                "delta": str(m["generator_model"]),
+            }
+        )
+    rep.add_metrics("RAG Evaluation", "Index & Retrieval Overview", kpi_cards)
+
+    if rag_result.eval_source == "auto_self_retrieval":
+        rep.add_text(
+            "RAG Evaluation",
+            "Index & Retrieval Overview",
+            "Evaluation used automatic self-retrieval probes sampled from corpus titles/excerpts "
+            "(provide rag.evaluation.queries in YAML for human-curated QA evaluation).",
+        )
+    elif rag_result.eval_source == "none":
+        rep.add_text(
+            "RAG Evaluation",
+            "Index & Retrieval Overview",
+            "RAG index built successfully with evaluation disabled (0 queries evaluated).",
+        )
+
+    eval_df = rag_result.query_results_df
+    if not eval_df.empty:
+        scores_fig = build_rag_retrieval_scores_chart(eval_df)
+        if scores_fig is not None:
+            rep.add_section("RAG Evaluation", "Retrieval Quality & Groundedness")
+            rep.add_plotly(
+                "RAG Evaluation",
+                "Retrieval Quality & Groundedness",
+                scores_fig,
+                title="Per-query Recall@K, MRR, and Groundedness",
+            )
+
+        latency_fig = build_rag_latency_breakdown_chart(eval_df)
+        if latency_fig is not None:
+            rep.add_section("RAG Evaluation", "Latency Breakdown")
+            rep.add_plotly(
+                "RAG Evaluation",
+                "Latency Breakdown",
+                latency_fig,
+                title="Retrieval vs Generation latency per query",
+            )
+
+        rep.add_label("Query Diagnostics", hide_label_badge=True)
+        rep.add_section("Query Diagnostics", "Per-Query Results & Generated Answers")
+        display_cols = [
+            c
+            for c in [
+                "query_id",
+                "question",
+                "top_doc_id",
+                "top_score",
+                "recall_at_k",
+                "mrr",
+                "groundedness",
+                "retrieval_ms",
+                "generation_ms",
+                "answer",
+            ]
+            if c in eval_df.columns
+        ]
+        rep.add_df_as_table(
+            "Query Diagnostics",
+            "Per-Query Results & Generated Answers",
+            eval_df[display_cols],
+            max_rows=100,
+        )
+
+    rep.add_section("RAG Evaluation", "Full Metrics & Chunking Summary", collapsed=True)
+    rep.add_table(
+        "RAG Evaluation",
+        "Full Metrics & Chunking Summary",
+        columns=["metric", "value"],
+        rows=[{"metric": k, "value": str(v)} for k, v in m.items()],
+    )
+
+    html_p, _ = rep.render()
+    return {
+        "report": str(html_p),
+        "artifacts": artifacts,
+        "index_dir": str(rag_result.index_dir) if rag_result.index_dir else None,
+        "metrics": m,
+        "hardware_stats": rag_result.hardware_stats,
+    }
+
+
 def run_pipeline(
     config_path: str | Path,
     *,
@@ -503,6 +670,9 @@ def run_pipeline(
     plugin_registry: PluginRegistry | None = None,
     benchmark: bool | None = None,
     llm_backend_fn: Any = None,
+    rag_embed_fn: Any = None,
+    rag_rerank_fn: Any = None,
+    rag_generate_fn: Any = None,
 ) -> dict[str, Any]:
     """Validate and execute enabled stages (or a single ``only_stage``) in ``config_path``."""
     cfg = load_and_validate_config(
@@ -522,6 +692,7 @@ def run_pipeline(
     run_topic = cfg.topic_modeling.enabled if only_stage is None else (only_stage == "topic_modeling")
     run_cls = cfg.classification.enabled if only_stage is None else (only_stage == "classification")
     run_llm = cfg.llm.enabled if only_stage is None else (only_stage == "llm")
+    run_rag = cfg.rag.enabled if only_stage is None else (only_stage == "rag")
 
     summary: dict[str, Any] = {
         "run_id": run_id,
@@ -715,7 +886,7 @@ def run_pipeline(
             html_p, _ = rep.render()
             summary["reports"].append(str(html_p))
 
-    if (run_topic or run_cls or run_llm or cfg.wordclouds.enabled) and corpus_df is None:
+    if (run_topic or run_cls or run_llm or run_rag or cfg.wordclouds.enabled) and corpus_df is None:
         corpus_df = storage.read()
         summary["corpus_rows"] = len(corpus_df)
 
@@ -840,6 +1011,38 @@ def run_pipeline(
         if llm_out.get("adapter_dir"):
             summary["llm_adapter_dir"] = llm_out["adapter_dir"]
         summary["llm_metrics"] = llm_out["metrics"]
+
+    # Stage 5: Optional RAG Indexing, Retrieval & Evaluation
+    if run_rag and corpus_df is not None:
+        if tracker is not None:
+            r_col = cfg.rag.content_column
+            toks = count_corpus_tokens(corpus_df[r_col].tolist()) if r_col in corpus_df.columns else 0
+            with tracker.track("rag", docs=len(corpus_df), corpus_tokens=toks) as bench_rec:
+                rag_out = _execute_rag_stage(
+                    corpus_df,
+                    cfg,
+                    cfg.runtime,
+                    run_dir,
+                    embed_fn=rag_embed_fn,
+                    rerank_fn=rag_rerank_fn,
+                    generate_fn=rag_generate_fn,
+                )
+                bench_rec.extra.update(rag_out.get("hardware_stats", {}))
+        else:
+            rag_out = _execute_rag_stage(
+                corpus_df,
+                cfg,
+                cfg.runtime,
+                run_dir,
+                embed_fn=rag_embed_fn,
+                rerank_fn=rag_rerank_fn,
+                generate_fn=rag_generate_fn,
+            )
+        summary["reports"].append(rag_out["report"])
+        artifacts_map.update(rag_out["artifacts"])
+        if rag_out.get("index_dir"):
+            summary["rag_index_dir"] = rag_out["index_dir"]
+        summary["rag_metrics"] = rag_out["metrics"]
 
     if tracker is not None:
         bench_dir = run_dir / "benchmark"

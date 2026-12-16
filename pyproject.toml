@@ -67,6 +67,10 @@ llm = [
     "torch>=2.4",
     "transformers>=4.46",
 ]
+rag = [
+    "faiss-cpu>=1.8",
+    "sentence-transformers>=3.0",
+]
 colab = [
     "google-colab-cli>=0.1; sys_platform != 'win32'",
 ]
@@ -84,6 +88,7 @@ yamelias-preprocess = "yamelias.cli.steps:preprocess_cli"
 yamelias-topic = "yamelias.cli.steps:topic_cli"
 yamelias-classify = "yamelias.cli.steps:classify_cli"
 yamelias-llm = "yamelias.cli.steps:llm_cli"
+yamelias-rag = "yamelias.cli.steps:rag_cli"
 yamelias-report = "yamelias.cli.steps:report_cli"
 
 [tool.setuptools.packages.find]

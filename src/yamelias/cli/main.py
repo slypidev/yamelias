@@ -33,6 +33,7 @@ def validate_cmd(config_path: str, check_files: bool) -> None:
             ("topic_modeling", cfg.topic_modeling.enabled),
             ("classification", cfg.classification.enabled),
             ("llm", cfg.llm.enabled),
+            ("rag", cfg.rag.enabled),
         )
         if flag
     ]
@@ -47,7 +48,7 @@ def validate_cmd(config_path: str, check_files: bool) -> None:
 @click.option(
     "--only",
     "only_stage",
-    type=click.Choice(["preprocessing", "topic_modeling", "classification", "llm"]),
+    type=click.Choice(["preprocessing", "topic_modeling", "classification", "llm", "rag"]),
     default=None,
     help="Run only a single pipeline stage.",
 )
@@ -209,7 +210,7 @@ def colab_group() -> None:
 @click.argument("config_path", type=click.Path(exists=False))
 @click.option(
     "--stage",
-    type=click.Choice(["preprocessing", "topic_modeling", "classification", "llm"]),
+    type=click.Choice(["preprocessing", "topic_modeling", "classification", "llm", "rag"]),
     required=True,
     help="Pipeline stage to pack for Colab execution.",
 )
@@ -228,6 +229,71 @@ def colab_pack_cmd(config_path: str, stage: str, output_dir: str) -> None:
         f"Packed Colab bundle for '{bundle.stage}' at {bundle.bundle_dir} "
         f"(notebook: {bundle.notebook_path.name}). Open/run it via colab-mcp or Google Colab UI."
     )
+
+
+@cli.group("rag")
+def rag_group() -> None:
+    """Query a persisted yamelias RAG vector index from disk."""
+
+
+@rag_group.command("query")
+@click.option("--index", "index_dir", required=True, type=click.Path(exists=False), help="Path to persisted rag/index directory.")
+@click.option("--question", required=True, help="Question to retrieve context and answer for.")
+@click.option("--top-k", default=5, show_default=True, type=int, help="Number of chunks to retrieve.")
+@click.option(
+    "--mode",
+    "retrieval_mode",
+    default="dense",
+    show_default=True,
+    type=click.Choice(["dense", "lexical", "hybrid"]),
+    help="Retrieval strategy.",
+)
+@click.option(
+    "--device",
+    default="auto",
+    show_default=True,
+    type=click.Choice(["auto", "cpu", "cuda"]),
+    help="Compute device for dense embeddings/reranking.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Output structured JSON.")
+def rag_query_cmd(
+    index_dir: str,
+    question: str,
+    top_k: int,
+    retrieval_mode: str,
+    device: str,
+    as_json: bool,
+) -> None:
+    """Query a persisted local RAG vector index."""
+    import json
+
+    from yamelias.rag.pipeline import query_rag_index
+
+    if top_k < 1:
+        click.echo("--top-k must be >= 1.", err=True)
+        sys.exit(1)
+    try:
+        res = query_rag_index(
+            index_dir,
+            question,
+            top_k=top_k,
+            retrieval_mode=retrieval_mode,  # type: ignore[arg-type]
+            requested_device=device,  # type: ignore[arg-type]
+        )
+    except YameliasError as exc:
+        click.echo(str(exc), err=True)
+        sys.exit(1)
+
+    if as_json:
+        click.echo(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        click.echo(f"Answer: {res.answer}")
+        click.echo(
+            f"Citations: {res.citations} | Groundedness: {res.groundedness:.3f} | "
+            f"Retrieval: {res.retrieval_ms:.2f} ms | Generation: {res.generation_ms:.2f} ms"
+        )
+        for ch in res.retrieved_chunks:
+            click.echo(f"  [{ch['rank']}] {ch['chunk_id']} (score={ch['score']:.4f}): {ch['text'][:120]}")
 
 
 @cli.command("benchmark")
