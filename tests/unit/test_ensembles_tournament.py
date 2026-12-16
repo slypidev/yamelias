@@ -85,6 +85,47 @@ class TestEnsemblesAndTournamentPhase3(unittest.TestCase):
                 ensembles=EnsembleConfig(enabled=True, presets=[], model_ids=["lr", "does_not_exist"]),
             )
 
+        # Regression B1: colliding sanitized custom_sets keys rejected before run
+        with self.assertRaises(ValidationError):
+            EnsembleConfig(
+                enabled=True,
+                presets=[],
+                custom_sets={"my mix": ["lr", "mnb"], "my_mix": ["svc", "rf"]},
+            )
+        with self.assertRaises(ValidationError):
+            EnsembleConfig(
+                enabled=True,
+                presets=[],
+                custom_sets={"!!!": ["lr", "mnb"], "???": ["svc", "rf"]},
+            )
+
+        # Regression B2: incompatible_models excluded from valid ensemble references
+        with self.assertRaises(ValidationError):
+            ClassificationConfig(
+                enabled=True,
+                models={
+                    "lr": ModelSpecConfig(name="LR", **{"class": "LogisticRegression"}),
+                    "mnb": ModelSpecConfig(name="MNB", **{"class": "MultinomialNB"}),
+                },
+                vectorizers={
+                    "TfidfVectorizer": VectorizerSpecConfig(incompatible_models=["mnb"]),
+                },
+                ensembles=EnsembleConfig(enabled=True, presets=[], model_ids=["lr", "mnb"]),
+            )
+        with self.assertRaises(ValidationError):
+            ClassificationConfig(
+                enabled=True,
+                models={
+                    "lr": ModelSpecConfig(name="LR", **{"class": "LogisticRegression"}),
+                    "mnb": ModelSpecConfig(name="MNB", **{"class": "MultinomialNB"}),
+                },
+                vectorizers={
+                    "TfidfVectorizer": VectorizerSpecConfig(incompatible_models=["mnb"]),
+                    "CountVectorizer": VectorizerSpecConfig(),
+                },
+                ensembles=EnsembleConfig(enabled=True, presets=[], model_ids=["lr", "TfidfVectorizer_mnb"]),
+            )
+
     def test_presets_rank_strictly_by_cv_score_deduplicate_families_and_merge_identical_sets(self):
         # Deliberately invert test_f1 vs cv_best_score to prove ZERO test-set leakage in selection!
         cands = [
@@ -130,6 +171,31 @@ class TestEnsemblesAndTournamentPhase3(unittest.TestCase):
         with self.assertRaises(ConfigError) as ctx:
             resolve_ensemble_sets(cands, bad_custom)
         self.assertEqual(ctx.exception.code, "YAM-CFG-011")
+
+        # Regression Nit 1: order-independent resolution for short ID + explicit alternate slug
+        order_a = EnsembleConfig(enabled=True, presets=[], custom_sets={"mix": ["m1", "Count_m1"]})
+        order_b = EnsembleConfig(enabled=True, presets=[], custom_sets={"mix": ["Count_m1", "m1"]})
+        sel_a, _ = resolve_ensemble_sets(cands, order_a)
+        sel_b, _ = resolve_ensemble_sets(cands, order_b)
+        self.assertEqual({m.slug for m in sel_a[0].members}, {"Tfidf_m1", "Count_m1"})
+        self.assertEqual({m.slug for m in sel_b[0].members}, {"Tfidf_m1", "Count_m1"})
+
+        # Runtime backstop B1: direct mutated custom_sets collision raises ConfigError YAM-CFG-011
+        mutated = EnsembleConfig.model_construct(
+            enabled=True,
+            k=2,
+            presets=[],
+            model_ids=[],
+            custom_sets={"my mix": ["m1", "m2"], "my_mix": ["m3", "m4"]},
+            methods=["hard_voting"],
+            deduplicate_by_model_id=True,
+            calibrate_for_soft_voting=True,
+            stacking_final_estimator="logistic_regression",
+            cv_folds=2,
+        )
+        with self.assertRaises(ConfigError) as ctx_col:
+            resolve_ensemble_sets(cands, mutated)
+        self.assertEqual(ctx_col.exception.code, "YAM-CFG-011")
 
     def test_soft_voting_respects_calibrate_flag_for_non_probabilistic_models(self):
         rows = []
@@ -301,7 +367,19 @@ class TestEnsemblesAndTournamentPhase3(unittest.TestCase):
             self.assertIn("Tournament Champion", cls_html)
             self.assertIn("Tournament Leaderboard", cls_html)
 
-            # Verified predict auto-discovers manifest 3 levels up & classifies using Champion Ensemble
+            # Verified predict auto-discovers manifest 3 levels up & classifies using hard_voting and champion
+            hard_row = ens_df[ens_df["method"] == "hard_voting"].iloc[0]
+            hard_path = Path(out["model_paths"][str(hard_row["ensemble_id"])])
+            hard_preds = predict_texts(
+                [
+                    "hospital peer reviewed vaccine medical study evidence",
+                    "secret miracle scam rumor fake conspiracy potion",
+                ],
+                model_path=hard_path,
+            )
+            self.assertEqual(hard_preds["predicted_label"].tolist(), ["real", "fake"])
+            self.assertTrue(hard_preds["confidence"].isna().all())
+
             champ_slug = str(ens_df.iloc[0]["ensemble_id"])
             champ_path = Path(out["model_paths"][champ_slug])
             self.assertTrue(champ_path.is_file())

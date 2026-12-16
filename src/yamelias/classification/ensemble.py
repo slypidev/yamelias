@@ -19,13 +19,12 @@ from sklearn.linear_model import LogisticRegression, RidgeClassifier
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_score, recall_score
 from sklearn.model_selection import cross_val_score
 
-from yamelias.core.config import EnsembleConfig, RuntimeConfig
+from yamelias.core.config import EnsembleConfig, RuntimeConfig, sanitize_ensemble_slug
 from yamelias.core.errors import ConfigError
 from yamelias.core.manifest import sha256_file
 from yamelias.core.splitting import SplitBundle
 
 _LOGGER = logging.getLogger(__name__)
-_SAFE_SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 
 
 @dataclass
@@ -59,8 +58,7 @@ class EnsembleTournamentResult:
 
 
 def _sanitize_slug(raw: str) -> str:
-    cleaned = _SAFE_SLUG_RE.sub("_", raw.strip()).strip("_")
-    return cleaned or "ensemble"
+    return sanitize_ensemble_slug(raw)
 
 
 def _prepare_cv_pool(
@@ -128,7 +126,7 @@ def _resolve_custom_members(
 
     resolved: list[BaseCandidate] = []
     seen_slugs: set[str] = set()
-    seen_model_ids: set[str] = set()
+    seen_short_model_ids: set[str] = set()
 
     for raw_id in requested_ids:
         key = str(raw_id).strip()
@@ -151,15 +149,16 @@ def _resolve_custom_members(
                 cause=f"Duplicate resolved base estimator '{cand.slug}' from member '{key}'.",
                 hint="Remove duplicate model IDs/slugs so every ensemble member is unique.",
             )
-        if deduplicate_by_model_id and not explicit_slug and cand.model_id in seen_model_ids:
-            raise ConfigError(
-                code="YAM-CFG-011",
-                origin=origin,
-                cause=f"Duplicate model family '{cand.model_id}' resolved from '{key}'.",
-                hint="Pass distinct model_ids or explicit vectorizer_model slugs.",
-            )
+        if deduplicate_by_model_id and not explicit_slug:
+            if cand.model_id in seen_short_model_ids:
+                raise ConfigError(
+                    code="YAM-CFG-011",
+                    origin=origin,
+                    cause=f"Duplicate model family '{cand.model_id}' resolved from '{key}'.",
+                    hint="Pass distinct model_ids or explicit vectorizer_model slugs.",
+                )
+            seen_short_model_ids.add(cand.model_id)
         seen_slugs.add(cand.slug)
-        seen_model_ids.add(cand.model_id)
         resolved.append(cand)
 
     return resolved
@@ -177,6 +176,7 @@ def resolve_ensemble_sets(
     skipped: list[str] = []
     selected: list[SelectedEnsembleSet] = []
     seen_member_sets: dict[frozenset[str], SelectedEnsembleSet] = {}
+    seen_names: set[str] = set()
 
     def _register(name: str, members: list[BaseCandidate]) -> None:
         if len(members) < 2:
@@ -187,8 +187,18 @@ def resolve_ensemble_sets(
         sig = frozenset(m.slug for m in members)
         existing = seen_member_sets.get(sig)
         if existing is not None:
-            existing.aliases.append(name)
+            if name not in seen_names:
+                existing.aliases.append(name)
+                seen_names.add(name)
             return
+        if name in seen_names:
+            raise ConfigError(
+                code="YAM-CFG-011",
+                origin="classification.ensembles.custom_sets",
+                cause=f"Ensemble set name collision on normalized name '{name}'.",
+                hint="Give each custom ensemble set a distinct alphanumeric name.",
+            )
+        seen_names.add(name)
         entry = SelectedEnsembleSet(name=name, members=members)
         seen_member_sets[sig] = entry
         selected.append(entry)
@@ -367,7 +377,6 @@ def run_ensemble_tournament(
 
             ens_slug = f"ensemble_{_sanitize_slug(sel.name)}_{_sanitize_slug(method)}"
 
-            t0 = time.perf_counter()
             try:
                 cv_kwargs: dict[str, Any] = {
                     "cv": cv_splitter,
@@ -387,6 +396,7 @@ def run_ensemble_tournament(
                 _LOGGER.warning("Ensemble CV scoring failed for '%s': %s", ens_slug, exc)
                 cv_mean = float("nan")
 
+            t0 = time.perf_counter()
             try:
                 ens_estimator.fit(split.x_train, split.y_train)
             except Exception as exc:

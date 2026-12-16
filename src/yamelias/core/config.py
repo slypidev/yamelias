@@ -343,6 +343,14 @@ EnsembleMethod = Literal["hard_voting", "soft_voting", "stacking"]
 StackingMetaLearner = Literal["logistic_regression", "ridge", "random_forest"]
 
 
+_SAFE_ENSEMBLE_SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+
+
+def sanitize_ensemble_slug(raw: str) -> str:
+    cleaned = _SAFE_ENSEMBLE_SLUG_RE.sub("_", raw.strip()).strip("_")
+    return cleaned or "ensemble"
+
+
 def _validate_unique_member_ids(ids: list[Any], *, origin: str) -> list[str]:
     cleaned = [str(item).strip() for item in ids]
     if any(not item for item in cleaned):
@@ -411,9 +419,17 @@ class EnsembleConfig(BaseModel):
             self.model_ids = _validate_unique_member_ids(
                 self.model_ids, origin="classification.ensembles.model_ids"
             )
+        seen_set_slugs: dict[str, str] = {}
         for set_name, members in list(self.custom_sets.items()):
             if not set_name.strip():
                 raise ValueError("classification.ensembles.custom_sets keys must be non-empty.")
+            slug = sanitize_ensemble_slug(set_name)
+            if slug in seen_set_slugs:
+                raise ValueError(
+                    f"Duplicate sanitized name in classification.ensembles.custom_sets: "
+                    f"'{set_name}' collides with '{seen_set_slugs[slug]}' (both normalize to '{slug}')."
+                )
+            seen_set_slugs[slug] = set_name
             self.custom_sets[set_name] = _validate_unique_member_ids(
                 members, origin=f"classification.ensembles.custom_sets.{set_name}"
             )
@@ -462,12 +478,20 @@ class ClassificationConfig(BaseModel):
     def _validate_ensemble_member_references(self) -> ClassificationConfig:
         if not self.ensembles.enabled or not self.models:
             return self
-        valid_model_ids = set(self.models.keys())
-        valid_slugs = {
-            f"{vec_name}_{model_id}".replace(" ", "_")
-            for vec_name in self.vectorizers
-            for model_id in self.models
-        }
+        if self.vectorizers:
+            valid_slugs: set[str] = set()
+            valid_model_ids: set[str] = set()
+            for vec_name, vec_cfg in self.vectorizers.items():
+                incompat = set(vec_cfg.incompatible_models)
+                for model_id in self.models:
+                    if model_id in incompat:
+                        continue
+                    valid_model_ids.add(model_id)
+                    valid_slugs.add(f"{vec_name}_{model_id}".replace(" ", "_"))
+        else:
+            valid_model_ids = set(self.models.keys())
+            valid_slugs = set()
+
         valid_all = valid_model_ids | valid_slugs
         named_lists: list[tuple[str, list[str]]] = []
         if self.ensembles.model_ids:
@@ -478,8 +502,8 @@ class ClassificationConfig(BaseModel):
             unknown = [m for m in members if m not in valid_all]
             if unknown:
                 raise ValueError(
-                    f"Unknown model ID(s) in {origin}: {unknown}. "
-                    f"Available model IDs: {sorted(valid_model_ids)}."
+                    f"Unknown or incompatible model ID(s) in {origin}: {unknown}. "
+                    f"Compatible model IDs: {sorted(valid_model_ids)}; slugs: {sorted(valid_slugs)}."
                 )
         return self
 

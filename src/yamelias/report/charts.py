@@ -823,6 +823,11 @@ def build_ensemble_tournament_chart(
         for i, r in ordered.iterrows()
     ]
     y_vals = [float(v) for v in ordered["test_f1_macro"].tolist()]
+    deltas = (
+        pd.to_numeric(ordered["delta_vs_best_base"], errors="coerce").fillna(0.0).tolist()
+        if "delta_vs_best_base" in ordered.columns
+        else [0.0] * len(ordered)
+    )
 
     fig = go.Figure()
     for method in ("hard_voting", "soft_voting", "stacking"):
@@ -840,7 +845,7 @@ def build_ensemble_tournament_chart(
                 customdata=[
                     [
                         str(ordered.iloc[i].get("members", "")),
-                        float(ordered.iloc[i].get("delta_vs_best_base", 0.0)),
+                        float(deltas[i]),
                     ]
                     for i in subset_idx
                 ],
