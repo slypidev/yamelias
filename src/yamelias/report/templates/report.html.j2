@@ -6,145 +6,254 @@
   <title>{{ report_title | default("yamelias Report") }}</title>
   <style>
     :root {
-      --bg: #f6f7f5;
+      --bg: #f4f6f5;
       --surface: #ffffff;
-      --surface-alt: #f0f3f1;
-      --border: #dfe4e0;
-      --text: #161b18;
-      --muted: #5c6861;
-      --accent: #1f6f50;
-      --accent-soft: #e6f4ee;
-      --accent-text: #15533b;
-      --header-bg: #11221b;
-      --header-fg: #f3f6f4;
+      --surface-alt: #edf2ef;
+      --surface-hover: #e5ece8;
+      --border: #d6dfd9;
+      --border-subtle: #e5ece8;
+      --text: #121816;
+      --muted: #4c5b54;
+      --accent: #166547;
+      --accent-soft: #e2f2eb;
+      --accent-text: #0f4d35;
+      --header-bg: #10211a;
+      --header-fg: #f3f7f5;
+      --header-muted: #b6c9c0;
       --positive: #15803d;
       --negative: #b91c1c;
-      --shadow: 0 1px 3px rgba(16, 24, 20, 0.06);
       --radius: 10px;
-      --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --radius-sm: 7px;
+      --shadow-sm: 0 1px 2px rgba(16, 24, 20, 0.05);
+      --font-sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --text-heading: 1.05rem;
+      --text-body: 0.9rem;
+      --text-sm: 0.8125rem;
+      --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
     }
 
     [data-theme="dark"] {
-      --bg: #0f1412;
-      --surface: #171e1b;
-      --surface-alt: #1f2824;
-      --border: #2a3630;
-      --text: #edf2ef;
-      --muted: #98a89f;
+      --bg: #0b100e;
+      --surface: #131b18;
+      --surface-alt: #1a2420;
+      --surface-hover: #212e29;
+      --border: #26342e;
+      --border-subtle: #1e2a25;
+      --text: #eef3f0;
+      --muted: #98aa9f;
       --accent: #34d399;
       --accent-soft: rgba(52, 211, 153, 0.14);
       --accent-text: #6ee7b7;
-      --header-bg: #0b100e;
-      --header-fg: #edf2ef;
+      --header-bg: #090e0c;
+      --header-fg: #eef3f0;
+      --header-muted: #8ea398;
       --positive: #4ade80;
       --negative: #f87171;
-      --shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+      --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.35);
     }
 
     *, *::before, *::after { box-sizing: border-box; }
+    html {
+      font-size: 16px;
+      background: var(--bg);
+      -webkit-font-smoothing: antialiased;
+    }
     body {
       margin: 0;
       font-family: var(--font-sans);
       background: var(--bg);
       color: var(--text);
-      font-size: 14.5px;
+      font-size: var(--text-body);
       line-height: 1.55;
-      min-height: 100vh;
     }
 
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    /* Compact sticky masthead */
     .report-header {
+      position: sticky;
+      top: 0;
+      z-index: 30;
       background: var(--header-bg);
       color: var(--header-fg);
-      padding: 1.5rem 2rem;
-      border-bottom: 3px solid var(--accent);
+      padding: 0.85rem 1.5rem;
+      border-bottom: 2px solid var(--accent);
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 1rem;
+      gap: 0.75rem 1rem;
+    }
+    .header-brand {
+      display: flex;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 0.35rem 0.85rem;
+      min-width: 0;
     }
     .header-brand h1 {
       margin: 0;
-      font-size: 1.65rem;
+      font-size: 1.25rem;
       font-weight: 700;
-      letter-spacing: -0.02em;
+      letter-spacing: -0.025em;
+      line-height: 1.25;
+      color: var(--header-fg);
     }
     .header-brand .meta {
-      margin: 0.25rem 0 0 0;
+      margin: 0;
       font-family: var(--font-mono);
-      font-size: 0.78rem;
-      opacity: 0.78;
+      font-size: var(--text-sm);
+      color: var(--header-muted);
+      font-variant-numeric: tabular-nums;
     }
     .header-actions {
       display: flex;
       align-items: center;
-      gap: 0.6rem;
+      gap: 0.5rem;
+      flex-shrink: 0;
     }
     .btn {
-      border: 1px solid rgba(255, 255, 255, 0.2);
+      border: 1px solid rgba(255, 255, 255, 0.22);
       background: rgba(255, 255, 255, 0.08);
       color: var(--header-fg);
-      border-radius: 7px;
-      padding: 0.42rem 0.78rem;
-      font-size: 0.8rem;
+      border-radius: var(--radius-sm);
+      padding: 0.38rem 0.75rem;
+      font-size: var(--text-sm);
+      font-weight: 500;
       font-family: inherit;
       cursor: pointer;
+      transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out);
     }
-    .btn:hover { background: rgba(255, 255, 255, 0.16); }
+    .btn:hover {
+      background: rgba(255, 255, 255, 0.16);
+      border-color: rgba(255, 255, 255, 0.36);
+    }
+    .toc-drawer-btn {
+      display: none;
+    }
 
+    /* Main workspace grid */
     .layout {
-      max-width: 1220px;
+      max-width: 1320px;
       margin: 0 auto;
-      padding: 1.5rem 1.25rem 3rem;
+      padding: 1.25rem 1.25rem 3.5rem;
       display: grid;
       grid-template-columns: minmax(0, 1fr);
       gap: 1.25rem;
     }
     @media (min-width: 960px) {
       .layout.has-toc {
-        grid-template-columns: 220px minmax(0, 1fr);
+        grid-template-columns: 256px minmax(0, 1fr);
         align-items: start;
       }
     }
 
+    /* Interactive index sidebar (zero hash links for sandboxed srcdoc safety) */
     .toc {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: var(--radius);
-      padding: 0.9rem 1rem;
+      padding: 0.85rem;
       position: sticky;
-      top: 1rem;
-      box-shadow: var(--shadow);
+      top: 4.5rem;
+      max-height: 720px;
+      overflow-y: auto;
+      box-shadow: var(--shadow-sm);
+    }
+    .toc-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      margin-bottom: 0.6rem;
     }
     .toc-title {
-      font-family: var(--font-mono);
-      font-size: 0.72rem;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
+      font-size: var(--text-sm);
+      font-weight: 600;
       color: var(--muted);
-      margin: 0 0 0.6rem 0;
+      margin: 0;
     }
-    .toc a {
-      display: block;
+    .toc-count {
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .toc-filter {
+      width: 100%;
+      margin-bottom: 0.6rem;
+      padding: 0.38rem 0.6rem;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg);
       color: var(--text);
-      text-decoration: none;
-      font-size: 0.84rem;
-      padding: 0.3rem 0.45rem;
-      border-radius: 6px;
+      font-size: var(--text-sm);
+      font-family: inherit;
+    }
+    .toc-group {
+      display: flex;
+      flex-direction: column;
+      gap: 0.15rem;
+      margin-bottom: 0.4rem;
+    }
+    .toc-group:last-child { margin-bottom: 0; }
+    .toc-btn {
+      width: 100%;
+      border: none;
+      border-left: 2px solid transparent;
+      background: transparent;
+      color: var(--text);
+      font-family: inherit;
+      font-size: var(--text-sm);
+      text-align: left;
+      padding: 0.34rem 0.55rem;
+      border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+      cursor: pointer;
+      display: block;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+      transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out), border-color 140ms var(--ease-out);
     }
-    .toc a:hover {
+    .toc-btn.toc-label {
+      font-weight: 600;
+    }
+    .toc-btn.toc-section {
+      padding-left: 1.15rem;
+      color: var(--muted);
+      font-weight: 400;
+    }
+    .toc-btn:hover {
+      background: var(--surface-alt);
+      color: var(--text);
+    }
+    .toc-btn.is-active {
       background: var(--accent-soft);
       color: var(--accent-text);
+      border-left-color: var(--accent);
+      font-weight: 600;
     }
 
+    @media (max-width: 959px) {
+      .toc-drawer-btn { display: inline-flex; align-items: center; }
+      .toc {
+        position: static;
+        max-height: 320px;
+      }
+      .toc.toc-collapsed-mobile {
+        display: none;
+      }
+    }
+
+    /* Report panels: clean outer container with flat 1px internal dividers */
     .container {
       display: flex;
       flex-direction: column;
-      gap: 1.15rem;
+      gap: 1.25rem;
       min-width: 0;
     }
 
@@ -152,15 +261,17 @@
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: var(--radius);
-      box-shadow: var(--shadow);
+      box-shadow: var(--shadow-sm);
       overflow: hidden;
+      scroll-margin-top: 4.75rem;
     }
     .label-toggle {
       width: 100%;
       border: none;
+      border-bottom: 1px solid var(--border);
       background: var(--surface-alt);
       color: var(--text);
-      padding: 0.95rem 1.25rem;
+      padding: 0.88rem 1.25rem;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -168,7 +279,9 @@
       cursor: pointer;
       text-align: left;
       font-family: inherit;
+      transition: background-color 150ms var(--ease-out);
     }
+    .label-toggle:hover { background: var(--surface-hover); }
     .label-toggle-left {
       display: flex;
       align-items: center;
@@ -177,10 +290,8 @@
     }
     .label-badge {
       font-family: var(--font-mono);
-      font-size: 0.68rem;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      padding: 0.18rem 0.5rem;
+      font-size: var(--text-sm);
+      padding: 0.1rem 0.5rem;
       border-radius: 999px;
       background: var(--accent-soft);
       color: var(--accent-text);
@@ -189,151 +300,181 @@
     }
     .label-toggle h2 {
       margin: 0;
-      font-size: 1.1rem;
-      font-weight: 650;
+      font-size: var(--text-heading);
+      font-weight: 700;
+      letter-spacing: -0.015em;
       word-break: break-word;
     }
     .label-body {
-      padding: 1rem 1.25rem 1.25rem;
+      padding: 0;
       display: flex;
       flex-direction: column;
-      gap: 1rem;
     }
     .hidden { display: none !important; }
 
     .section-card {
-      border: 1px solid var(--border);
-      border-radius: calc(var(--radius) - 2px);
-      overflow: hidden;
+      border-bottom: 1px solid var(--border-subtle);
       background: var(--surface);
+      scroll-margin-top: 4.75rem;
     }
+    .section-card:last-child { border-bottom: none; }
     .section-toggle {
       width: 100%;
       border: none;
       background: transparent;
       color: var(--text);
-      padding: 0.78rem 1rem;
+      padding: 0.85rem 1.25rem;
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 0.75rem;
       cursor: pointer;
       text-align: left;
       font-family: inherit;
-      border-bottom: 1px solid var(--border);
+      transition: background-color 150ms var(--ease-out);
     }
     .section-toggle:hover { background: var(--surface-alt); }
     .section-toggle h3 {
       margin: 0;
-      font-size: 0.95rem;
-      font-weight: 600;
+      font-size: var(--text-body);
+      font-weight: 650;
+      color: var(--text);
     }
     .toggle-icon, .label-toggle-icon {
-      font-size: 0.85rem;
+      font-size: var(--text-sm);
       color: var(--muted);
-      transition: transform 150ms ease;
+      flex-shrink: 0;
+      transition: transform 160ms var(--ease-out);
     }
     [aria-expanded="false"] .toggle-icon,
     [aria-expanded="false"] .label-toggle-icon {
       transform: rotate(-90deg);
     }
     .section-body {
-      padding: 0.95rem 1rem 1.1rem;
+      padding: 0.25rem 1.25rem 1.25rem;
       display: flex;
       flex-direction: column;
-      gap: 0.85rem;
+      gap: 0.9rem;
     }
     .section-description {
       margin: 0;
-      font-size: 0.85rem;
+      font-size: var(--text-body);
       color: var(--muted);
+      max-width: 72ch;
     }
 
     .text-block {
       margin: 0;
-      padding: 0.75rem 0.95rem;
+      padding: 0.78rem 1rem;
       background: var(--surface-alt);
       border-left: 3px solid var(--accent);
-      border-radius: 6px;
+      border-radius: var(--radius-sm);
       font-family: var(--font-mono);
-      font-size: 0.82rem;
+      font-size: var(--text-sm);
       white-space: pre-wrap;
       word-break: break-word;
     }
 
-    /* KPI metric cards */
+    /* KPI metrics strip */
     .metrics-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
       gap: 0.75rem;
     }
     .metric-card {
       background: var(--surface-alt);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 0.75rem 0.9rem;
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 0.78rem 0.95rem;
     }
     .metric-label {
-      font-size: 0.74rem;
+      font-size: var(--text-sm);
       color: var(--muted);
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      font-family: var(--font-mono);
+      font-weight: 500;
     }
     .metric-value {
       font-size: 1.25rem;
       font-weight: 700;
-      margin-top: 0.2rem;
+      margin-top: 0.18rem;
+      letter-spacing: -0.02em;
       font-variant-numeric: tabular-nums;
     }
     .metric-delta {
-      font-size: 0.78rem;
-      margin-top: 0.15rem;
+      font-size: var(--text-sm);
+      margin-top: 0.12rem;
       font-family: var(--font-mono);
       color: var(--muted);
+      font-variant-numeric: tabular-nums;
     }
     .metric-delta.pos { color: var(--positive); }
     .metric-delta.neg { color: var(--negative); }
 
-    /* Searchable + sortable tables */
+    /* Searchable, sortable, exportable tables with sticky header */
     .table-tools {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      gap: 0.75rem;
+      gap: 0.65rem;
       margin-bottom: 0.55rem;
       flex-wrap: wrap;
     }
+    .table-tools-right {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+    }
     .table-filter {
-      padding: 0.38rem 0.65rem;
-      border-radius: 6px;
+      padding: 0.4rem 0.68rem;
+      border-radius: var(--radius-sm);
       border: 1px solid var(--border);
-      background: var(--surface);
+      background: var(--bg);
       color: var(--text);
-      font-size: 0.82rem;
-      min-width: 210px;
+      font-size: var(--text-sm);
+      min-width: 220px;
       font-family: inherit;
     }
     .table-count {
-      font-size: 0.76rem;
+      font-size: var(--text-sm);
       color: var(--muted);
       font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+    .table-export-btn {
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+      border-radius: var(--radius-sm);
+      padding: 0.34rem 0.65rem;
+      font-size: var(--text-sm);
+      font-weight: 500;
+      font-family: inherit;
+      cursor: pointer;
+      transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out);
+    }
+    .table-export-btn:hover {
+      background: var(--surface-hover);
+      border-color: var(--accent);
     }
     .table-wrapper {
       width: 100%;
-      overflow-x: auto;
+      max-height: 460px;
+      overflow: auto;
       border: 1px solid var(--border);
-      border-radius: 8px;
+      border-radius: var(--radius-sm);
     }
     table {
       width: 100%;
       border-collapse: collapse;
-      font-size: 0.84rem;
+      font-size: var(--text-sm);
     }
     thead th {
+      position: sticky;
+      top: 0;
+      z-index: 2;
       background: var(--surface-alt);
       color: var(--text);
       text-align: left;
-      padding: 0.55rem 0.75rem;
+      padding: 0.58rem 0.78rem;
       font-weight: 600;
       border-bottom: 1px solid var(--border);
       cursor: pointer;
@@ -343,14 +484,13 @@
     thead th:hover { color: var(--accent-text); }
     thead th::after {
       content: " ↕";
-      opacity: 0.35;
-      font-size: 0.75rem;
+      opacity: 0.38;
     }
-    thead th.sort-asc::after { content: " ↑"; opacity: 0.9; }
-    thead th.sort-desc::after { content: " ↓"; opacity: 0.9; }
+    thead th.sort-asc::after { content: " ↑"; opacity: 0.95; }
+    thead th.sort-desc::after { content: " ↓"; opacity: 0.95; }
     tbody td {
-      padding: 0.5rem 0.75rem;
-      border-bottom: 1px solid var(--border);
+      padding: 0.52rem 0.78rem;
+      border-bottom: 1px solid var(--border-subtle);
       vertical-align: top;
       font-variant-numeric: tabular-nums;
       word-break: break-word;
@@ -361,35 +501,33 @@
     .image-block img, .yamelias-wordcloud img {
       max-width: 100%;
       height: auto;
-      border-radius: 8px;
+      border-radius: var(--radius-sm);
       border: 1px solid var(--border);
       display: block;
     }
     .image-legend {
       margin: 0.45rem 0 0 0;
-      font-size: 0.8rem;
+      font-size: var(--text-sm);
       color: var(--muted);
     }
     .html-block iframe {
       width: 100%;
       border: 1px solid var(--border);
-      border-radius: 8px;
+      border-radius: var(--radius-sm);
       background: #ffffff;
     }
     .plotly-block {
       width: 100%;
-      border: 1px solid var(--border);
-      border-radius: 8px;
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
       background: var(--surface);
       padding: 0.75rem 0.85rem;
       overflow-x: auto;
     }
     .plotly-caption {
       margin: 0 0 0.45rem 0;
-      font-size: 0.78rem;
+      font-size: var(--text-sm);
       font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
       color: var(--muted);
     }
     .yamelias-plotly {
@@ -399,14 +537,49 @@
     .plotly-fallback {
       margin: 0.5rem;
       color: var(--muted);
-      font-size: 0.84rem;
+      font-size: var(--text-sm);
       font-style: italic;
     }
     .empty-state {
       margin: 0;
+      padding: 0.75rem 1.25rem;
       color: var(--muted);
       font-style: italic;
-      font-size: 0.86rem;
+      font-size: var(--text-body);
+    }
+
+    .back-to-top {
+      position: fixed;
+      right: 1.25rem;
+      bottom: 1.25rem;
+      z-index: 25;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      border-radius: 999px;
+      padding: 0.45rem 0.85rem;
+      font-size: var(--text-sm);
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      box-shadow: var(--shadow-sm);
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(8px);
+      transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out), border-color 140ms var(--ease-out);
+    }
+    .back-to-top.visible {
+      opacity: 1;
+      pointer-events: auto;
+      transform: translateY(0);
+    }
+    .back-to-top:hover { border-color: var(--accent); }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+      }
     }
   </style>
 </head>
@@ -415,33 +588,65 @@
 <script src="https://cdn.plot.ly/plotly-{{ plotly_js_version | default('2.35.2') }}.min.js"></script>
 {% endif %}
 
+{% set toc_ns = namespace(total_sections=0) %}
+{% for label in labels %}
+  {% set toc_ns.total_sections = toc_ns.total_sections + (label.sections | length) %}
+{% endfor %}
+{% set has_toc = (labels | length > 1) or (toc_ns.total_sections > 1) %}
+
 <header class="report-header">
   <div class="header-brand">
     <h1>{{ report_title | default("Untitled Report") }}</h1>
     <p class="meta">yamelias{% if report_date %} · {{ report_date }}{% endif %}</p>
   </div>
   <div class="header-actions">
+    {% if has_toc %}
+      <button type="button" class="btn toc-drawer-btn" id="toc-drawer-toggle" aria-expanded="false" aria-controls="report-toc">Index</button>
+    {% endif %}
     <button type="button" class="btn" id="expand-toggle">Collapse all</button>
-    <button type="button" class="btn" id="theme-toggle">Toggle theme</button>
+    <button type="button" class="btn" id="theme-toggle">Theme</button>
   </div>
 </header>
 
-<div class="layout {% if labels | length > 1 %}has-toc{% endif %}">
-  {% if labels | length > 1 %}
-  <nav class="toc" aria-label="Report sections">
-    <p class="toc-title">Sections</p>
+<div class="layout {% if has_toc %}has-toc{% endif %}">
+  {% if has_toc %}
+  <nav class="toc toc-collapsed-mobile" id="report-toc" aria-label="Report index">
+    <div class="toc-head">
+      <p class="toc-title">Report index</p>
+      <span class="toc-count">{{ toc_ns.total_sections }}</span>
+    </div>
+    {% if (labels | length) + toc_ns.total_sections >= 6 %}
+      <input type="search" class="toc-filter" id="toc-filter" placeholder="Jump to section..." aria-label="Filter report index" />
+    {% endif %}
     {% for label in labels %}
-      <a href="#label-{{ loop.index0 }}">{{ label.name }}</a>
+      {% set label_idx = loop.index0 %}
+      <div class="toc-group" data-toc-group>
+        <button
+          type="button"
+          class="toc-btn toc-label {% if loop.first %}is-active{% endif %}"
+          data-target="label-{{ label_idx }}"
+          title="{{ label.name }}"
+        >{{ label.name }}</button>
+        {% for section in label.sections %}
+          <button
+            type="button"
+            class="toc-btn toc-section"
+            data-target="section-{{ label_idx }}-{{ loop.index0 }}"
+            title="{{ section.title }}"
+          >{{ section.title }}</button>
+        {% endfor %}
+      </div>
     {% endfor %}
   </nav>
   {% endif %}
 
   <main class="container">
     {% for label in labels %}
+      {% set label_idx = loop.index0 %}
       {% set label_collapsible = label.collapsible | default(true) %}
       {% set label_collapsed   = label.collapsed   | default(false) %}
 
-      <article class="label-card" id="label-{{ loop.index0 }}">
+      <article class="label-card" id="label-{{ label_idx }}">
         <button
           type="button"
           class="label-toggle"
@@ -457,7 +662,7 @@
             <h2>{{ label.name }}</h2>
           </div>
           {% if label_collapsible %}
-            <span class="label-toggle-icon">▾</span>
+            <span class="label-toggle-icon" aria-hidden="true">▾</span>
           {% endif %}
         </button>
 
@@ -466,7 +671,7 @@
             {% set collapsible = section.collapsible | default(true) %}
             {% set collapsed   = section.collapsed   | default(false) %}
 
-            <section class="section-card">
+            <section class="section-card" id="section-{{ label_idx }}-{{ loop.index0 }}">
               <button
                 type="button"
                 class="section-toggle"
@@ -476,7 +681,7 @@
                 {% endif %}
               >
                 <h3>{{ section.title }}</h3>
-                {% if collapsible %}<span class="toggle-icon">▾</span>{% endif %}
+                {% if collapsible %}<span class="toggle-icon" aria-hidden="true">▾</span>{% endif %}
               </button>
 
               <div class="section-body {% if collapsible and collapsed %}hidden{% endif %}">
@@ -503,7 +708,10 @@
                       <div class="table-block">
                         <div class="table-tools">
                           <input type="search" class="table-filter" placeholder="Filter rows..." aria-label="Filter table rows" />
-                          <span class="table-count">{{ item.rows | length }} rows</span>
+                          <div class="table-tools-right">
+                            <span class="table-count">{{ item.rows | length }} rows</span>
+                            <button type="button" class="table-export-btn">Export CSV</button>
+                          </div>
                         </div>
                         <div class="table-wrapper">
                           <table class="sortable-table">
@@ -575,28 +783,92 @@
   </main>
 </div>
 
+<button type="button" class="back-to-top" id="back-to-top" aria-label="Scroll back to top">Top ↑</button>
+
 <script>
+  function prefersReducedMotion() {
+    try {
+      return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    } catch {
+      return false;
+    }
+  }
+
+  function resizePlotlyInside(container) {
+    if (!container || typeof Plotly === "undefined") return;
+    requestAnimationFrame(() => {
+      container.querySelectorAll(".yamelias-plotly").forEach(el => {
+        try { Plotly.Plots.resize(el); } catch {}
+      });
+    });
+  }
+
+  function expandContainer(card) {
+    if (!card) return;
+    const toggle = card.querySelector(":scope > .label-toggle[aria-expanded], :scope > .section-toggle[aria-expanded]");
+    if (toggle && toggle.getAttribute("aria-expanded") === "false") {
+      toggle.setAttribute("aria-expanded", "true");
+      if (toggle.nextElementSibling) {
+        toggle.nextElementSibling.classList.remove("hidden");
+        resizePlotlyInside(toggle.nextElementSibling);
+      }
+    }
+  }
+
   function toggleSection(btn) {
     const expanded = btn.getAttribute("aria-expanded") === "true";
     btn.setAttribute("aria-expanded", String(!expanded));
     const body = btn.nextElementSibling;
+    if (!body) return;
     body.classList.toggle("hidden", expanded);
-    if (!expanded && typeof Plotly !== "undefined") {
-      body.querySelectorAll(".yamelias-plotly").forEach(el => {
-        try { Plotly.Plots.resize(el); } catch {}
-      });
+    if (!expanded) {
+      resizePlotlyInside(body);
+    }
+  }
+
+  function setActiveTocButton(targetId) {
+    document.querySelectorAll(".toc-btn").forEach(btn => {
+      const active = btn.dataset.target === targetId;
+      btn.classList.toggle("is-active", active);
+      if (active) {
+        btn.setAttribute("aria-current", "true");
+      } else {
+        btn.removeAttribute("aria-current");
+      }
+    });
+  }
+
+  function scrollToTarget(targetId) {
+    const el = document.getElementById(targetId);
+    if (!el) return;
+    const parentLabel = el.closest(".label-card");
+    if (parentLabel && parentLabel !== el) {
+      expandContainer(parentLabel);
+    }
+    expandContainer(el);
+    setActiveTocButton(targetId);
+    try {
+      el.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
+    } catch {
+      el.scrollIntoView();
+    }
+    const toc = document.getElementById("report-toc");
+    const drawerBtn = document.getElementById("toc-drawer-toggle");
+    if (toc && drawerBtn && !toc.classList.contains("toc-collapsed-mobile")) {
+      toc.classList.add("toc-collapsed-mobile");
+      drawerBtn.setAttribute("aria-expanded", "false");
     }
   }
 
   function getPlotlyThemeColors() {
     const isDark = document.documentElement.getAttribute("data-theme") === "dark";
     return {
-      fontColor: isDark ? "#edf2ef" : "#161b18",
-      gridColor: isDark ? "#2a3630" : "#dfe4e0",
-      menuBg: isDark ? "#1f2824" : "#f0f3f1",
-      menuBorder: isDark ? "#3b4c44" : "#cfd7d2",
-      hoverBg: isDark ? "#171e1b" : "#ffffff",
-      hoverBorder: isDark ? "#34d399" : "#1f6f50",
+      fontColor: isDark ? "#eef3f0" : "#121816",
+      gridColor: isDark ? "#26342e" : "#d6dfd9",
+      menuBg: isDark ? "#1a2420" : "#edf2ef",
+      menuBorder: isDark ? "#384b43" : "#c4d0c9",
+      hoverBg: isDark ? "#131b18" : "#ffffff",
+      hoverBorder: isDark ? "#34d399" : "#166547",
     };
   }
 
@@ -679,25 +951,103 @@
     const saved = (() => { try { return localStorage.getItem("yamelias-theme"); } catch { return null; } })();
     const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
     const theme = saved || (prefersDark ? "dark" : "light");
-    document.documentElement.setAttribute("data-theme", theme);
     const btn = document.getElementById("theme-toggle");
+    function applyTheme(next) {
+      document.documentElement.setAttribute("data-theme", next);
+      if (btn) btn.textContent = next === "dark" ? "Light mode" : "Dark mode";
+    }
+    applyTheme(theme);
     if (btn) {
       btn.addEventListener("click", () => {
         const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
-        document.documentElement.setAttribute("data-theme", next);
+        applyTheme(next);
         try { localStorage.setItem("yamelias-theme", next); } catch {}
         rethemePlotlyCharts();
       });
     }
     window.addEventListener("message", ev => {
       if (ev.data && ev.data.type === "yamelias-theme" && (ev.data.theme === "dark" || ev.data.theme === "light")) {
-        document.documentElement.setAttribute("data-theme", ev.data.theme);
+        applyTheme(ev.data.theme);
         rethemePlotlyCharts();
+      } else if (ev.data && ev.data.type === "yamelias-resize") {
+        resizePlotlyInside(document.body);
       }
     });
   })();
 
   renderPlotlyCharts();
+
+  // Debounced Plotly resize on viewport changes
+  (function initResizeObserver() {
+    let timer = null;
+    window.addEventListener("resize", () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => resizePlotlyInside(document.body), 120);
+    });
+  })();
+
+  // TOC click navigation, filtering, mobile drawer & scrollspy
+  (function initToc() {
+    document.querySelectorAll(".toc-btn[data-target]").forEach(btn => {
+      btn.addEventListener("click", () => scrollToTarget(btn.dataset.target));
+    });
+
+    const drawerBtn = document.getElementById("toc-drawer-toggle");
+    const toc = document.getElementById("report-toc");
+    if (drawerBtn && toc) {
+      drawerBtn.addEventListener("click", () => {
+        const isClosed = toc.classList.toggle("toc-collapsed-mobile");
+        drawerBtn.setAttribute("aria-expanded", String(!isClosed));
+      });
+    }
+
+    const filterInput = document.getElementById("toc-filter");
+    if (filterInput) {
+      filterInput.addEventListener("input", () => {
+        const q = filterInput.value.trim().toLowerCase();
+        document.querySelectorAll("[data-toc-group]").forEach(group => {
+          const labelBtn = group.querySelector(".toc-label");
+          const secBtns = Array.from(group.querySelectorAll(".toc-section"));
+          const labelMatch = !q || (labelBtn && labelBtn.textContent.toLowerCase().includes(q));
+          let anySecMatch = false;
+          secBtns.forEach(btn => {
+            const match = labelMatch || btn.textContent.toLowerCase().includes(q);
+            btn.style.display = match ? "" : "none";
+            if (match) anySecMatch = true;
+          });
+          if (labelBtn) labelBtn.style.display = (labelMatch || anySecMatch) ? "" : "none";
+          group.style.display = (labelMatch || anySecMatch) ? "" : "none";
+        });
+      });
+    }
+
+    if ("IntersectionObserver" in window) {
+      try {
+        const targets = document.querySelectorAll(".section-card[id], .label-card[id]");
+        const observer = new IntersectionObserver(entries => {
+          const visible = entries
+            .filter(e => e.isIntersecting)
+            .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+          if (visible.length) {
+            setActiveTocButton(visible[0].target.id);
+          }
+        }, { rootMargin: "-15% 0px -70% 0px", threshold: 0 });
+        targets.forEach(t => observer.observe(t));
+      } catch {}
+    }
+  })();
+
+  // Back-to-top button (safe JS scroll, no hash links)
+  (function initBackToTop() {
+    const btn = document.getElementById("back-to-top");
+    if (!btn) return;
+    window.addEventListener("scroll", () => {
+      btn.classList.toggle("visible", window.scrollY > 360);
+    }, { passive: true });
+    btn.addEventListener("click", () => {
+      window.scrollTo({ top: 0, behavior: prefersReducedMotion() ? "auto" : "smooth" });
+    });
+  })();
 
   // Expand / collapse all sections
   (function initExpandAll() {
@@ -708,21 +1058,22 @@
       collapsedAll = !collapsedAll;
       document.querySelectorAll(".label-toggle[aria-expanded], .section-toggle[aria-expanded]").forEach(el => {
         el.setAttribute("aria-expanded", String(!collapsedAll));
-        el.nextElementSibling.classList.toggle("hidden", collapsedAll);
+        if (el.nextElementSibling) {
+          el.nextElementSibling.classList.toggle("hidden", collapsedAll);
+        }
       });
-      if (!collapsedAll && typeof Plotly !== "undefined") {
-        document.querySelectorAll(".yamelias-plotly").forEach(el => {
-          try { Plotly.Plots.resize(el); } catch {}
-        });
+      if (!collapsedAll) {
+        resizePlotlyInside(document.body);
       }
       btn.textContent = collapsedAll ? "Expand all" : "Collapse all";
     });
   })();
 
-  // Client-side table filtering & numeric/lexical sorting
+  // Client-side table filtering, numeric/lexical sorting & CSV export
   document.querySelectorAll(".table-block").forEach(block => {
     const input = block.querySelector(".table-filter");
     const countEl = block.querySelector(".table-count");
+    const exportBtn = block.querySelector(".table-export-btn");
     const table = block.querySelector("table.sortable-table");
     if (!table) return;
     const tbody = table.querySelector("tbody");
@@ -738,6 +1089,32 @@
           if (match) shown++;
         });
         if (countEl) countEl.textContent = `${shown}/${allRows.length} rows`;
+      });
+    }
+
+    if (exportBtn) {
+      exportBtn.addEventListener("click", () => {
+        const esc = v => `"${String(v).replace(/"/g, '""')}"`;
+        const headers = Array.from(table.querySelectorAll("thead th")).map(th => esc(th.textContent.trim()));
+        const rows = Array.from(tbody.querySelectorAll("tr"))
+          .filter(tr => tr.style.display !== "none")
+          .map(tr => Array.from(tr.children).map(td => esc(td.textContent.trim())).join(","));
+        const csv = [headers.join(","), ...rows].join("\n");
+        try {
+          const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = "yamelias_table.csv";
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } catch {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(csv).catch(() => {});
+          }
+        }
       });
     }
 

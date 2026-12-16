@@ -263,21 +263,27 @@ def merge_reports(
             )
         html = path.read_text(encoding="utf-8")
         soup = BeautifulSoup(html, "html.parser")
-        style = soup.find("style")
+        head_styles = "".join(str(s) for s in soup.head.find_all("style")) if soup.head else ""
         body = soup.find("body")
-        content = f"{style or ''}{body or html}"
+        if body is not None:
+            content = (
+                '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8" />'
+                f"{head_styles}</head>{body}</html>"
+            )
+        else:
+            content = html
         h1 = soup.find("h1")
         h1_text = h1.get_text() if h1 else ""
         if "Preprocessing" in h1_text:
-            report_type = "preprocessing"
+            report_type = "Preprocessing"
         elif "Classification" in h1_text:
-            report_type = "classification"
+            report_type = "Classification"
         elif "Topic" in h1_text:
-            report_type = "topic_modeling"
+            report_type = "Topic modeling"
         elif "Wordcloud" in h1_text:
-            report_type = "wordclouds"
+            report_type = "Wordclouds"
         elif "Comparison" in h1_text:
-            report_type = "comparison"
+            report_type = "Comparison"
         else:
             report_type = ""
         reports.append(

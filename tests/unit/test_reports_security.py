@@ -106,6 +106,54 @@ class TestReportSecurityAndRendering(unittest.TestCase):
             self.assertIn("&lt;script&gt;evil()&lt;/script&gt;", html)
             self.assertTrue(json_path.is_file())
 
+    def test_phase1_toc_uses_safe_js_buttons_without_hash_links_and_supports_single_label_sections(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = ReportEngine(title="Classification Report", output_dir=tmp)
+            eng.add_label('Overview <img src=x onerror=alert(1)>', hide_label_badge=True)
+            for idx in range(6):
+                title = f'Section {idx} "quoted"'
+                eng.add_section('Overview <img src=x onerror=alert(1)>', title, collapsed=(idx > 0))
+                eng.add_text('Overview <img src=x onerror=alert(1)>', title, f"Body {idx}")
+            html_path, _ = eng.render()
+            html = html_path.read_text(encoding="utf-8")
+
+            # Critical Colab/srcdoc crash fix: ZERO raw fragment <a href="#..."> anchors
+            self.assertNotIn('href="#', html)
+            self.assertIn('data-target="label-0"', html)
+            self.assertIn('data-target="section-0-0"', html)
+            self.assertIn('data-target="section-0-5"', html)
+            self.assertIn('id="section-0-5"', html)
+            self.assertIn("scrollToTarget", html)
+            self.assertIn("expandContainer", html)
+            self.assertIn("IntersectionObserver", html)
+            self.assertIn("prefers-reduced-motion", html)
+            # Filter input rendered for >= 6 index items
+            self.assertIn('id="toc-filter"', html)
+            # XSS escaped in TOC label button
+            self.assertNotIn("<img src=x onerror=alert(1)>", html)
+
+    def test_phase1_merged_report_uses_standards_mode_single_load_listener_and_sidebar_toggle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = ReportEngine(title="Topic Modeling Report", output_dir=tmp)
+            eng.add_label("fake")
+            eng.add_section("fake", "Topics")
+            eng.add_table("fake", "Topics", ["topic", "terms"], [{"topic": 0, "terms": "hoax"}])
+            r_html, _ = eng.render()
+
+            merged_path = merge_reports([r_html], output_dir=tmp)
+            merged_html = merged_path.read_text(encoding="utf-8")
+
+            # Standards Mode doctype preserved inside escaped srcdoc
+            self.assertIn("&lt;!DOCTYPE html&gt;", merged_html)
+            # Single permanent load listener (no duplicate { once: true } listener in switchReport)
+            self.assertNotIn("{ once: true }", merged_html)
+            # Collapsible sidebar + Plotly resize message + sentence-case report type
+            self.assertIn('id="sidebar-toggle"', merged_html)
+            self.assertIn("yamelias-resize", merged_html)
+            self.assertIn("Topic modeling", merged_html)
+            self.assertIn('sandbox="allow-scripts"', merged_html)
+            self.assertNotIn("allow-same-origin", merged_html)
+
 
 if __name__ == "__main__":
     unittest.main()
