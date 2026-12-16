@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import logging
@@ -18,9 +19,14 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_score, recall_score
 
-from yamelias.core.benchmark import detect_hardware, peak_cuda_vram_mb, resolve_backend_device
+from yamelias.core.benchmark import (
+    cuda_native_bf16_supported,
+    detect_hardware,
+    peak_cuda_vram_mb,
+    resolve_backend_device,
+)
 from yamelias.core.config import LLMConfig, RuntimeConfig
-from yamelias.core.errors import DataError, StepExecutionError
+from yamelias.core.errors import ConfigError, DataError, StepExecutionError
 from yamelias.core.manifest import sha256_file
 from yamelias.core.splitting import SplitBundle, split_train_test_leak_free, split_train_test_temporal
 from yamelias.llm.benchmark import (
@@ -62,13 +68,22 @@ def _count_trainable_params(model: Any) -> tuple[int, int, float]:
     return trainable, total, pct
 
 
+def _release_cuda_memory(torch_mod: Any) -> None:
+    """Release Python references and CUDA cached allocator blocks between heavy stages."""
+    gc.collect()
+    try:
+        cuda = getattr(torch_mod, "cuda", None)
+        if cuda is not None and hasattr(cuda, "is_available") and cuda.is_available():
+            cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def _resolve_precision(precision: str, *, torch_mod: Any, device: str) -> tuple[bool, bool, Any]:
     """Return ``(use_fp16, use_bf16, torch_dtype)`` safe for the active device."""
     if device != "cuda":
         return False, False, torch_mod.float32
-    bf16_ok = bool(
-        hasattr(torch_mod.cuda, "is_bf16_supported") and torch_mod.cuda.is_bf16_supported()
-    )
+    bf16_ok = cuda_native_bf16_supported(torch_mod)
     if precision == "fp32":
         return False, False, torch_mod.float32
     if precision == "fp16":
@@ -296,6 +311,10 @@ def _run_hf_encoder_backend(
         model.save_pretrained(adapter_dir)
         tokenizer.save_pretrained(adapter_dir)
 
+    peak_vram = peak_cuda_vram_mb() if device == "cuda" else None
+    del trainer, model
+    _release_cuda_memory(torch)
+
     return {
         "y_train_pred": y_train_pred,
         "y_test_pred": y_test_pred,
@@ -310,7 +329,7 @@ def _run_hf_encoder_backend(
         "trainable_params": trainable_params,
         "total_params": total_params,
         "trainable_pct": trainable_pct,
-        "peak_vram_mb": peak_cuda_vram_mb() if device == "cuda" else None,
+        "peak_vram_mb": peak_vram,
     }
 
 
@@ -566,6 +585,9 @@ def _run_hf_causal_backend(
                 if stage_peak_vram is not None
                 else post_bench_vram
             )
+
+    del trainer, model
+    _release_cuda_memory(torch)
 
     return {
         "y_train_pred": y_train_pred,
@@ -840,6 +862,9 @@ def _run_hf_instruction_sft_backend(
                 else post_bench_vram
             )
 
+    del trainer, model
+    _release_cuda_memory(torch)
+
     return {
         "eval_loss": mean_eval_loss,
         "epoch_history": epoch_history,
@@ -871,7 +896,16 @@ def run_llm_finetuning(
 
     hw = detect_hardware(runtime.device, probe_gpu=(runtime.device != "cpu"))
     torch_device = resolve_backend_device(runtime.device, backend="torch", hardware=hw)
-    hf_token = os.environ.get(config.hf_token_env) if config.hf_token_env else None
+    hf_token: str | None = None
+    if config.hf_token_env:
+        hf_token = os.environ.get(config.hf_token_env, "").strip()
+        if not hf_token:
+            raise ConfigError(
+                code="YAM-CFG-002",
+                origin="llm.hf_token_env",
+                cause=f"Required HF token environment variable '{config.hf_token_env}' is not set.",
+                hint=f"Export '{config.hf_token_env}' before running the LLM stage (or omit llm.hf_token_env for ungated models).",
+            )
 
     if config.task == "instruction_sft":
         train_pairs, eval_pairs = _split_instruction_sft_pairs(df, config, runtime)

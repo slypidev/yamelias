@@ -289,10 +289,12 @@ def merge_reports(
             report_type = "Wordclouds"
         elif "Comparison" in h1_text:
             report_type = "Comparison"
-        elif "Benchmark" in h1_text:
-            report_type = "Benchmark"
+        elif "LLM Prompt Benchmark" in h1_text:
+            report_type = "LLM benchmark"
         elif "LLM" in h1_text:
             report_type = "LLM fine-tuning"
+        elif "Benchmark" in h1_text:
+            report_type = "Benchmark"
         elif "RAG" in h1_text:
             report_type = "RAG evaluation"
         else:

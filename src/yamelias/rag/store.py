@@ -452,15 +452,26 @@ class LocalVectorStore:
                 name=self.store_cfg.collection_name,
                 metadata={"hnsw:space": "cosine"},
             )
-            collection.add(
-                ids=[c.chunk_id for c in self.chunks],
-                embeddings=self._dense_embeddings.tolist(),
-                documents=[c.text for c in self.chunks],
-                metadatas=[
-                    {"doc_id": c.doc_id, "chunk_index": c.chunk_index, "label": c.label, "idx": i}
-                    for i, c in enumerate(self.chunks)
-                ],
-            )
+            max_batch = 2000
+            get_max_bs = getattr(client, "get_max_batch_size", None)
+            if callable(get_max_bs):
+                try:
+                    max_batch = min(2000, max(1, int(get_max_bs())))
+                except Exception:
+                    max_batch = 2000
+
+            for start in range(0, len(self.chunks), max_batch):
+                end = min(len(self.chunks), start + max_batch)
+                batch_chunks = self.chunks[start:end]
+                collection.add(
+                    ids=[c.chunk_id for c in batch_chunks],
+                    embeddings=self._dense_embeddings[start:end].tolist(),
+                    documents=[c.text for c in batch_chunks],
+                    metadatas=[
+                        {"doc_id": c.doc_id, "chunk_index": c.chunk_index, "label": c.label, "idx": i}
+                        for i, c in enumerate(batch_chunks, start=start)
+                    ],
+                )
             self._chroma_collection = collection
         elif self._dense_embeddings is not None:
             emb_path = out_dir / "embeddings.npy"

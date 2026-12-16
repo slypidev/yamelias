@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import re
@@ -12,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Literal
 from urllib.parse import urlparse
 
-from yamelias.core.benchmark import detect_hardware, resolve_backend_device
+from yamelias.core.benchmark import cuda_native_bf16_supported, detect_hardware, resolve_backend_device
 from yamelias.core.config import RAGGeneratorConfig
 from yamelias.core.errors import ConfigError, StepExecutionError
 from yamelias.rag.store import RetrievedChunk, tokenize_for_retrieval
@@ -271,10 +272,28 @@ class _HFLocalGeneratorCache:
     _cache: dict[tuple[str, str], tuple[Any, Any]] = {}
 
     @classmethod
+    def clear(cls) -> None:
+        """Release cached HF models and free CUDA memory to prevent cross-stage OOM."""
+        if not cls._cache:
+            return
+        cls._cache.clear()
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    @classmethod
     def get(cls, model_name: str, device: str, token: str | None) -> tuple[Any, Any]:
         key = (model_name, device)
         if key in cls._cache:
             return cls._cache[key]
+        # Evict any previous cached model before loading a new one so VRAM does not accumulate.
+        if cls._cache:
+            cls.clear()
         try:
             import torch
             from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -289,7 +308,10 @@ class _HFLocalGeneratorCache:
         tok = AutoTokenizer.from_pretrained(model_name, token=token)
         if tok.pad_token is None and tok.eos_token is not None:
             tok.pad_token = tok.eos_token
-        dtype = torch.float16 if device == "cuda" else torch.float32
+        if device == "cuda":
+            dtype = torch.bfloat16 if cuda_native_bf16_supported(torch) else torch.float16
+        else:
+            dtype = torch.float32
         model = AutoModelForCausalLM.from_pretrained(model_name, token=token, torch_dtype=dtype)
         model.to(device)
         model.eval()

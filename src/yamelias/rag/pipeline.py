@@ -21,7 +21,7 @@ from yamelias.core.config import (
 )
 from yamelias.core.manifest import sha256_file
 from yamelias.rag.chunker import RAGChunk, chunk_corpus
-from yamelias.rag.generator import GenerateFn, generate_answer
+from yamelias.rag.generator import GenerateFn, _HFLocalGeneratorCache, generate_answer
 from yamelias.rag.store import DeviceMode, EmbedFn, LocalVectorStore, RerankFn, RetrievedChunk, tokenize_for_retrieval
 
 EvalSource = Literal["configured_queries", "auto_self_retrieval", "none"]
@@ -222,61 +222,65 @@ def run_rag_pipeline(
     rows: list[dict[str, Any]] = []
     decode_rates: list[float] = []
 
-    for q_idx, q in enumerate(eval_queries, start=1):
-        hits, retrieval_ms = store.search(
-            q.question,
-            mode=rag_cfg.retrieval.mode,
-            top_k=rag_cfg.retrieval.top_k,
-            rrf_k=rag_cfg.retrieval.rrf_k,
-            reranker_cfg=rag_cfg.retrieval.reranker,
-            rerank_fn=rerank_fn,
-        )
-        gen = generate_answer(
-            q.question,
-            hits,
-            gen_cfg=rag_cfg.generator,
-            requested_device=runtime.device,
-            generate_fn=generate_fn,
-        )
-        if gen.decode_tokens_per_sec is not None:
-            decode_rates.append(float(gen.decode_tokens_per_sec))
+    try:
+        for q_idx, q in enumerate(eval_queries, start=1):
+            hits, retrieval_ms = store.search(
+                q.question,
+                mode=rag_cfg.retrieval.mode,
+                top_k=rag_cfg.retrieval.top_k,
+                rrf_k=rag_cfg.retrieval.rrf_k,
+                reranker_cfg=rag_cfg.retrieval.reranker,
+                rerank_fn=rerank_fn,
+            )
+            gen = generate_answer(
+                q.question,
+                hits,
+                gen_cfg=rag_cfg.generator,
+                requested_device=runtime.device,
+                generate_fn=generate_fn,
+            )
+            if gen.decode_tokens_per_sec is not None:
+                decode_rates.append(float(gen.decode_tokens_per_sec))
 
-        retrieved_doc_ids = [h.chunk.doc_id for h in hits]
-        retrieved_chunk_ids = [h.chunk.chunk_id for h in hits]
-        context_concat = " ".join(h.chunk.text for h in hits)
+            retrieved_doc_ids = [h.chunk.doc_id for h in hits]
+            retrieved_chunk_ids = [h.chunk.chunk_id for h in hits]
+            context_concat = " ".join(h.chunk.text for h in hits)
 
-        recall_k = _compute_recall_at_k(retrieved_doc_ids, q.expected_doc_ids)
-        hit_1 = _compute_hit_at_1(retrieved_doc_ids, q.expected_doc_ids)
-        mrr = _compute_mrr(retrieved_doc_ids, q.expected_doc_ids)
-        kw_hit = _compute_keyword_hit_rate(f"{gen.answer} {context_concat}", q.expected_keywords)
-        ref_f1 = _compute_token_f1(gen.answer, q.reference_answer)
-        grounded = _compute_groundedness(gen.answer, hits)
-        top_score = float(hits[0].score) if hits else 0.0
-        top_doc = hits[0].chunk.doc_id if hits else ""
+            recall_k = _compute_recall_at_k(retrieved_doc_ids, q.expected_doc_ids)
+            hit_1 = _compute_hit_at_1(retrieved_doc_ids, q.expected_doc_ids)
+            mrr = _compute_mrr(retrieved_doc_ids, q.expected_doc_ids)
+            kw_hit = _compute_keyword_hit_rate(f"{gen.answer} {context_concat}", q.expected_keywords)
+            ref_f1 = _compute_token_f1(gen.answer, q.reference_answer)
+            grounded = _compute_groundedness(gen.answer, hits)
+            top_score = float(hits[0].score) if hits else 0.0
+            top_doc = hits[0].chunk.doc_id if hits else ""
 
-        rows.append(
-            {
-                "query_id": f"Q{q_idx}",
-                "question": q.question,
-                "top_doc_id": top_doc,
-                "retrieved_doc_ids": ", ".join(retrieved_doc_ids),
-                "retrieved_chunk_ids": ", ".join(retrieved_chunk_ids),
-                "top_score": round(top_score, 4),
-                "recall_at_k": recall_k,
-                "hit_at_1": hit_1,
-                "mrr": mrr,
-                "keyword_hit_rate": kw_hit,
-                "reference_f1": ref_f1,
-                "groundedness": grounded,
-                "citations_count": len(gen.citations),
-                "retrieval_ms": round(retrieval_ms, 3),
-                "generation_ms": round(gen.latency_ms, 3),
-                "total_ms": round(retrieval_ms + gen.latency_ms, 3),
-                "output_tokens": int(gen.output_tokens),
-                "decode_tokens_per_sec": gen.decode_tokens_per_sec,
-                "answer": gen.answer,
-            }
-        )
+            rows.append(
+                {
+                    "query_id": f"Q{q_idx}",
+                    "question": q.question,
+                    "top_doc_id": top_doc,
+                    "retrieved_doc_ids": ", ".join(retrieved_doc_ids),
+                    "retrieved_chunk_ids": ", ".join(retrieved_chunk_ids),
+                    "top_score": round(top_score, 4),
+                    "recall_at_k": recall_k,
+                    "hit_at_1": hit_1,
+                    "mrr": mrr,
+                    "keyword_hit_rate": kw_hit,
+                    "reference_f1": ref_f1,
+                    "groundedness": grounded,
+                    "citations_count": len(gen.citations),
+                    "retrieval_ms": round(retrieval_ms, 3),
+                    "generation_ms": round(gen.latency_ms, 3),
+                    "total_ms": round(retrieval_ms + gen.latency_ms, 3),
+                    "output_tokens": int(gen.output_tokens),
+                    "decode_tokens_per_sec": gen.decode_tokens_per_sec,
+                    "answer": gen.answer,
+                }
+            )
+    finally:
+        if rag_cfg.generator.backend == "hf_local":
+            _HFLocalGeneratorCache.clear()
 
     eval_df = pd.DataFrame(rows)
     eval_csv_path = out_dir / "rag_eval_results.csv"

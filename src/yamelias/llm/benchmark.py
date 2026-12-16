@@ -16,7 +16,12 @@ from typing import Any, Callable, Literal
 import pandas as pd
 import yaml
 
-from yamelias.core.benchmark import detect_hardware, peak_cuda_vram_mb, resolve_backend_device
+from yamelias.core.benchmark import (
+    cuda_native_bf16_supported,
+    detect_hardware,
+    peak_cuda_vram_mb,
+    resolve_backend_device,
+)
 from yamelias.core.config import (
     LLMBenchmarkPrompt,
     LLMPromptBenchmarkConfig,
@@ -751,9 +756,7 @@ def run_standalone_prompt_benchmark(
             if tokenizer.pad_token is None and tokenizer.eos_token is not None:
                 tokenizer.pad_token = tokenizer.eos_token
 
-            bf16_ok = device == "cuda" and bool(
-                hasattr(torch_mod.cuda, "is_bf16_supported") and torch_mod.cuda.is_bf16_supported()
-            )
+            bf16_ok = device == "cuda" and cuda_native_bf16_supported(torch_mod)
             dtype = (
                 torch_mod.bfloat16
                 if bf16_ok

@@ -269,6 +269,32 @@ def _reset_cuda_peak_memory() -> None:
         pass
 
 
+def cuda_native_bf16_supported(torch_mod: Any) -> bool:
+    """Return True only when the active CUDA GPU natively supports bfloat16 (compute capability >= 8.0).
+
+    PyTorch >= 2.3 defaults ``torch.cuda.is_bf16_supported()`` to ``including_emulation=True``,
+    which returns True on Turing GPUs (e.g. Colab T4, sm_75) that lack native BF16 tensor cores.
+    """
+    cuda = getattr(torch_mod, "cuda", None)
+    if cuda is None:
+        return False
+    try:
+        if hasattr(cuda, "is_available") and not cuda.is_available():
+            return False
+        if hasattr(cuda, "get_device_capability"):
+            cap = cuda.get_device_capability()
+            if isinstance(cap, (tuple, list)) and len(cap) >= 1 and int(cap[0]) < 8:
+                return False
+        if hasattr(cuda, "is_bf16_supported"):
+            try:
+                return bool(cuda.is_bf16_supported(including_emulation=False))
+            except TypeError:
+                return bool(cuda.is_bf16_supported())
+    except Exception:
+        return False
+    return False
+
+
 def detect_hardware(
     requested_device: DevicePreference = "auto",
     *,

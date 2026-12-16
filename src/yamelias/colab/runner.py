@@ -47,6 +47,15 @@ def _md_cell(lines: list[str]) -> dict[str, Any]:
     }
 
 
+_STAGE_REQUIRED_EXTRAS: dict[StageName, list[str]] = {
+    "preprocessing": ["preprocessing"],
+    "topic_modeling": ["topic"],
+    "classification": ["classification"],
+    "llm": ["llm"],
+    "rag": ["rag"],
+}
+
+
 def generate_colab_notebook(
     *,
     stage: StageName,
@@ -64,10 +73,9 @@ def generate_colab_notebook(
     - Clears all cell outputs so notebooks saved to Google Drive cannot leak sensitive data.
     """
     extras = list(colab_config.extras)
-    if stage == "llm" and "llm" not in extras:
-        extras.append("llm")
-    if stage == "rag" and "rag" not in extras:
-        extras.append("rag")
+    for req_extra in _STAGE_REQUIRED_EXTRAS.get(stage, []):
+        if req_extra not in extras:
+            extras.append(req_extra)
     extras_suffix = f"[{','.join(extras)}]" if extras else ""
     install_target = f".{extras_suffix}"
     drive_base = f"/content/drive/{colab_config.drive_root}" if colab_config.drive_root else None
@@ -160,9 +168,20 @@ def generate_colab_notebook(
     ]
     cells.append(_code_cell(clone_lines))
 
+    hf_export_lines = [
+        "run_env = dict(os.environ)",
+        "try:",
+        "    from google.colab import userdata",
+        "    hf_tok = userdata.get('HF_TOKEN')",
+        "    if hf_tok:",
+        "        run_env['HF_TOKEN'] = str(hf_tok).strip()",
+        "except Exception:",
+        "    pass",
+    ]
+
     if drive_base:
         run_lines = [
-            "import shutil, subprocess",
+            "import os, shutil, subprocess",
             "from pathlib import Path",
             "",
             f"BUNDLE_DIR = Path({drive_base!r}) / 'bundles' / {stage!r}",
@@ -192,7 +211,11 @@ def generate_colab_notebook(
                 else []
             ),
             "",
-            f"subprocess.run(['yamelias', 'run', str(DRIVE_CONFIG), '--only', {stage!r}], check=True)",
+            *hf_export_lines,
+            "try:",
+            f"    subprocess.run(['yamelias', 'run', str(DRIVE_CONFIG), '--only', {stage!r}], env=run_env, check=True)",
+            "finally:",
+            "    run_env.pop('HF_TOKEN', None)",
         ]
         cells.append(_code_cell(run_lines))
         cells.append(
@@ -208,14 +231,18 @@ def generate_colab_notebook(
         )
     else:
         run_lines = [
-            "import subprocess",
+            "import os, subprocess",
             "from pathlib import Path",
             "",
             f"BUNDLE_CONFIG = Path('/content') / {bundled_config_name!r}",
             "if not BUNDLE_CONFIG.exists():",
             f"    raise FileNotFoundError(f'Upload {bundled_config_name} (and snapshot if required) to /content first.')",
             "",
-            f"subprocess.run(['yamelias', 'run', str(BUNDLE_CONFIG), '--only', {stage!r}], check=True)",
+            *hf_export_lines,
+            "try:",
+            f"    subprocess.run(['yamelias', 'run', str(BUNDLE_CONFIG), '--only', {stage!r}], env=run_env, check=True)",
+            "finally:",
+            "    run_env.pop('HF_TOKEN', None)",
         ]
         cells.append(_code_cell(run_lines))
         pack_outputs_lines = [

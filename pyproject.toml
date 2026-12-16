@@ -41,7 +41,7 @@ preprocessing = [
     "wordcloud>=1.9",
 ]
 topic = [
-    "gensim>=4.3",
+    "gensim>=4.4",
     "pyLDAvis>=3.4",
     "spacy>=3.8",
     "spacymoji>=3.1",
@@ -68,7 +68,7 @@ llm = [
     "transformers>=4.46",
 ]
 rag = [
-    "faiss-cpu>=1.8",
+    "faiss-cpu>=1.9",
     "sentence-transformers>=3.0",
 ]
 colab = [

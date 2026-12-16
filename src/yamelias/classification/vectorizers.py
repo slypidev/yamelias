@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Callable, Iterable
 
 import numpy as np
 from sklearn.base import BaseEstimator, TransformerMixin
 
 from yamelias.core.errors import StepExecutionError
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class SentenceTransformerVectorizer(BaseEstimator, TransformerMixin):
@@ -56,7 +59,23 @@ class SentenceTransformerVectorizer(BaseEstimator, TransformerMixin):
 
         kwargs: dict[str, Any] = {}
         if self.device is not None:
-            kwargs["device"] = self.device
+            effective_device = self.device
+            if str(effective_device).lower().startswith("cuda"):
+                cuda_ok = False
+                try:
+                    import torch
+
+                    cuda_ok = bool(torch.cuda.is_available())
+                except Exception:
+                    cuda_ok = False
+                if not cuda_ok:
+                    _LOGGER.warning(
+                        "SentenceTransformerVectorizer was saved with device='%s' but CUDA is unavailable; "
+                        "falling back to 'cpu'.",
+                        effective_device,
+                    )
+                    effective_device = "cpu"
+            kwargs["device"] = effective_device
         self._model = SentenceTransformer(self.model_name, **kwargs)
         return self._model
 
