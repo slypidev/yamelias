@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,6 +24,7 @@ from yamelias.llm.formatting import (
     format_classification_prompt,
     format_sft_example,
     parse_predicted_label,
+    truncate_text_for_prompt,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -73,7 +75,7 @@ def _require_llm_deps(mode: str, *, require_peft: bool) -> dict[str, Any]:
     """Lazily import optional LLM dependencies with an actionable install error."""
     missing: list[str] = []
     mods: dict[str, Any] = {}
-    for pkg in ("torch", "transformers"):
+    for pkg in ("torch", "transformers", "accelerate"):
         try:
             mods[pkg] = __import__(pkg)
         except ImportError:
@@ -225,45 +227,57 @@ def _run_hf_encoder_backend(
 
     train_tmp = adapter_dir.parent / "_hf_tmp"
     train_tmp.mkdir(parents=True, exist_ok=True)
-    training_args = transformers.TrainingArguments(
-        output_dir=str(train_tmp),
-        num_train_epochs=float(config.epochs),
-        per_device_train_batch_size=int(config.batch_size),
-        per_device_eval_batch_size=int(config.eval_batch_size),
-        gradient_accumulation_steps=int(config.gradient_accumulation_steps),
-        learning_rate=float(config.learning_rate),
-        warmup_ratio=float(config.warmup_ratio),
-        weight_decay=float(config.weight_decay),
-        logging_strategy="epoch",
-        eval_strategy="epoch",
-        save_strategy="no",
-        fp16=use_fp16,
-        bf16=use_bf16,
-        use_cpu=(device == "cpu"),
-        dataloader_num_workers=0,
-        seed=int(runtime.random_state),
-        report_to=[],
-    )
+    try:
+        training_args = transformers.TrainingArguments(
+            output_dir=str(train_tmp),
+            num_train_epochs=float(config.epochs),
+            per_device_train_batch_size=int(config.batch_size),
+            per_device_eval_batch_size=int(config.eval_batch_size),
+            gradient_accumulation_steps=int(config.gradient_accumulation_steps),
+            learning_rate=float(config.learning_rate),
+            warmup_ratio=float(config.warmup_ratio),
+            weight_decay=float(config.weight_decay),
+            logging_strategy="epoch",
+            save_strategy="no",
+            fp16=use_fp16,
+            bf16=use_bf16,
+            use_cpu=(device == "cpu"),
+            dataloader_num_workers=0,
+            seed=int(runtime.random_state),
+            report_to=[],
+        )
 
-    trainer = transformers.Trainer(
-        model=model,
-        args=training_args,
-        train_dataset=train_ds,
-        eval_dataset=test_ds,
-        processing_class=tokenizer,
-    )
+        trainer = transformers.Trainer(
+            model=model,
+            args=training_args,
+            train_dataset=train_ds,
+            processing_class=tokenizer,
+        )
 
-    t_train = time.perf_counter()
-    trainer.train()
-    train_seconds = max(time.perf_counter() - t_train, 1e-6)
+        t_train = time.perf_counter()
+        trainer.train()
+        train_seconds = max(time.perf_counter() - t_train, 1e-6)
 
-    train_pred_out = trainer.predict(train_ds)
-    y_train_pred = np.argmax(train_pred_out.predictions, axis=-1).tolist()
+        train_pred_out = trainer.predict(train_ds)
+        train_logits = (
+            train_pred_out.predictions[0]
+            if isinstance(train_pred_out.predictions, tuple)
+            else train_pred_out.predictions
+        )
+        y_train_pred = np.argmax(train_logits, axis=-1).tolist()
 
-    t_eval = time.perf_counter()
-    test_pred_out = trainer.predict(test_ds)
-    eval_seconds = max(time.perf_counter() - t_eval, 1e-6)
-    y_test_pred = np.argmax(test_pred_out.predictions, axis=-1).tolist()
+        t_eval = time.perf_counter()
+        test_pred_out = trainer.predict(test_ds)
+        eval_seconds = max(time.perf_counter() - t_eval, 1e-6)
+        test_logits = (
+            test_pred_out.predictions[0]
+            if isinstance(test_pred_out.predictions, tuple)
+            else test_pred_out.predictions
+        )
+        y_test_pred = np.argmax(test_logits, axis=-1).tolist()
+        epoch_history = _extract_epoch_history(list(trainer.state.log_history))
+    finally:
+        shutil.rmtree(train_tmp, ignore_errors=True)
 
     if config.save_adapter:
         adapter_dir.mkdir(parents=True, exist_ok=True)
@@ -273,7 +287,7 @@ def _run_hf_encoder_backend(
     return {
         "y_train_pred": y_train_pred,
         "y_test_pred": y_test_pred,
-        "epoch_history": _extract_epoch_history(list(trainer.state.log_history)),
+        "epoch_history": epoch_history,
         "train_seconds": round(train_seconds, 4),
         "eval_seconds": round(eval_seconds, 4),
         "train_subword_tokens": int(round(train_subword_tokens * config.epochs)),
@@ -341,14 +355,26 @@ def _run_hf_causal_backend(
 
     eos_id = tokenizer.eos_token_id
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+    max_label_tokens = max(
+        (len(tokenizer.encode(lbl, add_special_tokens=False)) for lbl in label_classes),
+        default=4,
+    ) + (1 if eos_id is not None else 0)
 
     def _encode_sft_rows(texts: list[str], y_indices: np.ndarray) -> tuple[list[dict[str, list[int]]], int]:
         rows: list[dict[str, list[int]]] = []
         tok_count = 0
         for txt, y_idx in zip(texts, y_indices.tolist()):
             lbl_str = label_classes[int(y_idx)]
-            prompt_str, answer_str = format_sft_example(
+            trimmed_txt = truncate_text_for_prompt(
                 txt,
+                tokenizer,
+                label_classes,
+                max_length=config.max_length,
+                instruction=config.prompt.instruction,
+                reserve_tokens=max_label_tokens,
+            )
+            prompt_str, answer_str = format_sft_example(
+                trimmed_txt,
                 lbl_str,
                 label_classes,
                 instruction=config.prompt.instruction,
@@ -357,8 +383,6 @@ def _run_hf_causal_backend(
             answer_ids = tokenizer.encode(answer_str, add_special_tokens=False)
             if eos_id is not None:
                 answer_ids = answer_ids + [int(eos_id)]
-            max_prompt = max(1, config.max_length - len(answer_ids))
-            prompt_ids = prompt_ids[:max_prompt]
             input_ids = (prompt_ids + answer_ids)[: config.max_length]
             # Mask prompt tokens with -100 so SFT loss optimizes only the label completion.
             labels_ids = ([-100] * len(prompt_ids) + answer_ids)[: config.max_length]
@@ -401,33 +425,37 @@ def _run_hf_causal_backend(
 
     train_tmp = adapter_dir.parent / "_hf_tmp"
     train_tmp.mkdir(parents=True, exist_ok=True)
-    training_args = transformers.TrainingArguments(
-        output_dir=str(train_tmp),
-        num_train_epochs=float(config.epochs),
-        per_device_train_batch_size=int(config.batch_size),
-        gradient_accumulation_steps=int(config.gradient_accumulation_steps),
-        learning_rate=float(config.learning_rate),
-        warmup_ratio=float(config.warmup_ratio),
-        weight_decay=float(config.weight_decay),
-        logging_strategy="epoch",
-        save_strategy="no",
-        fp16=use_fp16,
-        bf16=use_bf16,
-        use_cpu=(device == "cpu"),
-        dataloader_num_workers=0,
-        seed=int(runtime.random_state),
-        report_to=[],
-    )
+    try:
+        training_args = transformers.TrainingArguments(
+            output_dir=str(train_tmp),
+            num_train_epochs=float(config.epochs),
+            per_device_train_batch_size=int(config.batch_size),
+            gradient_accumulation_steps=int(config.gradient_accumulation_steps),
+            learning_rate=float(config.learning_rate),
+            warmup_ratio=float(config.warmup_ratio),
+            weight_decay=float(config.weight_decay),
+            logging_strategy="epoch",
+            save_strategy="no",
+            fp16=use_fp16,
+            bf16=use_bf16,
+            use_cpu=(device == "cpu"),
+            dataloader_num_workers=0,
+            seed=int(runtime.random_state),
+            report_to=[],
+        )
 
-    trainer = transformers.Trainer(
-        model=model,
-        args=training_args,
-        train_dataset=_SFTDataset(train_rows),
-        data_collator=_collate,
-    )
-    t_train = time.perf_counter()
-    trainer.train()
-    train_seconds = max(time.perf_counter() - t_train, 1e-6)
+        trainer = transformers.Trainer(
+            model=model,
+            args=training_args,
+            train_dataset=_SFTDataset(train_rows),
+            data_collator=_collate,
+        )
+        t_train = time.perf_counter()
+        trainer.train()
+        train_seconds = max(time.perf_counter() - t_train, 1e-6)
+        epoch_history = _extract_epoch_history(list(trainer.state.log_history))
+    finally:
+        shutil.rmtree(train_tmp, ignore_errors=True)
 
     # Greedy batched decoding on test set (and sampled train eval for overfitting check)
     model.eval()
@@ -446,7 +474,16 @@ def _run_hf_causal_backend(
                 batch_texts = texts[i : i + bs]
                 prompts = [
                     format_classification_prompt(
-                        t, label_classes, instruction=config.prompt.instruction
+                        truncate_text_for_prompt(
+                            t,
+                            tokenizer,
+                            label_classes,
+                            max_length=config.max_length,
+                            instruction=config.prompt.instruction,
+                            reserve_tokens=max_label_tokens,
+                        ),
+                        label_classes,
+                        instruction=config.prompt.instruction,
                     )
                     for t in batch_texts
                 ]
@@ -467,7 +504,8 @@ def _run_hf_causal_backend(
                     pad_token_id=pad_id,
                 )
                 new_tokens = generated[:, prompt_width:]
-                gen_tok_total += int(new_tokens.numel())
+                # Exclude pad tokens after early-stopping EOS when measuring decode throughput.
+                gen_tok_total += int((new_tokens != pad_id).sum().item())
                 decoded = tokenizer.batch_decode(new_tokens, skip_special_tokens=True)
                 for text_out in decoded:
                     parsed = parse_predicted_label(text_out, label_classes)
@@ -494,7 +532,7 @@ def _run_hf_causal_backend(
         "y_train_pred": y_train_pred,
         "y_train_true_slice": split.y_train[:train_eval_cap].tolist(),
         "y_test_pred": y_test_pred,
-        "epoch_history": _extract_epoch_history(list(trainer.state.log_history)),
+        "epoch_history": epoch_history,
         "train_seconds": round(train_seconds, 4),
         "eval_seconds": round(eval_seconds, 4),
         "train_subword_tokens": int(round(train_subword_tokens * config.epochs)),
@@ -708,6 +746,9 @@ def run_llm_finetuning(
         "base_model": config.base_model,
         "label_classes": label_classes,
         "lora": config.lora.model_dump(mode="json"),
+        "qlora": config.qlora.model_dump(mode="json"),
+        "prompt": config.prompt.model_dump(mode="json"),
+        "split": config.split.model_dump(mode="json"),
         "max_length": config.max_length,
         "metrics": metrics,
         "epoch_history": raw_out.get("epoch_history", []),

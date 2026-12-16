@@ -12,12 +12,13 @@ from pydantic import ValidationError
 
 from yamelias.cli.runner import run_pipeline
 from yamelias.colab.runner import ColabStepRunner
-from yamelias.core.config import LLMConfig, LLMLoRAConfig, LLMQLoRAConfig, RuntimeConfig
-from yamelias.core.errors import StepExecutionError
+from yamelias.core.config import LLMConfig, LLMLoRAConfig, LLMQLoRAConfig, RuntimeConfig, load_and_validate_config
+from yamelias.core.errors import ConfigError, StepExecutionError
 from yamelias.llm.formatting import (
     format_classification_prompt,
     format_sft_example,
     parse_predicted_label,
+    truncate_text_for_prompt,
 )
 from yamelias.llm.pipeline import _require_llm_deps, _resolve_precision, run_llm_finetuning
 from yamelias.report.charts import build_llm_training_curve_chart
@@ -30,9 +31,21 @@ class TestLLMFineTuningPhase4(unittest.TestCase):
         cfg = LLMConfig(enabled=True, base_model="distilbert-base-uncased", hf_token_env="HF_TOKEN")
         self.assertEqual(cfg.hf_token_env, "HF_TOKEN")
 
-        # Literal hf_... token rejected
-        with self.assertRaises(ValidationError):
-            LLMConfig(enabled=True, hf_token_env="hf_aBcDeFgHiJkLmNoPqRsTuVwXyZ")
+        # Regression B1: literal hf_... token rejected AND NEVER echoed in error message
+        secret_tok = "hf_aBcDeFgHiJkLmNoPqRsTuVwXyZ012345"
+        with self.assertRaises(ValidationError) as v_ctx:
+            LLMConfig(enabled=True, hf_token_env=secret_tok)
+        self.assertNotIn(secret_tok, str(v_ctx.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_cfg = Path(tmp) / "bad_tok.yml"
+            bad_cfg.write_text(
+                yaml.safe_dump({"llm": {"enabled": True, "hf_token_env": secret_tok}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError) as c_ctx:
+                load_and_validate_config(bad_cfg)
+            self.assertNotIn(secret_tok, str(c_ctx.exception))
 
         # Empty base_model rejected
         with self.assertRaises(ValidationError):
@@ -74,6 +87,30 @@ class TestLLMFineTuningPhase4(unittest.TestCase):
         # Hallucinated label returns None
         self.assertIsNone(parse_predicted_label("I am not sure about this article.", ["fake", "real"]))
         self.assertIsNone(parse_predicted_label("", ["fake", "real"]))
+
+        # Regression B2: long text truncation trims document body ONLY so '### Label:' always survives
+        class _WordTokenizer:
+            def encode(self, text: str, add_special_tokens: bool = True) -> list[str]:
+                toks = text.split()
+                return (["<bos>"] + toks) if add_special_tokens else toks
+
+            def decode(self, ids: list[str], skip_special_tokens: bool = True) -> str:
+                return " ".join(t for t in ids if not (skip_special_tokens and t == "<bos>"))
+
+        tok = _WordTokenizer()
+        long_article = " ".join(f"word{i}" for i in range(400))
+        trimmed = truncate_text_for_prompt(
+            long_article,
+            tok,
+            ["fake", "real"],
+            max_length=64,
+            reserve_tokens=4,
+        )
+        final_prompt = format_classification_prompt(trimmed, ["fake", "real"])
+        self.assertTrue(final_prompt.endswith("### Label:\n"))
+        self.assertLessEqual(len(tok.encode(final_prompt, add_special_tokens=True)) + 4, 64)
+        self.assertIn("word0", final_prompt)
+        self.assertNotIn("word399", final_prompt)
 
     def test_missing_deps_qlora_cpu_guard_and_precision_resolution(self):
         # Missing optional packages raise structured YAM-RUN-010

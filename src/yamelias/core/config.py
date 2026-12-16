@@ -661,7 +661,7 @@ class LLMConfig(BaseModel):
                 cleaned.startswith("hf_") and len(cleaned) >= 16
             ):
                 raise ValueError(
-                    f"llm.hf_token_env must be an environment variable name (e.g. 'HF_TOKEN'), not a literal token: '{self.hf_token_env}'."
+                    "llm.hf_token_env must be an environment variable name (e.g. 'HF_TOKEN'), not a literal token."
                 )
             self.hf_token_env = cleaned
         if self.mode == "causal_qlora":

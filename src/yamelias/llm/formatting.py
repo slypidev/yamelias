@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Sequence
+from typing import Any, Sequence
 
 
 def format_classification_prompt(
@@ -21,6 +21,25 @@ def format_classification_prompt(
         f"### Text:\n{cleaned_text}\n\n"
         "### Label:\n"
     )
+
+
+def truncate_text_for_prompt(
+    text: str,
+    tokenizer: Any,
+    labels: Sequence[str],
+    *,
+    max_length: int,
+    instruction: str = "Classify the following text into exactly one of the allowed labels.",
+    reserve_tokens: int = 8,
+) -> str:
+    """Truncate ONLY the document body so the ``### Label:`` suffix is never cut off."""
+    empty_prompt = format_classification_prompt("", labels, instruction=instruction)
+    template_tokens = len(tokenizer.encode(empty_prompt, add_special_tokens=True))
+    body_budget = max(1, int(max_length) - template_tokens - max(0, int(reserve_tokens)))
+    body_ids = tokenizer.encode(str(text or "").strip(), add_special_tokens=False)
+    if len(body_ids) <= body_budget:
+        return str(text or "").strip()
+    return str(tokenizer.decode(body_ids[:body_budget], skip_special_tokens=True)).strip()
 
 
 def format_sft_example(
