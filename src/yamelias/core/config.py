@@ -68,7 +68,7 @@ def _check_literal_passwords(raw: Any, origin: str = "") -> None:
 
 
 def _default_n_jobs() -> int:
-    return min(2, os.cpu_count() or 1)
+    return min(4, os.cpu_count() or 1)
 
 
 class RuntimeConfig(BaseModel):
@@ -78,6 +78,9 @@ class RuntimeConfig(BaseModel):
     random_state: int = 42
     experiments_dir: str = "experiments"
     parallel_stages: bool = False
+    device: Literal["auto", "cpu", "cuda"] = "auto"
+    benchmark: bool = False
+    cache_pipelines: bool = True
 
 
 class PluginsConfig(BaseModel):

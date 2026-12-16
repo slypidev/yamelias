@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -285,7 +286,10 @@ def run_topic_modeling(
         ) + dropped_summaries
 
     from gensim import corpora
-    from gensim.models import CoherenceModel, LdaModel
+    from gensim.models import CoherenceModel, LdaModel, LdaMulticore
+
+    use_multicore = os.name != "nt" and runtime.n_jobs > 1
+    coherence_procs = min(runtime.n_jobs, 4) if use_multicore else 1
 
     summaries: list[TopicLabelSummary] = []
     for label_val, group in balanced.groupby(config.label_column, sort=True):
@@ -331,20 +335,39 @@ def run_topic_modeling(
         trials: list[dict[str, Any]] = []
         models_by_k: dict[int, LdaModel] = {}
         for k in topic_range:
-            lda = LdaModel(
-                corpus=corpus,
-                id2word=dictionary,
-                num_topics=k,
-                random_state=runtime.random_state,
-                passes=5,
-            )
+            if use_multicore and len(corpus) >= 50:
+                try:
+                    lda = LdaMulticore(
+                        corpus=corpus,
+                        id2word=dictionary,
+                        num_topics=k,
+                        random_state=runtime.random_state,
+                        passes=5,
+                        workers=max(1, min(runtime.n_jobs, 4) - 1),
+                    )
+                except Exception:
+                    lda = LdaModel(
+                        corpus=corpus,
+                        id2word=dictionary,
+                        num_topics=k,
+                        random_state=runtime.random_state,
+                        passes=5,
+                    )
+            else:
+                lda = LdaModel(
+                    corpus=corpus,
+                    id2word=dictionary,
+                    num_topics=k,
+                    random_state=runtime.random_state,
+                    passes=5,
+                )
             log_perp = float(lda.log_perplexity(corpus))
             coherence_model = CoherenceModel(
                 model=lda,
                 texts=tokenized,
                 dictionary=dictionary,
                 coherence="c_v",
-                processes=1,
+                processes=coherence_procs,
             )
             coherence = float(coherence_model.get_coherence())
             trials.append(

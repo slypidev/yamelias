@@ -50,12 +50,22 @@ def validate_cmd(config_path: str, check_files: bool) -> None:
     default=None,
     help="Run only a single pipeline stage.",
 )
-def run_cmd(config_path: str, only_stage: str | None) -> None:
+@click.option(
+    "--benchmark",
+    is_flag=True,
+    default=False,
+    help="Emit hardware & throughput benchmark.json and HTML report for this run.",
+)
+def run_cmd(config_path: str, only_stage: str | None, benchmark: bool) -> None:
     """Validate and execute all enabled pipeline stages (or one stage with --only)."""
     from yamelias.cli.runner import run_pipeline
 
     try:
-        result = run_pipeline(config_path, only_stage=only_stage)  # type: ignore[arg-type]
+        result = run_pipeline(
+            config_path,
+            only_stage=only_stage,  # type: ignore[arg-type]
+            benchmark=True if benchmark else None,
+        )
     except YameliasError as exc:
         click.echo(str(exc), err=True)
         sys.exit(1)
@@ -217,6 +227,37 @@ def colab_pack_cmd(config_path: str, stage: str, output_dir: str) -> None:
         f"Packed Colab bundle for '{bundle.stage}' at {bundle.bundle_dir} "
         f"(notebook: {bundle.notebook_path.name}). Open/run it via colab-mcp or Google Colab UI."
     )
+
+
+@cli.command("benchmark")
+@click.option("--n-docs", default=1000, show_default=True, type=int, help="Synthetic documents for the probe.")
+@click.option(
+    "--device",
+    default="auto",
+    show_default=True,
+    type=click.Choice(["auto", "cpu", "cuda"]),
+    help="Target compute device for hardware probe.",
+)
+@click.option("--n-jobs", default=1, show_default=True, type=int, help="Worker budget reported in probe.")
+@click.option(
+    "--output-dir",
+    default=None,
+    type=click.Path(exists=False),
+    help="Optional directory to write benchmark_probe.json and HTML report.",
+)
+def benchmark_cmd(n_docs: int, device: str, n_jobs: int, output_dir: str | None) -> None:
+    """Run a quick hardware & NLP throughput probe on this machine."""
+    import json
+
+    from yamelias.core.benchmark import run_hardware_benchmark_probe
+
+    result = run_hardware_benchmark_probe(
+        n_docs=n_docs,
+        requested_device=device,  # type: ignore[arg-type]
+        n_jobs=max(1, n_jobs),
+        output_dir=output_dir,
+    )
+    click.echo(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

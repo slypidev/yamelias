@@ -746,3 +746,57 @@ def build_run_comparison_chart(
         yaxis={"range": [0, 1.08]},
     )
     return fig
+
+
+def build_benchmark_stage_chart(stages: list[dict[str, Any]]) -> go.Figure | None:
+    """Dual-axis chart showing wall time (bars) and corpus tokens/s (line) per stage."""
+    if not stages:
+        return None
+
+    names = [str(s.get("stage", "")) for s in stages]
+    walls = [float(s.get("wall_seconds", 0.0)) for s in stages]
+    tok_rates = [
+        float(s["corpus_tokens_per_sec"]) if s.get("corpus_tokens_per_sec") is not None else None
+        for s in stages
+    ]
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Bar(
+            name="Wall Time (s)",
+            x=names,
+            y=walls,
+            marker_color=_PALETTE[0],
+            text=[f"{w:.2f}s" for w in walls],
+            textposition="outside",
+            hovertemplate="%{x}<br>Wall Time: %{y:.3f}s<extra></extra>",
+        )
+    )
+    has_tok = any(v is not None for v in tok_rates)
+    if has_tok:
+        fig.add_trace(
+            go.Scatter(
+                name="Corpus Tokens/s",
+                x=names,
+                y=tok_rates,
+                mode="lines+markers",
+                yaxis="y2",
+                line={"color": _PALETTE[2], "width": 2.4},
+                marker={"size": 8, "symbol": "diamond"},
+                hovertemplate="%{x}<br>Throughput: %{y:,.0f} tok/s<extra></extra>",
+            )
+        )
+
+    layout_kwargs = _base_layout(title="Stage Wall Time & Corpus Throughput", height=380)
+    layout_kwargs["xaxis"] = {"type": "category", "automargin": True}
+    layout_kwargs["yaxis"] = {"title": "Wall Time (seconds)", "rangemode": "tozero"}
+    if has_tok:
+        layout_kwargs["yaxis2"] = {
+            "title": "Corpus Tokens / sec",
+            "overlaying": "y",
+            "side": "right",
+            "showgrid": False,
+            "rangemode": "tozero",
+        }
+    fig.update_layout(**layout_kwargs)
+    return fig

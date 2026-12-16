@@ -10,8 +10,9 @@ from typing import Any, Literal
 
 import pandas as pd
 
+from yamelias.core.benchmark import RunBenchmarkTracker, count_corpus_tokens
 from yamelias.core.config import PipelineConfig, RuntimeConfig, load_and_validate_config
-from yamelias.core.manifest import sha256_dataframe, write_manifest
+from yamelias.core.manifest import sha256_dataframe, sha256_file, write_manifest
 from yamelias.core.plugins import PluginRegistry
 from yamelias.core.storage import StorageAdapter
 from yamelias.report.engine import ReportEngine
@@ -260,12 +261,27 @@ def _execute_classification_stage(
     rep.add_label("Metrics Table", hide_label_badge=True)
     rep.add_section("Metrics Table", "Full Classification Metrics")
     rep.add_df_as_table("Metrics Table", "Full Classification Metrics", cls_result.results_df)
+    model_speeds: list[dict[str, Any]] = []
+    if not cls_result.results_df.empty:
+        for _, row in cls_result.results_df.iterrows():
+            model_speeds.append(
+                {
+                    "pipeline": f"{row['vectorizer']} · {row['model_name']}",
+                    "fit_seconds": row.get("fit_seconds", "—"),
+                    "predict_seconds": row.get("predict_seconds", "—"),
+                    "predict_docs_per_sec": row.get("predict_docs_per_sec", "—"),
+                    "predict_ms_per_doc": row.get("predict_ms_per_doc", "—"),
+                    "model_size_mb": row.get("model_size_mb", "—"),
+                }
+            )
+
     html_p, _ = rep.render()
     return {
         "report": str(html_p),
         "artifacts": artifacts,
         "label_classes": cls_result.label_classes,
         "model_paths": {slug: info["path"] for slug, info in cls_result.model_artifacts.items()},
+        "model_speeds": model_speeds,
     }
 
 
@@ -276,6 +292,7 @@ def run_pipeline(
     detect_language: bool = True,
     use_spacy_topic: bool = True,
     plugin_registry: PluginRegistry | None = None,
+    benchmark: bool | None = None,
 ) -> dict[str, Any]:
     """Validate and execute enabled stages (or a single ``only_stage``) in ``config_path``."""
     cfg = load_and_validate_config(
@@ -305,6 +322,16 @@ def run_pipeline(
     artifacts_map: dict[str, str] = {}
     model_metadata: dict[str, Any] = {}
     corpus_df: pd.DataFrame | None = None
+    benchmark_enabled = cfg.runtime.benchmark if benchmark is None else bool(benchmark)
+    tracker = (
+        RunBenchmarkTracker(
+            run_id=run_id,
+            requested_device=cfg.runtime.device,
+            n_jobs=cfg.runtime.n_jobs,
+        )
+        if benchmark_enabled
+        else None
+    )
 
     # Stage 1: Preprocessing
     if run_prep:
@@ -313,13 +340,28 @@ def run_pipeline(
         prep_dir = run_dir / "preprocessing"
         prep_dir.mkdir(parents=True, exist_ok=True)
 
-        corpus_df, profiles = run_preprocessing(
-            cfg.preprocessing,
-            detect_language=detect_language,
-            random_state=cfg.runtime.random_state,
-            plugin_registry=registry,
-        )
-        storage.write(corpus_df)
+        if tracker is not None:
+            with tracker.track("preprocessing") as bench_rec:
+                corpus_df, profiles = run_preprocessing(
+                    cfg.preprocessing,
+                    detect_language=detect_language,
+                    random_state=cfg.runtime.random_state,
+                    plugin_registry=registry,
+                    n_jobs=cfg.runtime.n_jobs,
+                )
+                storage.write(corpus_df)
+                bench_rec.docs_processed = len(corpus_df)
+                if "content" in corpus_df.columns:
+                    bench_rec.corpus_tokens = count_corpus_tokens(corpus_df["content"].tolist())
+        else:
+            corpus_df, profiles = run_preprocessing(
+                cfg.preprocessing,
+                detect_language=detect_language,
+                random_state=cfg.runtime.random_state,
+                plugin_registry=registry,
+                n_jobs=cfg.runtime.n_jobs,
+            )
+            storage.write(corpus_df)
         summary["corpus_rows"] = len(corpus_df)
 
         if profiles:
@@ -472,12 +514,22 @@ def run_pipeline(
         from yamelias.report.wordclouds import build_wordcloud_html_widget, generate_wordclouds
 
         wc_dir = run_dir / "artifacts" / "wordclouds"
-        wc_artifacts = generate_wordclouds(
-            corpus_df,
-            cfg.wordclouds,
-            output_dir=wc_dir,
-            random_state=cfg.runtime.random_state,
-        )
+        if tracker is not None:
+            wc_tokens = count_corpus_tokens(corpus_df["content"].tolist()) if "content" in corpus_df.columns else 0
+            with tracker.track("wordclouds", docs=len(corpus_df), corpus_tokens=wc_tokens):
+                wc_artifacts = generate_wordclouds(
+                    corpus_df,
+                    cfg.wordclouds,
+                    output_dir=wc_dir,
+                    random_state=cfg.runtime.random_state,
+                )
+        else:
+            wc_artifacts = generate_wordclouds(
+                corpus_df,
+                cfg.wordclouds,
+                output_dir=wc_dir,
+                random_state=cfg.runtime.random_state,
+            )
         if wc_artifacts:
             wc_rep = ReportEngine(title="Wordclouds Report", output_dir=wc_dir)
             for art in wc_artifacts:
@@ -495,6 +547,26 @@ def run_pipeline(
             summary["reports"].append(str(wc_html))
             summary["wordclouds"] = [str(art.image_path) for art in wc_artifacts]
 
+    def _run_topic_tracked(rt: RuntimeConfig) -> dict[str, Any]:
+        assert corpus_df is not None
+        if tracker is None:
+            return _execute_topic_stage(corpus_df, cfg, rt, run_dir, use_spacy_topic=use_spacy_topic)
+        t_col = cfg.topic_modeling.content_column
+        toks = count_corpus_tokens(corpus_df[t_col].tolist()) if t_col in corpus_df.columns else 0
+        with tracker.track("topic_modeling", docs=len(corpus_df), corpus_tokens=toks):
+            return _execute_topic_stage(corpus_df, cfg, rt, run_dir, use_spacy_topic=use_spacy_topic)
+
+    def _run_cls_tracked(rt: RuntimeConfig) -> dict[str, Any]:
+        assert corpus_df is not None
+        if tracker is None:
+            return _execute_classification_stage(corpus_df, cfg, rt, run_dir)
+        c_col = cfg.classification.content_column
+        toks = count_corpus_tokens(corpus_df[c_col].tolist()) if c_col in corpus_df.columns else 0
+        with tracker.track("classification", docs=len(corpus_df), corpus_tokens=toks) as bench_rec:
+            out = _execute_classification_stage(corpus_df, cfg, rt, run_dir)
+            bench_rec.extra["models_evaluated"] = len(out.get("model_speeds", []))
+            return out
+
     # Stages 2 & 3: Topic Modeling and Classification (concurrent only when n_jobs >= 2)
     if (
         run_topic
@@ -507,39 +579,36 @@ def run_pipeline(
             update={"n_jobs": max(1, cfg.runtime.n_jobs // 2)}
         )
         with ThreadPoolExecutor(max_workers=2) as pool:
-            topic_fut = pool.submit(
-                _execute_topic_stage,
-                corpus_df,
-                cfg,
-                per_stage_runtime,
-                run_dir,
-                use_spacy_topic=use_spacy_topic,
-            )
-            cls_fut = pool.submit(
-                _execute_classification_stage,
-                corpus_df,
-                cfg,
-                per_stage_runtime,
-                run_dir,
-            )
+            topic_fut = pool.submit(_run_topic_tracked, per_stage_runtime)
+            cls_fut = pool.submit(_run_cls_tracked, per_stage_runtime)
             topic_out = topic_fut.result()
             cls_out = cls_fut.result()
         summary["reports"].extend([topic_out["report"], cls_out["report"]])
         artifacts_map.update(cls_out["artifacts"])
         summary["model_paths"].update(cls_out["model_paths"])
         model_metadata["label_classes"] = cls_out["label_classes"]
+        if tracker is not None:
+            tracker.set_model_speeds(cls_out.get("model_speeds", []))
     else:
         if run_topic and corpus_df is not None:
-            topic_out = _execute_topic_stage(
-                corpus_df, cfg, cfg.runtime, run_dir, use_spacy_topic=use_spacy_topic
-            )
+            topic_out = _run_topic_tracked(cfg.runtime)
             summary["reports"].append(topic_out["report"])
         if run_cls and corpus_df is not None:
-            cls_out = _execute_classification_stage(corpus_df, cfg, cfg.runtime, run_dir)
+            cls_out = _run_cls_tracked(cfg.runtime)
             summary["reports"].append(cls_out["report"])
             artifacts_map.update(cls_out["artifacts"])
             summary["model_paths"].update(cls_out["model_paths"])
             model_metadata["label_classes"] = cls_out["label_classes"]
+            if tracker is not None:
+                tracker.set_model_speeds(cls_out.get("model_speeds", []))
+
+    if tracker is not None:
+        bench_dir = run_dir / "benchmark"
+        bench_json = tracker.write_json(run_dir / "benchmark.json")
+        bench_html, _ = tracker.render_report(bench_dir)
+        artifacts_map["benchmark"] = sha256_file(bench_json)
+        summary["benchmark"] = str(bench_json)
+        summary["reports"].append(str(bench_html))
 
     if cfg.preprocessing.datasets:
         first_ds = cfg.preprocessing.datasets[0]

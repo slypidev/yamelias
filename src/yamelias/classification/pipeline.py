@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,6 +44,7 @@ from sklearn.tree import DecisionTreeClassifier
 
 from yamelias.classification.search import OptunaSearchRunner, build_halving_searcher
 from yamelias.classification.vectorizers import SentenceTransformerVectorizer
+from yamelias.core.benchmark import detect_hardware
 from yamelias.core.config import (
     ClassificationConfig,
     CVConfig,
@@ -105,19 +107,29 @@ CV_MAP: dict[str, tuple[type[Any], bool]] = {
 }
 
 
-def _make_model(class_name: str, *, num_classes: int, random_state: int) -> BaseEstimator:
+def _make_model(
+    class_name: str,
+    *,
+    num_classes: int,
+    random_state: int,
+    device: str = "cpu",
+) -> BaseEstimator:
     """Instantiate a classifier with safe single-thread defaults to prevent oversubscription."""
     if class_name == "XGBClassifier":
         from xgboost import XGBClassifier
 
         objective = "binary:logistic" if num_classes <= 2 else "multi:softprob"
         eval_metric = "logloss" if num_classes <= 2 else "mlogloss"
-        return XGBClassifier(
-            objective=objective,
-            n_jobs=1,
-            random_state=random_state,
-            eval_metric=eval_metric,
-        )
+        xgb_kwargs: dict[str, Any] = {
+            "objective": objective,
+            "n_jobs": 1,
+            "random_state": random_state,
+            "eval_metric": eval_metric,
+            "tree_method": "hist",
+        }
+        if device == "cuda":
+            xgb_kwargs["device"] = "cuda"
+        return XGBClassifier(**xgb_kwargs)
     if class_name == "LGBMClassifier":
         from lightgbm import LGBMClassifier
 
@@ -202,6 +214,8 @@ def build_search_pipelines(
     vectorizers: dict[str, VectorizerSpecConfig],
     num_classes: int,
     random_state: int,
+    device: str = "cpu",
+    memory: Any = None,
 ) -> list[PipelineSpec]:
     """Build vectorizer x model sklearn Pipelines without mutating caller configs."""
     specs: list[PipelineSpec] = []
@@ -218,7 +232,12 @@ def build_search_pipelines(
         for model_id, model_cfg in models.items():
             if model_id in vec_cfg.incompatible_models:
                 continue
-            steps: list[tuple[str, Any]] = [(vec_name, vec_cls())]
+            vec_instance = (
+                SentenceTransformerVectorizer(device=device)
+                if vec_name == "SentenceTransformerVectorizer" and device == "cuda"
+                else vec_cls()
+            )
+            steps: list[tuple[str, Any]] = [(vec_name, vec_instance)]
             if model_id in vec_cfg.needs_dense:
                 steps.append(("to_dense", DenseTransformer()))
             steps.append(
@@ -228,6 +247,7 @@ def build_search_pipelines(
                         model_cfg.class_name,
                         num_classes=num_classes,
                         random_state=random_state,
+                        device=device,
                     ),
                 )
             )
@@ -237,7 +257,7 @@ def build_search_pipelines(
                     model_id=model_id,
                     model_name=model_cfg.name,
                     vectorizer_name=vec_name,
-                    pipeline=Pipeline(steps),
+                    pipeline=Pipeline(steps, memory=memory),
                     param_grid=param_grid,
                 )
             )
@@ -282,155 +302,184 @@ def run_classification(
             max_elements=config.elements,
         )
 
+    hw = detect_hardware(runtime.device)
+    resolved_device = hw.resolved_device
     num_classes = len(split.label_encoder.classes_)
     cv_splitter = build_cv_splitter(config.cv, random_state=runtime.random_state)
-    specs = build_search_pipelines(
-        models=config.models,
-        vectorizers=config.vectorizers,
-        num_classes=num_classes,
-        random_state=runtime.random_state,
-    )
-    if not specs:
-        raise StepExecutionError(
-            code="YAM-RUN-003",
-            origin="classification",
-            cause="No compatible vectorizer/model pairs were configured.",
+
+    cache_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    pipe_memory: Any = None
+    if runtime.cache_pipelines:
+        cache_tmp_dir = tempfile.TemporaryDirectory(prefix="yamelias_pipe_cache_")
+        pipe_memory = joblib.Memory(location=cache_tmp_dir.name, verbose=0)
+
+    try:
+        specs = build_search_pipelines(
+            models=config.models,
+            vectorizers=config.vectorizers,
+            num_classes=num_classes,
+            random_state=runtime.random_state,
+            device=resolved_device,
+            memory=pipe_memory,
         )
-
-    out_path = Path(output_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-    requested_jobs = int(config.search.parameters.get("n_jobs", runtime.n_jobs))
-    n_jobs = runtime.n_jobs if requested_jobs < 1 else min(requested_jobs, runtime.n_jobs)
-
-    needs_groups = config.cv.method in {"group_kfold", "stratified_group_kfold"}
-    fit_kwargs: dict[str, Any] = {}
-    if needs_groups:
-        if split.train_groups is None:
-            raise DataError(
-                code="YAM-DAT-005",
-                origin="classification.cv",
-                cause=f"CV method '{config.cv.method}' requires a 'source_dataset' column for groups.",
-                hint="Run preprocessing so 'source_dataset' is populated, or choose a non-grouped CV method.",
-            )
-        unique_groups = len(set(split.train_groups.tolist()))
-        n_splits = int(config.cv.parameters.get("n_splits", 5))
-        if unique_groups < n_splits:
-            raise DataError(
-                code="YAM-DAT-005",
-                origin="classification.cv",
-                cause=f"CV method '{config.cv.method}' needs at least {n_splits} groups; found {unique_groups}.",
-                hint="Lower cv.parameters.n_splits or include more source datasets.",
-            )
-        fit_kwargs["groups"] = split.train_groups
-
-    records: list[dict[str, Any]] = []
-    artifacts: dict[str, dict[str, str]] = {}
-    failure_rows: list[dict[str, Any]] = []
-    confusion_matrices: dict[str, list[list[int]]] = {}
-    label_indices = list(range(len(split.label_encoder.classes_)))
-
-    for spec in specs:
-        search_kwargs = copy.deepcopy(config.search.parameters)
-        search_kwargs["n_jobs"] = n_jobs
-        search_kwargs.setdefault("scoring", "f1_macro")
-
-        if config.search.method == "randomized":
-            search_kwargs.setdefault("random_state", runtime.random_state)
-            searcher = RandomizedSearchCV(
-                estimator=spec.pipeline,
-                param_distributions=spec.param_grid,
-                cv=cv_splitter,
-                **search_kwargs,
-            )
-        elif config.search.method in {"halving_grid", "halving_random"}:
-            searcher = build_halving_searcher(
-                config.search.method,
-                estimator=spec.pipeline,
-                param_grid=spec.param_grid,
-                cv=cv_splitter,
-                search_kwargs=search_kwargs,
-                random_state=runtime.random_state,
-            )
-        elif config.search.method == "optuna":
-            optuna_kwargs = copy.deepcopy(config.search.parameters)
-            searcher = OptunaSearchRunner(
-                estimator=spec.pipeline,
-                param_grid=spec.param_grid,
-                cv=cv_splitter,
-                scoring=str(optuna_kwargs.get("scoring", "f1_macro")),
-                n_trials=int(optuna_kwargs.get("n_trials", optuna_kwargs.get("n_iter", 10))),
-                pruner=str(optuna_kwargs.get("pruner", "median")),
-                random_state=int(optuna_kwargs.get("random_state", runtime.random_state)),
-                timeout=optuna_kwargs.get("timeout"),
-            )
-        else:
-            search_kwargs.pop("n_iter", None)
-            search_kwargs.pop("random_state", None)
-            searcher = GridSearchCV(
-                estimator=spec.pipeline,
-                param_grid=spec.param_grid,
-                cv=cv_splitter,
-                **search_kwargs,
+        if not specs:
+            raise StepExecutionError(
+                code="YAM-RUN-003",
+                origin="classification",
+                cause="No compatible vectorizer/model pairs were configured.",
             )
 
-        t0 = time.perf_counter()
-        searcher.fit(split.x_train, split.y_train, **fit_kwargs)
-        elapsed = round(time.perf_counter() - t0, 4)
+        out_path = Path(output_dir)
+        out_path.mkdir(parents=True, exist_ok=True)
+        requested_jobs = int(config.search.parameters.get("n_jobs", runtime.n_jobs))
+        n_jobs = runtime.n_jobs if requested_jobs < 1 else min(requested_jobs, runtime.n_jobs)
 
-        best_model = searcher.best_estimator_
-        y_train_pred = best_model.predict(split.x_train)
-        y_pred = best_model.predict(split.x_test)
-        train_f1 = round(float(f1_score(split.y_train, y_train_pred, average="macro", zero_division=0)), 6)
-        test_f1 = round(float(f1_score(split.y_test, y_pred, average="macro", zero_division=0)), 6)
-
-        slug = f"{spec.vectorizer_name}_{spec.model_id}".replace(" ", "_")
-        confusion_matrices[slug] = [
-            [int(v) for v in row]
-            for row in confusion_matrix(split.y_test, y_pred, labels=label_indices).tolist()
-        ]
-        model_file = out_path / f"{slug}.joblib"
-        joblib.dump(best_model, model_file)
-        artifacts[slug] = {
-            "path": str(model_file),
-            "sha256": sha256_file(model_file),
-        }
-
-        records.append(
-            {
-                "model_id": spec.model_id,
-                "model_name": spec.model_name,
-                "vectorizer": spec.vectorizer_name,
-                "cv_best_score": round(float(searcher.best_score_), 6),
-                "train_f1_macro": train_f1,
-                "test_accuracy": round(float(accuracy_score(split.y_test, y_pred)), 6),
-                "test_precision_macro": round(
-                    float(precision_score(split.y_test, y_pred, average="macro", zero_division=0)),
-                    6,
-                ),
-                "test_recall_macro": round(
-                    float(recall_score(split.y_test, y_pred, average="macro", zero_division=0)),
-                    6,
-                ),
-                "test_f1_macro": test_f1,
-                "f1_gap": round(test_f1 - train_f1, 6),
-                "fit_seconds": elapsed,
-                "best_params": str(searcher.best_params_),
-            }
-        )
-
-        # Record misclassified test samples for failure analysis reports.
-        y_true_labels = split.label_encoder.inverse_transform(split.y_test)
-        y_pred_labels = split.label_encoder.inverse_transform(y_pred)
-        for text, true_lbl, pred_lbl in zip(split.x_test.tolist(), y_true_labels, y_pred_labels):
-            if true_lbl != pred_lbl:
-                failure_rows.append(
-                    {
-                        "model": slug,
-                        "true_label": str(true_lbl),
-                        "predicted_label": str(pred_lbl),
-                        "text": text,
-                    }
+        needs_groups = config.cv.method in {"group_kfold", "stratified_group_kfold"}
+        fit_kwargs: dict[str, Any] = {}
+        if needs_groups:
+            if split.train_groups is None:
+                raise DataError(
+                    code="YAM-DAT-005",
+                    origin="classification.cv",
+                    cause=f"CV method '{config.cv.method}' requires a 'source_dataset' column for groups.",
+                    hint="Run preprocessing so 'source_dataset' is populated, or choose a non-grouped CV method.",
                 )
+            unique_groups = len(set(split.train_groups.tolist()))
+            n_splits = int(config.cv.parameters.get("n_splits", 5))
+            if unique_groups < n_splits:
+                raise DataError(
+                    code="YAM-DAT-005",
+                    origin="classification.cv",
+                    cause=f"CV method '{config.cv.method}' needs at least {n_splits} groups; found {unique_groups}.",
+                    hint="Lower cv.parameters.n_splits or include more source datasets.",
+                )
+            fit_kwargs["groups"] = split.train_groups
+
+        records: list[dict[str, Any]] = []
+        artifacts: dict[str, dict[str, str]] = {}
+        failure_rows: list[dict[str, Any]] = []
+        confusion_matrices: dict[str, list[list[int]]] = {}
+        label_indices = list(range(len(split.label_encoder.classes_)))
+
+        for spec in specs:
+            search_kwargs = copy.deepcopy(config.search.parameters)
+            search_kwargs["n_jobs"] = n_jobs
+            search_kwargs.setdefault("scoring", "f1_macro")
+
+            if config.search.method == "randomized":
+                search_kwargs.setdefault("random_state", runtime.random_state)
+                searcher = RandomizedSearchCV(
+                    estimator=spec.pipeline,
+                    param_distributions=spec.param_grid,
+                    cv=cv_splitter,
+                    **search_kwargs,
+                )
+            elif config.search.method in {"halving_grid", "halving_random"}:
+                searcher = build_halving_searcher(
+                    config.search.method,
+                    estimator=spec.pipeline,
+                    param_grid=spec.param_grid,
+                    cv=cv_splitter,
+                    search_kwargs=search_kwargs,
+                    random_state=runtime.random_state,
+                )
+            elif config.search.method == "optuna":
+                optuna_kwargs = copy.deepcopy(config.search.parameters)
+                searcher = OptunaSearchRunner(
+                    estimator=spec.pipeline,
+                    param_grid=spec.param_grid,
+                    cv=cv_splitter,
+                    scoring=str(optuna_kwargs.get("scoring", "f1_macro")),
+                    n_trials=int(optuna_kwargs.get("n_trials", optuna_kwargs.get("n_iter", 10))),
+                    pruner=str(optuna_kwargs.get("pruner", "median")),
+                    random_state=int(optuna_kwargs.get("random_state", runtime.random_state)),
+                    timeout=optuna_kwargs.get("timeout"),
+                )
+            else:
+                search_kwargs.pop("n_iter", None)
+                search_kwargs.pop("random_state", None)
+                searcher = GridSearchCV(
+                    estimator=spec.pipeline,
+                    param_grid=spec.param_grid,
+                    cv=cv_splitter,
+                    **search_kwargs,
+                )
+
+            t0 = time.perf_counter()
+            searcher.fit(split.x_train, split.y_train, **fit_kwargs)
+            elapsed = round(time.perf_counter() - t0, 4)
+
+            best_model = searcher.best_estimator_
+            if hasattr(best_model, "memory"):
+                best_model.memory = None
+
+            y_train_pred = best_model.predict(split.x_train)
+            t_pred = time.perf_counter()
+            y_pred = best_model.predict(split.x_test)
+            pred_elapsed = max(time.perf_counter() - t_pred, 1e-6)
+            n_test_docs = max(1, len(split.x_test))
+            pred_docs_per_sec = round(n_test_docs / pred_elapsed, 2)
+            pred_ms_per_doc = round((pred_elapsed / n_test_docs) * 1000.0, 4)
+
+            train_f1 = round(float(f1_score(split.y_train, y_train_pred, average="macro", zero_division=0)), 6)
+            test_f1 = round(float(f1_score(split.y_test, y_pred, average="macro", zero_division=0)), 6)
+
+            slug = f"{spec.vectorizer_name}_{spec.model_id}".replace(" ", "_")
+            confusion_matrices[slug] = [
+                [int(v) for v in row]
+                for row in confusion_matrix(split.y_test, y_pred, labels=label_indices).tolist()
+            ]
+            model_file = out_path / f"{slug}.joblib"
+            joblib.dump(best_model, model_file)
+            model_size_mb = round(model_file.stat().st_size / (1024 * 1024), 4)
+            artifacts[slug] = {
+                "path": str(model_file),
+                "sha256": sha256_file(model_file),
+            }
+
+            records.append(
+                {
+                    "model_id": spec.model_id,
+                    "model_name": spec.model_name,
+                    "vectorizer": spec.vectorizer_name,
+                    "cv_best_score": round(float(searcher.best_score_), 6),
+                    "train_f1_macro": train_f1,
+                    "test_accuracy": round(float(accuracy_score(split.y_test, y_pred)), 6),
+                    "test_precision_macro": round(
+                        float(precision_score(split.y_test, y_pred, average="macro", zero_division=0)),
+                        6,
+                    ),
+                    "test_recall_macro": round(
+                        float(recall_score(split.y_test, y_pred, average="macro", zero_division=0)),
+                        6,
+                    ),
+                    "test_f1_macro": test_f1,
+                    "f1_gap": round(test_f1 - train_f1, 6),
+                    "fit_seconds": elapsed,
+                    "predict_seconds": round(pred_elapsed, 6),
+                    "predict_docs_per_sec": pred_docs_per_sec,
+                    "predict_ms_per_doc": pred_ms_per_doc,
+                    "model_size_mb": model_size_mb,
+                    "best_params": str(searcher.best_params_),
+                }
+            )
+
+            # Record misclassified test samples for failure analysis reports.
+            y_true_labels = split.label_encoder.inverse_transform(split.y_test)
+            y_pred_labels = split.label_encoder.inverse_transform(y_pred)
+            for text, true_lbl, pred_lbl in zip(split.x_test.tolist(), y_true_labels, y_pred_labels):
+                if true_lbl != pred_lbl:
+                    failure_rows.append(
+                        {
+                            "model": slug,
+                            "true_label": str(true_lbl),
+                            "predicted_label": str(pred_lbl),
+                            "text": text,
+                        }
+                    )
+    finally:
+        if cache_tmp_dir is not None:
+            cache_tmp_dir.cleanup()
 
     results_df = (
         pd.DataFrame(records).sort_values(by="test_f1_macro", ascending=False).reset_index(drop=True)

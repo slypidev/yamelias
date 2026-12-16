@@ -5,22 +5,24 @@ from __future__ import annotations
 import logging
 import re
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
-
-_LOGGER = logging.getLogger(__name__)
 
 from yamelias.core.config import DatasetEntryConfig, PreprocessingConfig
 from yamelias.core.errors import DataError
 from yamelias.preprocessing.io import read_input_file
 from yamelias.preprocessing.transforms import (
     clean_text_pipeline,
+    detect_language_code,
     extract_hashtags,
     extract_mentions,
     normalized_text_hash,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _merge_unique_tokens(first: list[str], second: list[str]) -> str:
@@ -143,12 +145,55 @@ def prepare_dataset(df: pd.DataFrame, entry: DatasetEntryConfig) -> pd.DataFrame
     return work.reset_index(drop=True)
 
 
+def _clean_series_values(
+    values: list[Any],
+    clean_cfg: Any,
+    *,
+    extra_stopwords: list[str],
+    detect_language: bool,
+    plugin_registry: object | None,
+    n_jobs: int,
+) -> list[str]:
+    if n_jobs > 1 and len(values) >= 1000 and plugin_registry is None:
+        workers = min(n_jobs, 4)
+        chunk_size = max(250, (len(values) + workers - 1) // workers)
+        chunks = [values[i : i + chunk_size] for i in range(0, len(values), chunk_size)]
+
+        def _clean_chunk(chunk: list[Any]) -> list[str]:
+            return [
+                clean_text_pipeline(
+                    val,
+                    clean_cfg,
+                    extra_stopwords=extra_stopwords,
+                    detect_language=detect_language,
+                    plugin_registry=None,
+                )
+                for val in chunk
+            ]
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            parts = list(pool.map(_clean_chunk, chunks))
+        return [item for part in parts for item in part]
+
+    return [
+        clean_text_pipeline(
+            val,
+            clean_cfg,
+            extra_stopwords=extra_stopwords,
+            detect_language=detect_language,
+            plugin_registry=plugin_registry,
+        )
+        for val in values
+    ]
+
+
 def preprocess_dataset(
     df: pd.DataFrame,
     entry: DatasetEntryConfig,
     *,
     detect_language: bool = True,
     plugin_registry: object | None = None,
+    n_jobs: int = 1,
 ) -> pd.DataFrame:
     """Prepare and clean one dataset into the canonical yamelias corpus schema."""
     work = prepare_dataset(df, entry) if entry.config.prepare_dataset else df.copy()
@@ -181,27 +226,23 @@ def preprocess_dataset(
         hashtags_list = [""] * len(work)
         mentions_list = [""] * len(work)
 
-    cleaned_content = [
-        clean_text_pipeline(
-            val,
+    cleaned_content = _clean_series_values(
+        work[content_col].tolist(),
+        clean_cfg,
+        extra_stopwords=vars_cfg.stopwords,
+        detect_language=detect_language,
+        plugin_registry=plugin_registry,
+        n_jobs=n_jobs,
+    )
+    if title_col:
+        cleaned_title = _clean_series_values(
+            work[title_col].tolist(),
             clean_cfg,
             extra_stopwords=vars_cfg.stopwords,
             detect_language=detect_language,
             plugin_registry=plugin_registry,
+            n_jobs=n_jobs,
         )
-        for val in work[content_col]
-    ]
-    if title_col:
-        cleaned_title = [
-            clean_text_pipeline(
-                val,
-                clean_cfg,
-                extra_stopwords=vars_cfg.stopwords,
-                detect_language=detect_language,
-                plugin_registry=plugin_registry,
-            )
-            for val in work[title_col]
-        ]
     else:
         cleaned_title = [""] * len(work)
 
@@ -253,21 +294,13 @@ def _sample_pos_distribution(texts: list[str], *, limit: int = 150) -> dict[str,
 def _sample_languages(texts: list[str], *, limit: int = 150) -> dict[str, int]:
     if not texts:
         return {}
-    try:
-        from langdetect import DetectorFactory, detect
-
-        DetectorFactory.seed = 42
-    except Exception:
-        return {}
     counts: Counter[str] = Counter()
     for text in texts[:limit]:
         cleaned = text.strip()
         if len(cleaned) < 12:
             continue
-        try:
-            counts[str(detect(cleaned))] += 1
-        except Exception:
-            counts["unknown"] += 1
+        code = detect_language_code(cleaned)
+        counts[code or "unknown"] += 1
     return dict(counts.most_common(12))
 
 
@@ -358,6 +391,7 @@ def run_preprocessing(
     detect_language: bool = True,
     random_state: int = 42,
     plugin_registry: object | None = None,
+    n_jobs: int = 1,
 ) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
     """Run preprocessing across all datasets with post-cleaning cross-dataset dedup."""
     frames: list[pd.DataFrame] = []
@@ -382,6 +416,7 @@ def run_preprocessing(
             entry,
             detect_language=detect_language,
             plugin_registry=plugin_registry,
+            n_jobs=n_jobs,
         )
         frames.append(cleaned_df)
 

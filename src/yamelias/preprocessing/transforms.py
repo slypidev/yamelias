@@ -17,7 +17,7 @@ _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _HASHTAG_RE = re.compile(r"#[A-Za-z0-9_]+")
 _MENTION_RE = re.compile(r"@[A-Za-z0-9_]+")
 _WHITESPACE_RE = re.compile(r"\s+")
-_ASCII_ALLOWED_RE = re.compile(r"^[A-Za-z0-9' ]$")
+_NON_ASCII_ALLOWED_RE = re.compile(r"[^A-Za-z0-9' ]+")
 
 NEGATION_WORDS: frozenset[str] = frozenset(
     {"no", "not", "nor", "never", "neither", "cannot", "n't"}
@@ -53,42 +53,84 @@ def replace_newlines_and_tabs(text: str, *, clean_n: bool = True, clean_t: bool 
     return text
 
 
-def _is_emoji_char(ch: str) -> bool:
+@lru_cache(maxsize=1)
+def _get_emoji_checker():
     try:
         import emoji
 
-        return bool(emoji.is_emoji(ch))
+        return emoji.is_emoji
     except Exception:
-        return ord(ch) >= 0x1F300
+        return lambda ch: ord(ch) >= 0x1F300
+
+
+def _is_emoji_char(ch: str) -> bool:
+    if ord(ch) < 128:
+        return False
+    return bool(_get_emoji_checker()(ch))
 
 
 def normalize_characters(text: str, *, preserve_emojis: bool = True) -> str:
     """Replace non-alphanumeric punctuation with spaces so words never glue together."""
-    out: list[str] = []
-    for ch in text:
-        if _ASCII_ALLOWED_RE.match(ch):
-            out.append(ch)
-        elif preserve_emojis and _is_emoji_char(ch):
-            out.append(f" {ch} ")
-        else:
-            out.append(" ")
-    return "".join(out)
+    if not preserve_emojis or text.isascii():
+        return _NON_ASCII_ALLOWED_RE.sub(" ", text)
+
+    is_emoji = _get_emoji_checker()
+
+    def _replace_span(match: re.Match[str]) -> str:
+        span = match.group(0)
+        if span.isascii():
+            return " "
+        parts: list[str] = []
+        for ch in span:
+            if ord(ch) >= 128 and is_emoji(ch):
+                parts.append(f" {ch} ")
+            else:
+                parts.append(" ")
+        return "".join(parts)
+
+    return _NON_ASCII_ALLOWED_RE.sub(_replace_span, text)
+
+
+@lru_cache(maxsize=1)
+def _get_langid_identifier():
+    try:
+        from langid.langid import LanguageIdentifier, model
+
+        return LanguageIdentifier.from_modelstring(model, norm_probs=True)
+    except Exception:
+        return None
+
+
+def detect_language_code(text: str) -> str | None:
+    """Detect ISO language code using fast cached langid with langdetect fallback."""
+    ident = _get_langid_identifier()
+    if ident is not None:
+        try:
+            lang, _prob = ident.classify(text)
+            return str(lang)
+        except Exception:
+            pass
+    try:
+        from langdetect import DetectorFactory, detect
+
+        DetectorFactory.seed = 0
+        return str(detect(text))
+    except Exception:
+        return None
 
 
 def is_english_text(text: str) -> bool:
     """Detect whether cleaned text is English (short/numeric strings default to True)."""
-    letters = [ch for ch in text if ch.isalpha()]
-    if len(letters) < 4:
+    letter_count = 0
+    for ch in text:
+        if ch.isalpha():
+            letter_count += 1
+            if letter_count >= 4:
+                break
+    if letter_count < 4:
         return True
-    try:
-        from langdetect import DetectorFactory, LangDetectException, detect
-
-        DetectorFactory.seed = 0
-        return detect(text) == "en"
-    except LangDetectException:
-        return True
-    except Exception:
-        return True
+    lang = detect_language_code(text)
+    return True if lang is None else lang == "en"
 
 
 def fix_contractions_text(text: str) -> str:
@@ -114,6 +156,20 @@ def get_base_english_stopwords() -> frozenset[str]:
     return frozenset(stopwords.words("english"))
 
 
+@lru_cache(maxsize=64)
+def _resolve_default_stopwords(
+    extra_tuple: tuple[str, ...],
+    extend_with_extra: bool,
+    keep_negations: bool,
+) -> frozenset[str]:
+    stop_set = set(get_base_english_stopwords())
+    if extend_with_extra and extra_tuple:
+        stop_set.update(w.strip().lower() for w in extra_tuple if str(w).strip())
+    if keep_negations:
+        stop_set -= NEGATION_WORDS
+    return frozenset(stop_set)
+
+
 def remove_stopwords_text(
     text: str,
     *,
@@ -122,11 +178,19 @@ def remove_stopwords_text(
     extend_with_extra: bool = False,
     keep_negations: bool = True,
 ) -> str:
-    stop_set = set(get_base_english_stopwords() if base_stopwords is None else base_stopwords)
-    if extend_with_extra:
-        stop_set.update(w.strip().lower() for w in extra_stopwords if str(w).strip())
-    if keep_negations:
-        stop_set -= NEGATION_WORDS
+    if base_stopwords is None:
+        extra_key = tuple(str(w) for w in extra_stopwords) if extend_with_extra else ()
+        stop_set: frozenset[str] | set[str] = _resolve_default_stopwords(
+            extra_key,
+            extend_with_extra,
+            keep_negations,
+        )
+    else:
+        stop_set = set(base_stopwords)
+        if extend_with_extra:
+            stop_set.update(w.strip().lower() for w in extra_stopwords if str(w).strip())
+        if keep_negations:
+            stop_set -= NEGATION_WORDS
     return " ".join(tok for tok in text.split() if tok.lower() not in stop_set)
 
 
