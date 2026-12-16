@@ -15,7 +15,7 @@ from yamelias.core.errors import StepExecutionError
 from yamelias.core.manifest import sha256_file
 from yamelias.core.storage import StorageAdapter
 
-StageName = Literal["preprocessing", "topic_modeling", "classification"]
+StageName = Literal["preprocessing", "topic_modeling", "classification", "llm"]
 
 
 @dataclass(frozen=True)
@@ -63,7 +63,10 @@ def generate_colab_notebook(
       temp directory immediately after ``git clone``.
     - Clears all cell outputs so notebooks saved to Google Drive cannot leak sensitive data.
     """
-    extras_suffix = f"[{','.join(colab_config.extras)}]" if colab_config.extras else ""
+    extras = list(colab_config.extras)
+    if stage == "llm" and "llm" not in extras:
+        extras.append("llm")
+    extras_suffix = f"[{','.join(extras)}]" if extras else ""
     install_target = f".{extras_suffix}"
     drive_base = f"/content/drive/{colab_config.drive_root}" if colab_config.drive_root else None
 

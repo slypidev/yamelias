@@ -43,6 +43,13 @@ def classify_cli(config_path: str) -> None:
     _run_single_stage(config_path, "classification")
 
 
+@click.command("yamelias-llm")
+@click.argument("config_path", type=click.Path(exists=False))
+def llm_cli(config_path: str) -> None:
+    """Run ONLY the LLM fine-tuning stage for CONFIG_PATH."""
+    _run_single_stage(config_path, "llm")
+
+
 @click.group("yamelias-report")
 def report_cli() -> None:
     """Merge standalone HTML reports or compare two experiment runs."""

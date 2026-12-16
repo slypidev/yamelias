@@ -892,3 +892,53 @@ def build_ensemble_tournament_chart(
         yaxis={"range": [y_min, y_max]},
     )
     return fig
+
+
+def build_llm_training_curve_chart(
+    epoch_history: list[dict[str, Any]],
+    *,
+    model_name: str = "",
+) -> go.Figure | None:
+    """Line chart showing LLM training and evaluation loss across epochs."""
+    if not epoch_history:
+        return None
+
+    train_pts = [(float(r["epoch"]), float(r["train_loss"])) for r in epoch_history if r.get("train_loss") is not None]
+    eval_pts = [(float(r["epoch"]), float(r["eval_loss"])) for r in epoch_history if r.get("eval_loss") is not None]
+    if not train_pts and not eval_pts:
+        return None
+
+    fig = go.Figure()
+    if train_pts:
+        fig.add_trace(
+            go.Scatter(
+                x=[p[0] for p in train_pts],
+                y=[p[1] for p in train_pts],
+                mode="lines+markers",
+                name="Train Loss",
+                line={"color": _PALETTE[0], "width": 2.4},
+                marker={"size": 7},
+                hovertemplate="Epoch %{x:.2f}<br>Train Loss: %{y:.4f}<extra></extra>",
+            )
+        )
+    if eval_pts:
+        fig.add_trace(
+            go.Scatter(
+                x=[p[0] for p in eval_pts],
+                y=[p[1] for p in eval_pts],
+                mode="lines+markers",
+                name="Eval Loss",
+                line={"color": _PALETTE[2], "width": 2.4, "dash": "dash"},
+                marker={"size": 7, "symbol": "diamond"},
+                hovertemplate="Epoch %{x:.2f}<br>Eval Loss: %{y:.4f}<extra></extra>",
+            )
+        )
+
+    title = f"LLM Training Curve ({model_name})" if model_name else "LLM Training Curve"
+    fig.update_layout(
+        **_base_layout(title=title, height=360),
+        xaxis_title="Epoch",
+        yaxis_title="Loss (lower is better)",
+        hovermode="x unified",
+    )
+    return fig

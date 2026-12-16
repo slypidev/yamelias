@@ -17,7 +17,7 @@ from yamelias.core.plugins import PluginRegistry
 from yamelias.core.storage import StorageAdapter
 from yamelias.report.engine import ReportEngine
 
-StageName = Literal["preprocessing", "topic_modeling", "classification"]
+StageName = Literal["preprocessing", "topic_modeling", "classification", "llm"]
 
 
 def _execute_topic_stage(
@@ -364,6 +364,136 @@ def _execute_classification_stage(
     }
 
 
+def _execute_llm_stage(
+    corpus_df: pd.DataFrame,
+    cfg: PipelineConfig,
+    runtime: RuntimeConfig,
+    run_dir: Path,
+    *,
+    backend_fn: Any = None,
+) -> dict[str, Any]:
+    from yamelias.llm.pipeline import run_llm_finetuning
+    from yamelias.report.charts import (
+        build_interactive_confusion_matrix_chart,
+        build_llm_training_curve_chart,
+    )
+
+    llm_dir = run_dir / "llm"
+    llm_dir.mkdir(parents=True, exist_ok=True)
+    llm_result = run_llm_finetuning(
+        corpus_df.copy(),
+        cfg.llm,
+        runtime,
+        output_dir=llm_dir,
+        backend_fn=backend_fn,
+    )
+    artifacts = {f"llm:{k}": v["sha256"] for k, v in llm_result.artifacts.items()}
+    m = llm_result.metrics
+
+    rep = ReportEngine(title="LLM Fine-Tuning Report", output_dir=llm_dir)
+    rep.add_label("LLM Evaluation", hide_label_badge=True)
+    rep.add_section(
+        "LLM Evaluation",
+        "Headline Metrics & Efficiency",
+        description=f"Mode: {m['mode']} · Base model: {m['base_model']} · Device: {m['device_used']}",
+    )
+    gap_val = float(m.get("f1_gap", 0.0))
+    gap_tone = "neg" if gap_val < -0.05 else "pos"
+    speed_label = (
+        f"{m['decode_tokens_per_sec']:,.1f} decode tok/s"
+        if m.get("decode_tokens_per_sec") is not None
+        else (
+            f"{m['eval_subword_tokens_per_sec']:,.1f} eval tok/s"
+            if m.get("eval_subword_tokens_per_sec") is not None
+            else "n/a"
+        )
+    )
+    kpi_cards: list[dict[str, Any]] = [
+        {"label": "Test F1 Macro", "value": f"{float(m['test_f1_macro']):.4f}", "tone": "pos"},
+        {
+            "label": "Test − Train F1 Gap",
+            "value": f"{gap_val:+.4f}",
+            "delta": "Overfit warning" if gap_val < -0.05 else "Healthy generalization",
+            "tone": gap_tone,
+        },
+        {
+            "label": "Trainable Params",
+            "value": f"{float(m['trainable_pct']):.2f}%",
+            "delta": f"{int(m['trainable_params']):,} / {int(m['total_params']):,}",
+        },
+        {
+            "label": "Subword Throughput",
+            "value": speed_label,
+            "delta": f"{float(m['predict_ms_per_doc']):.2f} ms/doc",
+        },
+    ]
+    if m.get("peak_vram_mb") is not None:
+        kpi_cards.append({"label": "Peak GPU VRAM", "value": f"{float(m['peak_vram_mb']):.1f} MB"})
+    rep.add_metrics("LLM Evaluation", "Headline Metrics & Efficiency", kpi_cards)
+
+    if llm_result.dropped_classes:
+        dropped_str = ", ".join(f"{k} ({v})" for k, v in sorted(llm_result.dropped_classes.items()))
+        rep.add_text(
+            "LLM Evaluation",
+            "Headline Metrics & Efficiency",
+            f"Dropped rare class(es) below min_class_samples={cfg.llm.min_class_samples}: {dropped_str}.",
+        )
+    if int(m.get("unparsed_predictions", 0)) > 0:
+        rep.add_text(
+            "LLM Evaluation",
+            "Headline Metrics & Efficiency",
+            f"Unparsed generative predictions: {int(m['unparsed_predictions'])} / {int(m['test_samples'])} "
+            "(counted as misses in macro F1).",
+        )
+
+    if llm_result.epoch_history:
+        rep.add_section("LLM Evaluation", "Training Loss Curve")
+        rep.add_plotly(
+            "LLM Evaluation",
+            "Training Loss Curve",
+            build_llm_training_curve_chart(llm_result.epoch_history, model_name=cfg.llm.base_model),
+            title="Loss across training epochs",
+        )
+
+    if llm_result.confusion_matrix and llm_result.label_classes:
+        rep.add_section("LLM Evaluation", "Confusion Matrix")
+        rep.add_plotly(
+            "LLM Evaluation",
+            "Confusion Matrix",
+            build_interactive_confusion_matrix_chart(
+                {f"llm_{cfg.llm.mode}": llm_result.confusion_matrix},
+                llm_result.label_classes,
+            ),
+            height=390,
+            title="Held-out Test Confusion Matrix",
+        )
+
+    rep.add_section("LLM Evaluation", "Full Metrics & Config Summary", collapsed=True)
+    rep.add_table(
+        "LLM Evaluation",
+        "Full Metrics & Config Summary",
+        columns=["metric", "value"],
+        rows=[{"metric": k, "value": str(v)} for k, v in m.items()],
+    )
+
+    rep.add_label("Failure Analysis", hide_label_badge=True)
+    if not llm_result.failures_df.empty:
+        rep.add_section("Failure Analysis", "Misclassified Examples")
+        rep.add_df_as_table("Failure Analysis", "Misclassified Examples", llm_result.failures_df, max_rows=100)
+    else:
+        rep.add_section("Failure Analysis", "Error Summary")
+        rep.add_text("Failure Analysis", "Error Summary", "Zero misclassifications recorded on the held-out test set.")
+
+    html_p, _ = rep.render()
+    return {
+        "report": str(html_p),
+        "artifacts": artifacts,
+        "adapter_dir": str(llm_result.adapter_dir) if llm_result.adapter_dir else None,
+        "metrics": m,
+        "hardware_stats": llm_result.hardware_stats,
+    }
+
+
 def run_pipeline(
     config_path: str | Path,
     *,
@@ -372,6 +502,7 @@ def run_pipeline(
     use_spacy_topic: bool = True,
     plugin_registry: PluginRegistry | None = None,
     benchmark: bool | None = None,
+    llm_backend_fn: Any = None,
 ) -> dict[str, Any]:
     """Validate and execute enabled stages (or a single ``only_stage``) in ``config_path``."""
     cfg = load_and_validate_config(
@@ -390,6 +521,7 @@ def run_pipeline(
     run_prep = cfg.preprocessing.enabled if only_stage is None else (only_stage == "preprocessing")
     run_topic = cfg.topic_modeling.enabled if only_stage is None else (only_stage == "topic_modeling")
     run_cls = cfg.classification.enabled if only_stage is None else (only_stage == "classification")
+    run_llm = cfg.llm.enabled if only_stage is None else (only_stage == "llm")
 
     summary: dict[str, Any] = {
         "run_id": run_id,
@@ -583,7 +715,7 @@ def run_pipeline(
             html_p, _ = rep.render()
             summary["reports"].append(str(html_p))
 
-    if (run_topic or run_cls or cfg.wordclouds.enabled) and corpus_df is None:
+    if (run_topic or run_cls or run_llm or cfg.wordclouds.enabled) and corpus_df is None:
         corpus_df = storage.read()
         summary["corpus_rows"] = len(corpus_df)
 
@@ -680,6 +812,34 @@ def run_pipeline(
             model_metadata["label_classes"] = cls_out["label_classes"]
             if tracker is not None:
                 tracker.set_model_speeds(cls_out.get("model_speeds", []))
+
+    # Stage 4: Optional LLM Fine-Tuning (runs sequentially after classical stages to avoid GPU/RAM contention)
+    if run_llm and corpus_df is not None:
+        if tracker is not None:
+            l_col = cfg.llm.content_column
+            toks = count_corpus_tokens(corpus_df[l_col].tolist()) if l_col in corpus_df.columns else 0
+            with tracker.track("llm", docs=len(corpus_df), corpus_tokens=toks) as bench_rec:
+                llm_out = _execute_llm_stage(
+                    corpus_df,
+                    cfg,
+                    cfg.runtime,
+                    run_dir,
+                    backend_fn=llm_backend_fn,
+                )
+                bench_rec.extra.update(llm_out.get("hardware_stats", {}))
+        else:
+            llm_out = _execute_llm_stage(
+                corpus_df,
+                cfg,
+                cfg.runtime,
+                run_dir,
+                backend_fn=llm_backend_fn,
+            )
+        summary["reports"].append(llm_out["report"])
+        artifacts_map.update(llm_out["artifacts"])
+        if llm_out.get("adapter_dir"):
+            summary["llm_adapter_dir"] = llm_out["adapter_dir"]
+        summary["llm_metrics"] = llm_out["metrics"]
 
     if tracker is not None:
         bench_dir = run_dir / "benchmark"

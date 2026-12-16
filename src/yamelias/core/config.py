@@ -583,6 +583,97 @@ class ColabConfig(BaseModel):
         return self
 
 
+LLMMode = Literal["encoder_classification", "causal_lora", "causal_qlora"]
+PrecisionMode = Literal["auto", "fp16", "bf16", "fp32"]
+
+
+class LLMLoRAConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    r: int = Field(default=16, ge=1, le=256)
+    alpha: int = Field(default=32, ge=1, le=512)
+    dropout: float = Field(default=0.05, ge=0.0, lt=1.0)
+    target_modules: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_null_targets(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "target_modules" in data and data["target_modules"] is None:
+            copied = dict(data)
+            copied["target_modules"] = []
+            return copied
+        return data
+
+
+class LLMQLoRAConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    load_in_4bit: bool = True
+    bnb_4bit_quant_type: Literal["nf4", "fp4"] = "nf4"
+    bnb_4bit_use_double_quant: bool = True
+
+
+class LLMPromptConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    instruction: str = "Classify the following text into exactly one of the allowed labels."
+    max_new_tokens: int = Field(default=16, ge=1, le=128)
+
+
+class LLMConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    mode: LLMMode = "encoder_classification"
+    base_model: str = "distilbert-base-uncased"
+    title_column: str | None = "title"
+    content_column: str = "content"
+    label_column: str = "label"
+    elements: int = Field(default=2000, ge=4)
+    test_size: float = Field(default=0.2, gt=0.0, lt=1.0)
+    balance_scope: Literal["train_only", "full_corpus"] = "train_only"
+    balance_strategy: BalanceStrategy = "cap_per_class"
+    min_class_samples: int = Field(default=2, ge=1)
+    split: SplitConfig = Field(default_factory=SplitConfig)
+    max_length: int = Field(default=256, ge=16, le=4096)
+    epochs: float = Field(default=2.0, gt=0.0, le=50.0)
+    batch_size: int = Field(default=8, ge=1, le=256)
+    eval_batch_size: int = Field(default=16, ge=1, le=512)
+    gradient_accumulation_steps: int = Field(default=1, ge=1, le=128)
+    learning_rate: float = Field(default=2e-5, gt=0.0, le=1.0)
+    warmup_ratio: float = Field(default=0.06, ge=0.0, lt=1.0)
+    weight_decay: float = Field(default=0.01, ge=0.0, le=1.0)
+    precision: PrecisionMode = "auto"
+    lora: LLMLoRAConfig = Field(default_factory=LLMLoRAConfig)
+    qlora: LLMQLoRAConfig = Field(default_factory=LLMQLoRAConfig)
+    prompt: LLMPromptConfig = Field(default_factory=LLMPromptConfig)
+    hf_token_env: str | None = None
+    save_adapter: bool = True
+
+    @model_validator(mode="after")
+    def _validate_llm_rules(self) -> LLMConfig:
+        if not self.base_model.strip():
+            raise ValueError("llm.base_model must be a non-empty HuggingFace model ID or local path.")
+        if self.hf_token_env is not None:
+            cleaned = self.hf_token_env.strip()
+            if not _COLAB_IDENT_RE.fullmatch(cleaned) or (
+                cleaned.startswith("hf_") and len(cleaned) >= 16
+            ):
+                raise ValueError(
+                    f"llm.hf_token_env must be an environment variable name (e.g. 'HF_TOKEN'), not a literal token: '{self.hf_token_env}'."
+                )
+            self.hf_token_env = cleaned
+        if self.mode == "causal_qlora":
+            if not self.lora.enabled:
+                raise ValueError("llm.mode='causal_qlora' requires llm.lora.enabled=True.")
+            if not self.qlora.load_in_4bit:
+                raise ValueError("llm.mode='causal_qlora' requires llm.qlora.load_in_4bit=True.")
+        if self.mode == "causal_lora" and not self.lora.enabled:
+            raise ValueError("llm.mode='causal_lora' requires llm.lora.enabled=True.")
+        return self
+
+
 class PipelineConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -593,6 +684,7 @@ class PipelineConfig(BaseModel):
     preprocessing: PreprocessingConfig = Field(default_factory=PreprocessingConfig)
     topic_modeling: TopicModelingConfig = Field(default_factory=TopicModelingConfig)
     classification: ClassificationConfig = Field(default_factory=ClassificationConfig)
+    llm: LLMConfig = Field(default_factory=LLMConfig)
     wordclouds: WordcloudConfig = Field(default_factory=WordcloudConfig)
     colab: ColabConfig = Field(default_factory=ColabConfig)
 

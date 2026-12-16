@@ -32,6 +32,7 @@ def validate_cmd(config_path: str, check_files: bool) -> None:
             ("preprocessing", cfg.preprocessing.enabled),
             ("topic_modeling", cfg.topic_modeling.enabled),
             ("classification", cfg.classification.enabled),
+            ("llm", cfg.llm.enabled),
         )
         if flag
     ]
@@ -46,7 +47,7 @@ def validate_cmd(config_path: str, check_files: bool) -> None:
 @click.option(
     "--only",
     "only_stage",
-    type=click.Choice(["preprocessing", "topic_modeling", "classification"]),
+    type=click.Choice(["preprocessing", "topic_modeling", "classification", "llm"]),
     default=None,
     help="Run only a single pipeline stage.",
 )
@@ -208,7 +209,7 @@ def colab_group() -> None:
 @click.argument("config_path", type=click.Path(exists=False))
 @click.option(
     "--stage",
-    type=click.Choice(["preprocessing", "topic_modeling", "classification"]),
+    type=click.Choice(["preprocessing", "topic_modeling", "classification", "llm"]),
     required=True,
     help="Pipeline stage to pack for Colab execution.",
 )

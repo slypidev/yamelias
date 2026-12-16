@@ -1,0 +1,764 @@
+"""Modular HuggingFace LLM fine-tuning engine (Encoders + Causal LoRA / QLoRA)."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+import pandas as pd
+from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_score, recall_score
+
+from yamelias.core.benchmark import detect_hardware, peak_cuda_vram_mb, resolve_backend_device
+from yamelias.core.config import LLMConfig, RuntimeConfig
+from yamelias.core.errors import StepExecutionError
+from yamelias.core.manifest import sha256_file
+from yamelias.core.splitting import SplitBundle, split_train_test_leak_free, split_train_test_temporal
+from yamelias.llm.formatting import (
+    format_classification_prompt,
+    format_sft_example,
+    parse_predicted_label,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+
+@dataclass
+class LLMRunResult:
+    metrics: dict[str, Any]
+    epoch_history: list[dict[str, Any]] = field(default_factory=list)
+    confusion_matrix: list[list[int]] = field(default_factory=list)
+    label_classes: list[str] = field(default_factory=list)
+    failures_df: pd.DataFrame = field(default_factory=pd.DataFrame)
+    artifacts: dict[str, dict[str, str]] = field(default_factory=dict)
+    adapter_dir: Path | None = None
+    dropped_classes: dict[str, int] = field(default_factory=dict)
+    hardware_stats: dict[str, Any] = field(default_factory=dict)
+
+
+def _count_trainable_params(model: Any) -> tuple[int, int, float]:
+    total = sum(int(p.numel()) for p in model.parameters())
+    trainable = sum(int(p.numel()) for p in model.parameters() if p.requires_grad)
+    pct = round((100.0 * trainable / total), 4) if total > 0 else 0.0
+    return trainable, total, pct
+
+
+def _resolve_precision(precision: str, *, torch_mod: Any, device: str) -> tuple[bool, bool, Any]:
+    """Return ``(use_fp16, use_bf16, torch_dtype)`` safe for the active device."""
+    if device != "cuda":
+        return False, False, torch_mod.float32
+    bf16_ok = bool(
+        hasattr(torch_mod.cuda, "is_bf16_supported") and torch_mod.cuda.is_bf16_supported()
+    )
+    if precision == "fp32":
+        return False, False, torch_mod.float32
+    if precision == "fp16":
+        return True, False, torch_mod.float16
+    if precision == "bf16":
+        if bf16_ok:
+            return False, True, torch_mod.bfloat16
+        return True, False, torch_mod.float16
+    # auto
+    if bf16_ok:
+        return False, True, torch_mod.bfloat16
+    return True, False, torch_mod.float16
+
+
+def _require_llm_deps(mode: str, *, require_peft: bool) -> dict[str, Any]:
+    """Lazily import optional LLM dependencies with an actionable install error."""
+    missing: list[str] = []
+    mods: dict[str, Any] = {}
+    for pkg in ("torch", "transformers"):
+        try:
+            mods[pkg] = __import__(pkg)
+        except ImportError:
+            missing.append(pkg)
+    if require_peft:
+        try:
+            mods["peft"] = __import__("peft")
+        except ImportError:
+            missing.append("peft")
+    if mode == "causal_qlora":
+        try:
+            mods["bitsandbytes"] = __import__("bitsandbytes")
+        except ImportError:
+            missing.append("bitsandbytes")
+    if missing:
+        raise StepExecutionError(
+            code="YAM-RUN-010",
+            origin="llm",
+            cause=f"Missing optional LLM dependency/dependencies for mode '{mode}': {', '.join(missing)}.",
+            hint="Install LLM fine-tuning support with: pip install 'yamelias[llm]'",
+        )
+    return mods
+
+
+def _extract_epoch_history(log_history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for entry in log_history:
+        if "loss" in entry or "eval_loss" in entry:
+            rows.append(
+                {
+                    "step": int(entry.get("step", 0)),
+                    "epoch": round(float(entry.get("epoch", 0.0)), 4),
+                    "train_loss": round(float(entry["loss"]), 6) if "loss" in entry else None,
+                    "eval_loss": round(float(entry["eval_loss"]), 6) if "eval_loss" in entry else None,
+                    "learning_rate": entry.get("learning_rate"),
+                }
+            )
+    return rows
+
+
+def _apply_lora_adapter(
+    model: Any,
+    config: LLMConfig,
+    *,
+    peft_mod: Any,
+    task_type_name: str,
+) -> Any:
+    task_type = getattr(peft_mod.TaskType, task_type_name)
+    targets: Any = list(config.lora.target_modules) if config.lora.target_modules else "all-linear"
+    lora_cfg = peft_mod.LoraConfig(
+        task_type=task_type,
+        r=config.lora.r,
+        lora_alpha=config.lora.alpha,
+        lora_dropout=config.lora.dropout,
+        target_modules=targets,
+        bias="none",
+    )
+    try:
+        return peft_mod.get_peft_model(model, lora_cfg)
+    except ValueError:
+        if config.lora.target_modules:
+            raise
+        # Fallback for older PEFT / DistilBERT where "all-linear" may not match attention names.
+        for fallback_targets in (["q_lin", "v_lin"], ["query", "value"], ["q_proj", "v_proj"]):
+            try:
+                fb_cfg = peft_mod.LoraConfig(
+                    task_type=task_type,
+                    r=config.lora.r,
+                    lora_alpha=config.lora.alpha,
+                    lora_dropout=config.lora.dropout,
+                    target_modules=fallback_targets,
+                    bias="none",
+                )
+                return peft_mod.get_peft_model(model, fb_cfg)
+            except ValueError:
+                continue
+        raise
+
+
+def _run_hf_encoder_backend(
+    split: SplitBundle,
+    config: LLMConfig,
+    runtime: RuntimeConfig,
+    *,
+    device: str,
+    adapter_dir: Path,
+    hf_token: str | None,
+) -> dict[str, Any]:
+    mods = _require_llm_deps(config.mode, require_peft=config.lora.enabled)
+    torch = mods["torch"]
+    transformers = mods["transformers"]
+    use_fp16, use_bf16, _dtype = _resolve_precision(config.precision, torch_mod=torch, device=device)
+
+    label_classes = [str(c) for c in split.label_encoder.classes_.tolist()]
+    id2label = {i: lbl for i, lbl in enumerate(label_classes)}
+    label2id = {lbl: i for i, lbl in enumerate(label_classes)}
+
+    tokenizer = transformers.AutoTokenizer.from_pretrained(config.base_model, token=hf_token)
+    if tokenizer.pad_token is None and tokenizer.eos_token is not None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    model = transformers.AutoModelForSequenceClassification.from_pretrained(
+        config.base_model,
+        num_labels=len(label_classes),
+        id2label=id2label,
+        label2id=label2id,
+        token=hf_token,
+    )
+    if getattr(model.config, "pad_token_id", None) is None and tokenizer.pad_token_id is not None:
+        model.config.pad_token_id = tokenizer.pad_token_id
+
+    if config.lora.enabled:
+        model = _apply_lora_adapter(
+            model, config, peft_mod=mods["peft"], task_type_name="SEQ_CLS"
+        )
+
+    trainable_params, total_params, trainable_pct = _count_trainable_params(model)
+
+    train_enc = tokenizer(
+        split.x_train.tolist(),
+        truncation=True,
+        padding=True,
+        max_length=config.max_length,
+    )
+    test_enc = tokenizer(
+        split.x_test.tolist(),
+        truncation=True,
+        padding=True,
+        max_length=config.max_length,
+    )
+    train_subword_tokens = int(sum(sum(mask) for mask in train_enc["attention_mask"]))
+    test_subword_tokens = int(sum(sum(mask) for mask in test_enc["attention_mask"]))
+
+    class _EncodedDataset(torch.utils.data.Dataset):
+        def __init__(self, enc: dict[str, Any], labels: np.ndarray) -> None:
+            self._enc = enc
+            self._labels = labels.tolist()
+
+        def __len__(self) -> int:
+            return len(self._labels)
+
+        def __getitem__(self, idx: int) -> dict[str, Any]:
+            item = {k: torch.tensor(v[idx]) for k, v in self._enc.items()}
+            item["labels"] = torch.tensor(int(self._labels[idx]), dtype=torch.long)
+            return item
+
+    train_ds = _EncodedDataset(train_enc, split.y_train)
+    test_ds = _EncodedDataset(test_enc, split.y_test)
+
+    train_tmp = adapter_dir.parent / "_hf_tmp"
+    train_tmp.mkdir(parents=True, exist_ok=True)
+    training_args = transformers.TrainingArguments(
+        output_dir=str(train_tmp),
+        num_train_epochs=float(config.epochs),
+        per_device_train_batch_size=int(config.batch_size),
+        per_device_eval_batch_size=int(config.eval_batch_size),
+        gradient_accumulation_steps=int(config.gradient_accumulation_steps),
+        learning_rate=float(config.learning_rate),
+        warmup_ratio=float(config.warmup_ratio),
+        weight_decay=float(config.weight_decay),
+        logging_strategy="epoch",
+        eval_strategy="epoch",
+        save_strategy="no",
+        fp16=use_fp16,
+        bf16=use_bf16,
+        use_cpu=(device == "cpu"),
+        dataloader_num_workers=0,
+        seed=int(runtime.random_state),
+        report_to=[],
+    )
+
+    trainer = transformers.Trainer(
+        model=model,
+        args=training_args,
+        train_dataset=train_ds,
+        eval_dataset=test_ds,
+        processing_class=tokenizer,
+    )
+
+    t_train = time.perf_counter()
+    trainer.train()
+    train_seconds = max(time.perf_counter() - t_train, 1e-6)
+
+    train_pred_out = trainer.predict(train_ds)
+    y_train_pred = np.argmax(train_pred_out.predictions, axis=-1).tolist()
+
+    t_eval = time.perf_counter()
+    test_pred_out = trainer.predict(test_ds)
+    eval_seconds = max(time.perf_counter() - t_eval, 1e-6)
+    y_test_pred = np.argmax(test_pred_out.predictions, axis=-1).tolist()
+
+    if config.save_adapter:
+        adapter_dir.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(adapter_dir)
+        tokenizer.save_pretrained(adapter_dir)
+
+    return {
+        "y_train_pred": y_train_pred,
+        "y_test_pred": y_test_pred,
+        "epoch_history": _extract_epoch_history(list(trainer.state.log_history)),
+        "train_seconds": round(train_seconds, 4),
+        "eval_seconds": round(eval_seconds, 4),
+        "train_subword_tokens": int(round(train_subword_tokens * config.epochs)),
+        "eval_subword_tokens": test_subword_tokens,
+        "decode_subword_tokens": 0,
+        "decode_seconds": 0.0,
+        "unparsed_predictions": 0,
+        "trainable_params": trainable_params,
+        "total_params": total_params,
+        "trainable_pct": trainable_pct,
+        "peak_vram_mb": peak_cuda_vram_mb() if device == "cuda" else None,
+    }
+
+
+def _run_hf_causal_backend(
+    split: SplitBundle,
+    config: LLMConfig,
+    runtime: RuntimeConfig,
+    *,
+    device: str,
+    adapter_dir: Path,
+    hf_token: str | None,
+) -> dict[str, Any]:
+    if config.mode == "causal_qlora" and device != "cuda":
+        raise StepExecutionError(
+            code="YAM-RUN-010",
+            origin="llm.mode",
+            cause="mode='causal_qlora' requires a CUDA-enabled GPU with bitsandbytes.",
+            hint="Run on a GPU (e.g., Colab T4 or local CUDA) or use mode='encoder_classification' / 'causal_lora'.",
+        )
+
+    mods = _require_llm_deps(config.mode, require_peft=True)
+    torch = mods["torch"]
+    transformers = mods["transformers"]
+    peft_mod = mods["peft"]
+    use_fp16, use_bf16, compute_dtype = _resolve_precision(
+        config.precision, torch_mod=torch, device=device
+    )
+
+    label_classes = [str(c) for c in split.label_encoder.classes_.tolist()]
+    label_to_idx = {lbl: idx for idx, lbl in enumerate(label_classes)}
+
+    tokenizer = transformers.AutoTokenizer.from_pretrained(config.base_model, token=hf_token)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = "right"
+
+    load_kwargs: dict[str, Any] = {"token": hf_token}
+    if config.mode == "causal_qlora":
+        load_kwargs["quantization_config"] = transformers.BitsAndBytesConfig(
+            load_in_4bit=config.qlora.load_in_4bit,
+            bnb_4bit_quant_type=config.qlora.bnb_4bit_quant_type,
+            bnb_4bit_use_double_quant=config.qlora.bnb_4bit_use_double_quant,
+            bnb_4bit_compute_dtype=compute_dtype,
+        )
+        load_kwargs["device_map"] = "auto"
+    elif device == "cuda":
+        load_kwargs["torch_dtype"] = compute_dtype
+
+    model = transformers.AutoModelForCausalLM.from_pretrained(config.base_model, **load_kwargs)
+    if config.mode == "causal_qlora" and hasattr(peft_mod, "prepare_model_for_kbit_training"):
+        model = peft_mod.prepare_model_for_kbit_training(model)
+    model = _apply_lora_adapter(model, config, peft_mod=peft_mod, task_type_name="CAUSAL_LM")
+    trainable_params, total_params, trainable_pct = _count_trainable_params(model)
+
+    eos_id = tokenizer.eos_token_id
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+
+    def _encode_sft_rows(texts: list[str], y_indices: np.ndarray) -> tuple[list[dict[str, list[int]]], int]:
+        rows: list[dict[str, list[int]]] = []
+        tok_count = 0
+        for txt, y_idx in zip(texts, y_indices.tolist()):
+            lbl_str = label_classes[int(y_idx)]
+            prompt_str, answer_str = format_sft_example(
+                txt,
+                lbl_str,
+                label_classes,
+                instruction=config.prompt.instruction,
+            )
+            prompt_ids = tokenizer.encode(prompt_str, add_special_tokens=True)
+            answer_ids = tokenizer.encode(answer_str, add_special_tokens=False)
+            if eos_id is not None:
+                answer_ids = answer_ids + [int(eos_id)]
+            max_prompt = max(1, config.max_length - len(answer_ids))
+            prompt_ids = prompt_ids[:max_prompt]
+            input_ids = (prompt_ids + answer_ids)[: config.max_length]
+            # Mask prompt tokens with -100 so SFT loss optimizes only the label completion.
+            labels_ids = ([-100] * len(prompt_ids) + answer_ids)[: config.max_length]
+            attn_mask = [1] * len(input_ids)
+            tok_count += len(input_ids)
+            rows.append(
+                {
+                    "input_ids": input_ids,
+                    "attention_mask": attn_mask,
+                    "labels": labels_ids,
+                }
+            )
+        return rows, tok_count
+
+    train_rows, train_subword_tokens = _encode_sft_rows(split.x_train.tolist(), split.y_train)
+
+    class _SFTDataset(torch.utils.data.Dataset):
+        def __init__(self, items: list[dict[str, list[int]]]) -> None:
+            self._items = items
+
+        def __len__(self) -> int:
+            return len(self._items)
+
+        def __getitem__(self, idx: int) -> dict[str, list[int]]:
+            return self._items[idx]
+
+    def _collate(batch: list[dict[str, list[int]]]) -> dict[str, Any]:
+        max_len = max(len(item["input_ids"]) for item in batch)
+        input_ids, attn_masks, labels_t = [], [], []
+        for item in batch:
+            pad_n = max_len - len(item["input_ids"])
+            input_ids.append(item["input_ids"] + [pad_id] * pad_n)
+            attn_masks.append(item["attention_mask"] + [0] * pad_n)
+            labels_t.append(item["labels"] + [-100] * pad_n)
+        return {
+            "input_ids": torch.tensor(input_ids, dtype=torch.long),
+            "attention_mask": torch.tensor(attn_masks, dtype=torch.long),
+            "labels": torch.tensor(labels_t, dtype=torch.long),
+        }
+
+    train_tmp = adapter_dir.parent / "_hf_tmp"
+    train_tmp.mkdir(parents=True, exist_ok=True)
+    training_args = transformers.TrainingArguments(
+        output_dir=str(train_tmp),
+        num_train_epochs=float(config.epochs),
+        per_device_train_batch_size=int(config.batch_size),
+        gradient_accumulation_steps=int(config.gradient_accumulation_steps),
+        learning_rate=float(config.learning_rate),
+        warmup_ratio=float(config.warmup_ratio),
+        weight_decay=float(config.weight_decay),
+        logging_strategy="epoch",
+        save_strategy="no",
+        fp16=use_fp16,
+        bf16=use_bf16,
+        use_cpu=(device == "cpu"),
+        dataloader_num_workers=0,
+        seed=int(runtime.random_state),
+        report_to=[],
+    )
+
+    trainer = transformers.Trainer(
+        model=model,
+        args=training_args,
+        train_dataset=_SFTDataset(train_rows),
+        data_collator=_collate,
+    )
+    t_train = time.perf_counter()
+    trainer.train()
+    train_seconds = max(time.perf_counter() - t_train, 1e-6)
+
+    # Greedy batched decoding on test set (and sampled train eval for overfitting check)
+    model.eval()
+    tokenizer.padding_side = "left"
+    model_device = next(model.parameters()).device
+
+    def _predict_causal(texts: list[str]) -> tuple[list[int], int, int, float, int]:
+        preds: list[int] = []
+        prompt_tok_total = 0
+        gen_tok_total = 0
+        unparsed = 0
+        bs = max(1, int(config.eval_batch_size))
+        t0 = time.perf_counter()
+        with torch.no_grad():
+            for i in range(0, len(texts), bs):
+                batch_texts = texts[i : i + bs]
+                prompts = [
+                    format_classification_prompt(
+                        t, label_classes, instruction=config.prompt.instruction
+                    )
+                    for t in batch_texts
+                ]
+                enc = tokenizer(
+                    prompts,
+                    return_tensors="pt",
+                    padding=True,
+                    truncation=True,
+                    max_length=config.max_length,
+                )
+                prompt_tok_total += int(enc["attention_mask"].sum().item())
+                prompt_width = int(enc["input_ids"].shape[1])
+                enc = {k: v.to(model_device) for k, v in enc.items()}
+                generated = model.generate(
+                    **enc,
+                    max_new_tokens=int(config.prompt.max_new_tokens),
+                    do_sample=False,
+                    pad_token_id=pad_id,
+                )
+                new_tokens = generated[:, prompt_width:]
+                gen_tok_total += int(new_tokens.numel())
+                decoded = tokenizer.batch_decode(new_tokens, skip_special_tokens=True)
+                for text_out in decoded:
+                    parsed = parse_predicted_label(text_out, label_classes)
+                    if parsed is None:
+                        unparsed += 1
+                        preds.append(-1)
+                    else:
+                        preds.append(label_to_idx[parsed])
+        elapsed = max(time.perf_counter() - t0, 1e-6)
+        return preds, prompt_tok_total, gen_tok_total, elapsed, unparsed
+
+    y_test_pred, test_prompt_toks, test_gen_toks, eval_seconds, unparsed_test = _predict_causal(
+        split.x_test.tolist()
+    )
+    train_eval_cap = min(len(split.x_train), max(len(split.x_test), 64))
+    y_train_pred, _, _, _, _ = _predict_causal(split.x_train.tolist()[:train_eval_cap])
+
+    if config.save_adapter:
+        adapter_dir.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(adapter_dir)
+        tokenizer.save_pretrained(adapter_dir)
+
+    return {
+        "y_train_pred": y_train_pred,
+        "y_train_true_slice": split.y_train[:train_eval_cap].tolist(),
+        "y_test_pred": y_test_pred,
+        "epoch_history": _extract_epoch_history(list(trainer.state.log_history)),
+        "train_seconds": round(train_seconds, 4),
+        "eval_seconds": round(eval_seconds, 4),
+        "train_subword_tokens": int(round(train_subword_tokens * config.epochs)),
+        "eval_subword_tokens": test_prompt_toks,
+        "decode_subword_tokens": test_gen_toks,
+        "decode_seconds": round(eval_seconds, 4),
+        "unparsed_predictions": unparsed_test,
+        "trainable_params": trainable_params,
+        "total_params": total_params,
+        "trainable_pct": trainable_pct,
+        "peak_vram_mb": peak_cuda_vram_mb() if device == "cuda" else None,
+    }
+
+
+def run_llm_finetuning(
+    df: pd.DataFrame,
+    config: LLMConfig,
+    runtime: RuntimeConfig,
+    *,
+    output_dir: str | Path,
+    backend_fn: Callable[..., dict[str, Any]] | None = None,
+) -> LLMRunResult:
+    """Fine-tune an encoder or causal LLM via LoRA/QLoRA on the leak-free yamelias split."""
+    if config.split.strategy == "temporal":
+        split = split_train_test_temporal(
+            df,
+            title_column=config.title_column,
+            content_column=config.content_column,
+            label_column=config.label_column,
+            date_column=config.split.date_column,
+            cutoff_date=config.split.cutoff_date,
+            test_size=config.test_size,
+            missing_date_policy=config.split.missing_date_policy,
+            random_state=runtime.random_state,
+            balance_scope=config.balance_scope,
+            balance_strategy=config.balance_strategy,
+            min_class_samples=config.min_class_samples,
+            max_elements=config.elements,
+        )
+    else:
+        split = split_train_test_leak_free(
+            df,
+            title_column=config.title_column,
+            content_column=config.content_column,
+            label_column=config.label_column,
+            test_size=config.test_size,
+            random_state=runtime.random_state,
+            balance_scope=config.balance_scope,
+            balance_strategy=config.balance_strategy,
+            min_class_samples=config.min_class_samples,
+            max_elements=config.elements,
+        )
+
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    adapter_dir = out_path / "adapter"
+
+    hw = detect_hardware(runtime.device, probe_gpu=(runtime.device != "cpu"))
+    torch_device = resolve_backend_device(runtime.device, backend="torch", hardware=hw)
+    hf_token = os.environ.get(config.hf_token_env) if config.hf_token_env else None
+
+    if backend_fn is not None:
+        raw_out = backend_fn(
+            split=split,
+            config=config,
+            runtime=runtime,
+            device=torch_device,
+            adapter_dir=adapter_dir,
+            hf_token=hf_token,
+        )
+    elif config.mode == "encoder_classification":
+        raw_out = _run_hf_encoder_backend(
+            split,
+            config,
+            runtime,
+            device=torch_device,
+            adapter_dir=adapter_dir,
+            hf_token=hf_token,
+        )
+    else:
+        raw_out = _run_hf_causal_backend(
+            split,
+            config,
+            runtime,
+            device=torch_device,
+            adapter_dir=adapter_dir,
+            hf_token=hf_token,
+        )
+
+    label_classes = [str(c) for c in split.label_encoder.classes_.tolist()]
+    label_indices = list(range(len(label_classes)))
+
+    y_test_true = split.y_test.tolist()
+    y_test_pred = [int(v) for v in raw_out["y_test_pred"]]
+    y_train_true = [int(v) for v in raw_out.get("y_train_true_slice", split.y_train.tolist())]
+    y_train_pred = [int(v) for v in raw_out["y_train_pred"]]
+
+    train_f1 = round(
+        float(
+            f1_score(
+                y_train_true,
+                y_train_pred,
+                labels=label_indices,
+                average="macro",
+                zero_division=0,
+            )
+        ),
+        6,
+    )
+    test_f1 = round(
+        float(
+            f1_score(
+                y_test_true,
+                y_test_pred,
+                labels=label_indices,
+                average="macro",
+                zero_division=0,
+            )
+        ),
+        6,
+    )
+    test_acc = round(float(accuracy_score(y_test_true, y_test_pred)), 6)
+    test_prec = round(
+        float(
+            precision_score(
+                y_test_true,
+                y_test_pred,
+                labels=label_indices,
+                average="macro",
+                zero_division=0,
+            )
+        ),
+        6,
+    )
+    test_rec = round(
+        float(
+            recall_score(
+                y_test_true,
+                y_test_pred,
+                labels=label_indices,
+                average="macro",
+                zero_division=0,
+            )
+        ),
+        6,
+    )
+    cm = [
+        [int(v) for v in row]
+        for row in confusion_matrix(y_test_true, y_test_pred, labels=label_indices).tolist()
+    ]
+
+    failure_rows: list[dict[str, Any]] = []
+    for txt, t_idx, p_idx in zip(split.x_test.tolist(), y_test_true, y_test_pred):
+        if t_idx != p_idx:
+            pred_lbl = label_classes[p_idx] if 0 <= p_idx < len(label_classes) else "__unparsed__"
+            failure_rows.append(
+                {
+                    "model": f"llm_{config.mode}",
+                    "true_label": label_classes[t_idx],
+                    "predicted_label": pred_lbl,
+                    "text": txt,
+                }
+            )
+
+    train_s = max(float(raw_out.get("train_seconds", 0.0)), 1e-6)
+    eval_s = max(float(raw_out.get("eval_seconds", 0.0)), 1e-6)
+    decode_s = float(raw_out.get("decode_seconds", 0.0) or 0.0)
+    train_toks = int(raw_out.get("train_subword_tokens", 0))
+    eval_toks = int(raw_out.get("eval_subword_tokens", 0))
+    decode_toks = int(raw_out.get("decode_subword_tokens", 0))
+    n_test = max(1, len(y_test_true))
+
+    train_tok_s = round(train_toks / train_s, 2) if train_toks > 0 else None
+    eval_tok_s = round(eval_toks / eval_s, 2) if eval_toks > 0 else None
+    decode_tok_s = round(decode_toks / max(decode_s, 1e-6), 2) if decode_toks > 0 and decode_s > 0 else None
+    predict_ms_per_doc = round((eval_s / n_test) * 1000.0, 4)
+
+    metrics = {
+        "mode": config.mode,
+        "base_model": config.base_model,
+        "lora_enabled": bool(config.lora.enabled),
+        "device_used": torch_device,
+        "train_samples": len(split.x_train),
+        "test_samples": len(split.x_test),
+        "train_f1_macro": train_f1,
+        "test_accuracy": test_acc,
+        "test_precision_macro": test_prec,
+        "test_recall_macro": test_rec,
+        "test_f1_macro": test_f1,
+        "f1_gap": round(test_f1 - train_f1, 6),
+        "unparsed_predictions": int(raw_out.get("unparsed_predictions", 0)),
+        "train_seconds": round(train_s, 4),
+        "eval_seconds": round(eval_s, 4),
+        "predict_ms_per_doc": predict_ms_per_doc,
+        "train_subword_tokens": train_toks,
+        "train_subword_tokens_per_sec": train_tok_s,
+        "eval_subword_tokens": eval_toks,
+        "eval_subword_tokens_per_sec": eval_tok_s,
+        "decode_subword_tokens": decode_toks,
+        "decode_tokens_per_sec": decode_tok_s,
+        "trainable_params": int(raw_out.get("trainable_params", 0)),
+        "total_params": int(raw_out.get("total_params", 0)),
+        "trainable_pct": float(raw_out.get("trainable_pct", 0.0)),
+        "peak_vram_mb": raw_out.get("peak_vram_mb"),
+    }
+
+    # Persist structured metrics CSV + llm_meta.json (never includes hf_token!)
+    pd.DataFrame([metrics]).to_csv(out_path / "llm_metrics.csv", index=False, encoding="utf-8")
+    meta_payload = {
+        "mode": config.mode,
+        "base_model": config.base_model,
+        "label_classes": label_classes,
+        "lora": config.lora.model_dump(mode="json"),
+        "max_length": config.max_length,
+        "metrics": metrics,
+        "epoch_history": raw_out.get("epoch_history", []),
+    }
+    meta_path = out_path / "llm_meta.json"
+    meta_path.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
+
+    artifacts: dict[str, dict[str, str]] = {
+        "meta": {"path": str(meta_path), "sha256": sha256_file(meta_path)},
+        "metrics": {
+            "path": str(out_path / "llm_metrics.csv"),
+            "sha256": sha256_file(out_path / "llm_metrics.csv"),
+        },
+    }
+    if adapter_dir.is_dir():
+        for file_p in sorted(adapter_dir.iterdir()):
+            if file_p.is_file() and file_p.name in {
+                "adapter_config.json",
+                "adapter_model.safetensors",
+                "adapter_model.bin",
+                "config.json",
+                "model.safetensors",
+                "pytorch_model.bin",
+            }:
+                artifacts[f"adapter_{file_p.name}"] = {
+                    "path": str(file_p),
+                    "sha256": sha256_file(file_p),
+                }
+
+    hardware_stats = {
+        "device_used": torch_device,
+        "train_subword_tokens": train_toks,
+        "train_subword_tokens_per_sec": train_tok_s,
+        "eval_subword_tokens": eval_toks,
+        "eval_subword_tokens_per_sec": eval_tok_s,
+        "decode_subword_tokens": decode_toks,
+        "decode_tokens_per_sec": decode_tok_s,
+        "peak_vram_mb": raw_out.get("peak_vram_mb"),
+        "trainable_params": metrics["trainable_params"],
+        "total_params": metrics["total_params"],
+        "trainable_pct": metrics["trainable_pct"],
+    }
+
+    return LLMRunResult(
+        metrics=metrics,
+        epoch_history=list(raw_out.get("epoch_history", [])),
+        confusion_matrix=cm,
+        label_classes=label_classes,
+        failures_df=pd.DataFrame(failure_rows),
+        artifacts=artifacts,
+        adapter_dir=adapter_dir if adapter_dir.is_dir() else None,
+        dropped_classes=split.dropped_classes,
+        hardware_stats=hardware_stats,
+    )
