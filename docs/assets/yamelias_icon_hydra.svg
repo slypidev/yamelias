@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">yamelias</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#2a3647"/><stop offset="1" stop-color="#10142a"/></linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#5a6779"/><stop offset="1" stop-color="#2c3448"/></linearGradient>
+    <linearGradient id="cy" gradientUnits="userSpaceOnUse" x1="0" y1="80" x2="0" y2="430"><stop stop-color="#2bd8f1"/><stop offset="1" stop-color="#189fc2"/></linearGradient>
+    <linearGradient id="am" gradientUnits="userSpaceOnUse" x1="0" y1="80" x2="0" y2="430"><stop stop-color="#fdc12c"/><stop offset="1" stop-color="#f28a1c"/></linearGradient>
+    <radialGradient id="glow"><stop stop-color="#9168fb" stop-opacity=".55"/><stop offset="1" stop-color="#9168fb" stop-opacity="0"/></radialGradient>
+    <filter id="soft" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="7"/></filter>
+    <mask id="under" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512"><path fill="#fff" d="M 0 0 L 512 0 L 512 512 L 0 512 Z"/><path fill="none" stroke="#000" stroke-opacity=".6" stroke-width="35" filter="url(#soft)" d="M 312 141 L 294 168 C 278 192 266 200 250 210 C 218 228 204 250 204 284"/></mask>
+    <mask id="nodes" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512"><path fill="#fff" d="M 0 0 L 512 0 L 512 512 L 0 512 Z"/><circle cx="204" cy="326" r="23"/><circle cx="308" cy="326" r="23"/><circle cx="204" cy="376" r="23"/><circle cx="308" cy="376" r="23"/><circle cx="204" cy="426" r="23"/><circle cx="308" cy="426" r="23"/></mask>
+    <linearGradient id="shade" gradientUnits="userSpaceOnUse" x1="0" y1="30" x2="0" y2="200"><stop stop-color="#8868e4"/><stop offset="1" stop-color="#4a3c94"/></linearGradient>
+    <!-- Keeps the third neck inside the V, so it never shows through the other necks -->
+    <clipPath id="notch"><path d="M 132 0 L 182 112 L 218 168 L 256 206 L 294 168 L 330 112 L 380 0 Z"/></clipPath>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#tile)"/>
+  <rect x="2" y="2" width="508" height="508" rx="114" fill="none" stroke="url(#rim)" stroke-width="4"/>
+  <!-- "Ya me lias": two tangled strands form a Y; look closer and it is a hydra. -->
+  <g transform="translate(256 279) scale(.93) translate(-256 -260)">
+  <!-- Third head: the same serpent seen from the front, behind the other two -->
+  <path clip-path="url(#notch)" fill="none" stroke="url(#shade)" stroke-width="27" stroke-linecap="round" stroke-linejoin="round" d="M 289 206 C 289 184 289 162 289 140 C 289 126 292 116 302 110 C 314 104 324 92 316 75 C 311 66 303 61 297 54 C 286 42 274 34 256 34 C 238 34 226 42 215 54 C 209 61 201 66 196 75 C 188 92 198 104 210 110 C 220 116 223 126 223 140 C 223 162 223 184 223 206"/>
+  <circle cx="235" cy="79" r="9.5" fill="#8868e4"/>
+  <circle cx="277" cy="79" r="9.5" fill="#8868e4"/>
+  <circle cx="256" cy="262" r="42" fill="url(#glow)"/>
+  <circle cx="256" cy="262" r="20" fill="#9168fb"/>
+  <g fill="none" stroke-width="27" stroke-linecap="round" stroke-linejoin="round">
+    <g mask="url(#nodes)">
+      <path stroke="url(#cy)" d="M 204 326 L 204 376"/><path stroke="url(#am)" d="M 308 326 L 308 376"/><path stroke="url(#cy)" d="M 204 376 L 204 426"/><path stroke="url(#am)" d="M 308 376 L 308 426"/>
+      <g mask="url(#under)"><path stroke="url(#cy)" d="M 204 326 L 204 296 C 204 276 198 268 190 256 L 134 176 C 122 156 108 152 88 150 C 58 148 52 122 72 108 C 92 96 100 74 132 74 C 156 74 170 92 182 112 L 218 168 C 234 192 246 200 262 210 C 294 228 308 250 308 284 L 308 326"/></g>
+      <path stroke="url(#am)" d="M 308 326 L 308 296 C 308 276 314 268 322 256 L 378 176 C 390 156 404 152 424 150 C 454 148 460 122 440 108 C 420 96 412 74 380 74 C 356 74 342 92 330 112 L 294 168 C 278 192 266 200 250 210 C 218 228 204 250 204 284 L 204 326"/>
+    </g>
+    <g stroke="#2bd3ee" fill="#2bd3ee"><path fill="none" d="M 204 326 Q 256 338 308 326"/><circle cx="204" cy="326" r="16.5" stroke="none"/><circle cx="308" cy="326" r="16.5" stroke="none"/></g>
+    <g stroke="#9168fb" fill="#9168fb"><path fill="none" d="M 204 376 Q 256 388 308 376"/><circle cx="204" cy="376" r="16.5" stroke="none"/><circle cx="308" cy="376" r="16.5" stroke="none"/></g>
+    <g stroke="#fcbb2a" fill="#fcbb2a"><path fill="none" d="M 204 426 Q 256 438 308 426"/><circle cx="204" cy="426" r="16.5" stroke="none"/><circle cx="308" cy="426" r="16.5" stroke="none"/></g>
+  </g>
+  <circle cx="122" cy="113" r="10" fill="#2bd3ee"/><circle cx="390" cy="113" r="10" fill="#fcbb2a"/>
+</g>
+</svg>
