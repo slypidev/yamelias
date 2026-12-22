@@ -13,20 +13,13 @@
 
 ## Architecture
 
-```mermaid
-flowchart LR
-  YAML["pipeline.yml\n(Pydantic v2 + env vars)"] --> CLI["CLI / Per-Step CLIs\nyamelias · yamelias-*"]
-  CLI --> CORE["Core & Plugins\nconfig · plugins allowlist · manifest.json"]
-  CORE --> PREP["Preprocessing\ncomposable transforms + cross-dataset dedup"]
-  PREP --> STORE[("Storage\nSQLite · Parquet · MySQL")]
-  STORE --> TOPIC["Topic Modeling\nGensim LDA · sklearn NMF"]
-  STORE --> CLS["Classification & Predict\nstratified/temporal split · Optuna/Halving · SHA-256 predict"]
-  STORE --> WC["Wordclouds\nUnicode corpus & per-label PNG"]
-  TOPIC --> REP["Standalone HTML + JSON Reports\ndark/light · sortable tables · merger · run comparator"]
-  CLS --> REP
-  WC --> REP
-  STORE -.-> COLAB["Private Colab Bundle\nyamelias colab pack -> .ipynb + Drive"]
-```
+<p align="center">
+  <img src="docs/assets/architecture.svg" alt="yamelias architecture: pipeline.yml configures preprocessing into one shared corpus, five optional stages that read it, and a run folder reused by later commands" width="100%" />
+</p>
+
+1. **Prepare:** datasets are cleaned, labelled and deduplicated once into a shared corpus.
+2. **Experiment:** each stage enabled in `pipeline.yml` reads that corpus. `yamelias run pipeline.yml --only <stage>` runs any of them except wordclouds on its own.
+3. **Reuse:** every run gets its own folder with its reports, models and a `manifest.json`, ready for later commands.
 
 ---
 
