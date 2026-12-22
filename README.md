@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>YAML-driven, leak-free NLP experimentation pipeline</strong><br/>
-  Preprocessing · Topic Modeling (LDA &amp; NMF) · Classification (Optuna / Halving / Embeddings) · Wordclouds · Standalone HTML Reports · Private Colab
+  Preprocessing · Topic Modeling (LDA &amp; NMF) · Classification (Optuna / Halving / Embeddings / Ensembles) · LLM Fine-Tuning · RAG · Wordclouds · Standalone HTML Reports · Private Colab
 </p>
 
 ---
@@ -34,6 +34,8 @@ python -m spacy download en_core_web_sm
 
 # Optional extras (install only what you need):
 pip install -e ".[optuna,embeddings]"
+pip install -e ".[llm]"   # LLM fine-tuning and prompt benchmarks
+pip install -e ".[rag]"   # RAG with sentence-transformers and FAISS
 ```
 
 ```bash
@@ -47,13 +49,18 @@ yamelias run pipeline.yml
 yamelias-preprocess pipeline.yml
 yamelias-topic pipeline.yml
 yamelias-classify pipeline.yml
+yamelias-llm pipeline.yml
+yamelias-rag pipeline.yml
 
 # 5. Integrity-verified inference on unseen texts or CSV/JSON/Parquet files
 yamelias predict \
   --model experiments/run_.../classification/TfidfVectorizer_lr.joblib \
   --text "Hospital doctors confirmed vaccine trial results"
 
-# 6. Merge reports or compare two experiment runs side by side
+# 6. Ask questions against a RAG index saved by a run
+yamelias rag query --index experiments/run_.../rag/index --question "What did doctors say about the vaccine?"
+
+# 7. Merge reports or compare two experiment runs side by side
 yamelias-report merge experiments/run_A/classification/report_*.html experiments/run_A/topic_modeling/report_*.html
 yamelias-report compare experiments/run_A experiments/run_B
 ```
@@ -88,6 +95,8 @@ runtime:
   random_state: 42               # Deterministic seed across splits, CV, LDA/NMF, Optuna
   experiments_dir: experiments   # Root directory for run_<timestamp>_<uid>/ outputs
   parallel_stages: false         # Run topic_modeling & classification concurrently when n_jobs >= 2
+  device: auto                   # auto | cpu | cuda
+  benchmark: false               # true writes benchmark.json + HTML report (same as `run --benchmark`)
 
 # 2. Explicit plugin allowlist (unlisted installed entry points are NEVER imported)
 plugins:
@@ -216,8 +225,60 @@ classification:
         TfidfVectorizer__ngram_range: [[1, 1], [1, 2]]
       needs_dense: []
       incompatible_models: []
+  ensembles:                         # Optional tournament that combines the trained models
+    enabled: false
+    k: 3                             # Models per preset
+    presets: [top_k, first_mid_bottom] # top_k | mid_k | bottom_k | first_mid_bottom | all
+    methods: [soft_voting, stacking] # hard_voting | soft_voting | stacking
 
-# 8. Wordclouds (Unicode-safe PNGs saved to experiments/run_<id>/artifacts/wordclouds/)
+# 8. LLM fine-tuning (needs the `llm` extra)
+llm:
+  enabled: false
+  mode: encoder_classification       # encoder_classification | causal_lora | causal_qlora
+  task: classification               # classification | instruction_sft (causal modes only)
+  base_model: distilbert-base-uncased # HuggingFace model ID or local path
+  content_column: content
+  label_column: label                # Used by task: classification
+  target_column: target              # Used by task: instruction_sft
+  elements: 2000
+  max_length: 256
+  epochs: 2.0
+  batch_size: 8
+  learning_rate: 0.00002
+  precision: auto                    # auto | fp16 | bf16 | fp32
+  lora:                              # Used by the causal modes
+    r: 16
+    alpha: 32
+    dropout: 0.05
+  prompt_benchmark:                  # Base-vs-tuned comparison (causal modes only)
+    enabled: false
+    prompts: []                      # At least one prompt is required when enabled
+  hf_token_env: null                 # NAME of an env var such as HF_TOKEN, never the token itself
+
+# 9. RAG (chunk, index, retrieve and answer over the corpus)
+rag:
+  enabled: false
+  content_column: content
+  chunking:
+    strategy: words                  # words | sentences | characters
+    chunk_size: 200
+    chunk_overlap: 40                # Must be smaller than chunk_size
+  embedding:
+    backend: tfidf                   # tfidf | sentence_transformers
+  vector_store:
+    backend: numpy                   # numpy | faiss | chroma (last two need sentence_transformers; chroma also needs `pip install chromadb`)
+  retrieval:
+    mode: dense                      # dense | lexical (BM25) | hybrid
+    top_k: 5
+    reranker:
+      enabled: false
+  generator:
+    backend: extractive              # extractive (no LLM) | hf_local | openai_compatible
+  evaluation:
+    enabled: true
+    auto_sample_queries: 10          # Self-retrieval queries sampled from the corpus
+
+# 10. Wordclouds (Unicode-safe PNGs saved to experiments/run_<id>/artifacts/wordclouds/)
 wordclouds:
   enabled: false
   corpus_wide: true
@@ -228,7 +289,7 @@ wordclouds:
   background_color: white
   colormap: viridis
 
-# 9. Private Colab bundle settings (used by `yamelias colab pack`)
+# 11. Private Colab bundle settings (used by `yamelias colab pack`)
 colab:
   repo_url: https://github.com/slypidev/yamelias.git
   branch: main
@@ -245,9 +306,12 @@ colab:
 | Command | Purpose |
 | :--- | :--- |
 | `yamelias validate <config.yml> [--check-files]` | Validate YAML schema, env vars, sklearn combos, and input paths before execution. |
-| `yamelias run <config.yml> [--only <stage>]` | Run all enabled stages or one isolated stage (`preprocessing`, `topic_modeling`, `classification`). |
-| `yamelias-preprocess` / `yamelias-topic` / `yamelias-classify` | Standalone per-step CLI wrappers. |
+| `yamelias run <config.yml> [--only <stage>] [--benchmark]` | Run all enabled stages or one isolated stage (`preprocessing`, `topic_modeling`, `classification`, `llm`, `rag`). `--benchmark` adds hardware and throughput results. |
+| `yamelias-preprocess` / `yamelias-topic` / `yamelias-classify` / `yamelias-llm` / `yamelias-rag` | Standalone per-step CLI wrappers. |
 | `yamelias predict --model <m.joblib> (--text '...' \| --input <file>)` | SHA-256 verified inference with training cleaning & plugin parity (`--no-clean` to opt out). |
+| `yamelias rag query --index <run>/rag/index --question '...'` | Retrieve context from a saved index and answer (`--mode dense\|lexical\|hybrid`, `--top-k`, `--json`). |
+| `yamelias llm benchmark --base-model <id> [--adapter <dir>] (--prompt '...' \| --prompts <file>)` | Benchmark a base model, optionally against its LoRA/QLoRA adapter. |
+| `yamelias benchmark [--output-dir <dir>]` | Quick hardware and NLP throughput probe of this machine. |
 | `yamelias plugins list` | Inspect installed `yamelias.plugins` entry points safely without importing code. |
 | `yamelias colab pack <config.yml> --stage <stage>` | Generate redacted config, Parquet snapshot, and nbformat v4.5 notebook for Colab / `colab-mcp`. |
 | `yamelias-report merge <r1.html> <r2.html> ...` *(or `yamelias merge-reports`)* | Merge standalone HTML reports into a sandboxed viewer (`sandbox="allow-scripts"`). |
