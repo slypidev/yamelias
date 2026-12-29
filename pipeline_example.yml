@@ -53,9 +53,6 @@ topic_modeling:
     filter_dtm: false
     dtm_filter_no_below: 2
     dtm_filter_no_above: 0.5
-    hdp_model: true
-    lda_model: true
-    lda_model_num_topics: 5
     lda_model_rush: true
     lda_model_rush_topic_range: [1,2,3] # and more. Array of ints
 

@@ -21,6 +21,7 @@ from pydantic import (
 )
 
 from yamelias.core.errors import ConfigError
+from yamelias.core.options import settings_error
 
 _ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
 _CV_NO_RANDOM_STATE = {"group_kfold", "leave_one_out", "time_series_split"}
@@ -125,7 +126,7 @@ class StorageConfig(BaseModel):
 
 
 class DatasetCleaningConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     lowercase: bool = True
     remove_stopwords: bool = True
@@ -148,7 +149,7 @@ class DatasetCleaningConfig(BaseModel):
 
 
 class DatasetVariablesConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     title_column: str | None = "title"
     content_text_column: str = "content_text"
@@ -161,7 +162,7 @@ BalanceStrategy = Literal["equal_undersample", "cap_per_class", "none"]
 
 
 class DatasetPrepareConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     dropna: bool = True
     drop_duplicates: bool = True
@@ -196,13 +197,13 @@ class DatasetPrepareConfig(BaseModel):
 
 
 class DatasetReportConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     unique_cols: list[str] = Field(default_factory=list)
 
 
 class DatasetEntryConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     file: str
     source_name: str | None = None
@@ -213,7 +214,7 @@ class DatasetEntryConfig(BaseModel):
 
 
 class PreprocessingConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     enabled: bool = False
     deduplicate_across_datasets: bool = True
@@ -221,7 +222,7 @@ class PreprocessingConfig(BaseModel):
 
 
 class TopicOptionsConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     filter_dtm: bool = False
     dtm_filter_no_below: int = Field(default=2, ge=1)
@@ -317,7 +318,7 @@ class SplitConfig(BaseModel):
 
 
 class ModelSpecConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     name: str
     class_name: str = Field(alias="class")
@@ -344,7 +345,7 @@ class ModelSpecConfig(BaseModel):
 
 
 class VectorizerSpecConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     parameters: dict[str, list[Any]] = Field(default_factory=dict)
     needs_dense: list[str] = Field(default_factory=list)
@@ -471,7 +472,7 @@ class EnsembleConfig(BaseModel):
 
 
 class ClassificationConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     enabled: bool = False
     title_column: str | None = "title"
@@ -542,7 +543,7 @@ class ClassificationConfig(BaseModel):
 
 
 class WordcloudConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     enabled: bool = False
     per_label: bool = True
@@ -563,7 +564,7 @@ _COLAB_DRIVE_ROOT_RE = re.compile(r"^[A-Za-z0-9._/ -]+$")
 
 
 class ColabConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     repo_url: str = "https://github.com/slypidev/yamelias.git"
     branch: str = "main"
@@ -1028,7 +1029,7 @@ class RAGConfig(BaseModel):
 
 
 class PipelineConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore", hide_input_in_errors=True)
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     plugins: PluginsConfig = Field(default_factory=PluginsConfig)
@@ -1044,26 +1045,18 @@ class PipelineConfig(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def _normalize_legacy_database_section(cls, data: Any) -> Any:
-        if isinstance(data, dict) and "database" in data and "storage" not in data:
+    def _normalize_top_level(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        # As in Docker Compose, sections starting with "x-" hold values shared through YAML anchors.
+        data = {key: value for key, value in data.items() if not str(key).startswith("x-")}
+        if "database" in data and "storage" not in data:
             copied = dict(data)
             db = dict(copied.pop("database") or {})
             db.setdefault("backend", "mysql")
             copied["storage"] = db
             return copied
         return data
-
-
-def _format_pydantic_error(exc: ValidationError) -> ConfigError:
-    first = exc.errors()[0]
-    origin = ".".join(str(loc) for loc in first.get("loc", ())) or "root"
-    cause = first.get("msg", str(exc))
-    return ConfigError(
-        code="YAM-CFG-001",
-        origin=origin,
-        cause=cause,
-        hint="Run 'yamelias validate <config.yml>' after fixing the field shown in origin.",
-    )
 
 
 def load_and_validate_config(
@@ -1105,7 +1098,7 @@ def load_and_validate_config(
     try:
         config = PipelineConfig.model_validate(expanded)
     except ValidationError as exc:
-        validation_error = _format_pydantic_error(exc)
+        validation_error = settings_error(PipelineConfig, exc)
     if validation_error is not None:
         raise validation_error
 

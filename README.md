@@ -87,6 +87,8 @@ To run heavy Optuna, embedding, or multi-model searches on Google Colab **withou
 
 ## Annotated YAML Configuration Reference
 
+A misspelled option stops the run and suggests the right name. To share values between sections with YAML anchors, put them in a section whose name starts with `x-`, as in Docker Compose.
+
 Every configuration file is validated by Pydantic v2 (`yamelias validate`) before any stage executes. Literal plaintext passwords are rejected — always use `${ENV_VAR}` placeholders (see `.env.example`).
 
 ```yaml
