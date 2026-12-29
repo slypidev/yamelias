@@ -29,7 +29,8 @@
 
 ```bash
 # 1. Install yamelias (core + preprocessing + topic + classification)
-pip install -e ".[all]"
+# (-c uses the exact versions that were tested; leave it out to get the newest ones)
+pip install -e ".[all]" -c requirements.txt
 python -m spacy download en_core_web_sm
 
 # Optional extras (install only what you need):
@@ -369,3 +370,15 @@ Before changing code, read [AGENTS.md](AGENTS.md). To run lint, architecture and
 sh .githooks/pre-commit
 git config core.hooksPath .githooks
 ```
+
+### Updating libraries
+
+[requirements.txt](requirements.txt) lists the exact versions that passed every test. To find out whether newer versions break anything, which library is the cause and which version still works:
+
+```bash
+uv run --no-project tools/check_updates.py            # core steps, about 3 minutes
+uv run --no-project tools/check_updates.py --full     # also LLM, RAG and the end-to-end test
+uv run --no-project tools/check_updates.py --accept   # --full, then save the new versions if they pass
+```
+
+It works in temporary environments that it deletes afterwards. Full logs stay in `experiments/updates/`.
