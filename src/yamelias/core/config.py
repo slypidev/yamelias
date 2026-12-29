@@ -15,13 +15,12 @@ from pydantic import (
     ConfigDict,
     Field,
     SecretStr,
-    ValidationError,
     field_validator,
     model_validator,
 )
 
 from yamelias.core.errors import ConfigError
-from yamelias.core.options import settings_error
+from yamelias.core.options import validate_settings
 
 _ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
 _CV_NO_RANDOM_STATE = {"group_kfold", "leave_one_out", "time_series_split"}
@@ -1059,12 +1058,8 @@ class PipelineConfig(BaseModel):
         return data
 
 
-def load_and_validate_config(
-    yaml_path: str | Path,
-    *,
-    check_files: bool = False,
-) -> PipelineConfig:
-    """Load UTF-8 YAML, block literal passwords, expand env vars, and validate schema."""
+def read_config_file(yaml_path: str | Path) -> dict[str, Any]:
+    """Read a UTF-8 YAML mapping and reject literal passwords. Placeholders are left as they are."""
     path = Path(yaml_path)
     if not path.exists():
         raise ConfigError(
@@ -1092,15 +1087,16 @@ def load_and_validate_config(
         )
 
     _check_literal_passwords(raw)
-    expanded = expand_env_vars(raw)
+    return raw
 
-    validation_error: ConfigError | None = None
-    try:
-        config = PipelineConfig.model_validate(expanded)
-    except ValidationError as exc:
-        validation_error = settings_error(PipelineConfig, exc)
-    if validation_error is not None:
-        raise validation_error
+
+def load_and_validate_config(
+    yaml_path: str | Path,
+    *,
+    check_files: bool = False,
+) -> PipelineConfig:
+    """Load UTF-8 YAML, block literal passwords, expand env vars, and validate schema."""
+    config = validate_settings(PipelineConfig, expand_env_vars(read_config_file(yaml_path)))
 
     if check_files and config.preprocessing.enabled:
         for idx, ds in enumerate(config.preprocessing.datasets):

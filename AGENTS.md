@@ -6,7 +6,7 @@ Read this before coding. It applies to people and agents.
 
 1. Each step works alone from its own CLI, without a pipeline YAML and without needing other steps. *(test: only `cli/main.py` may use the YAML runner; steps are being converted one at a time)*
 2. CLI and YAML share the same settings classes and step code. Neither wraps the other. *(judgement)*
-3. The CLI is easy for agents: JSON output, clear errors, discoverable options, a check-only mode. *(judgement, until the CLI contract test exists)*
+3. The CLI is easy for agents: JSON output, clear errors, discoverable options, a check-only mode. *(test for the steps listed in `tests/unit/test_cli_contract.py`; add each converted step)*
 4. The YAML is easy for agents and readable for people. Reuse syntax from Ansible, Docker Compose or GitHub Actions when it fits; use our own names when it doesn't. *(judgement)*
 5. `core` imports no other package. Steps, `report` and `colab` import only `core`. Nothing imports `cli`. *(test)*
 6. No new function over 100 lines, and no long function grows. *(test)*
@@ -18,4 +18,4 @@ Read this before coding. It applies to people and agents.
 
 **Check everything:** `sh .githooks/pre-commit`. **Run it on every commit:** `git config core.hooksPath .githooks`.
 
-**Guardrail files:** `AGENTS.md`, `CLAUDE.md`, `.githooks/`, `.github/`, `[tool.ruff]` in `pyproject.toml`, `tests/unit/test_architecture.py`, `tests/architecture_baseline.txt`.
+**Guardrail files:** `AGENTS.md`, `CLAUDE.md`, `.githooks/`, `.github/`, `[tool.ruff]` in `pyproject.toml`, `tests/unit/test_architecture.py`, `tests/unit/test_cli_contract.py`, `tests/architecture_baseline.txt`.

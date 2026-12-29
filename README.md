@@ -47,7 +47,7 @@ yamelias validate pipeline.yml --check-files
 yamelias run pipeline.yml
 
 # 4. Run a single stage independently
-yamelias-preprocess pipeline.yml
+yamelias run pipeline.yml --only preprocessing
 yamelias-topic pipeline.yml
 yamelias-classify pipeline.yml
 yamelias-llm pipeline.yml
@@ -311,7 +311,8 @@ colab:
 | :--- | :--- |
 | `yamelias validate <config.yml> [--check-files]` | Validate YAML schema, env vars, sklearn combos, and input paths before execution. |
 | `yamelias run <config.yml> [--only <stage>] [--benchmark]` | Run all enabled stages or one isolated stage (`preprocessing`, `topic_modeling`, `classification`, `llm`, `rag`). `--benchmark` adds hardware and throughput results. |
-| `yamelias-preprocess` / `yamelias-topic` / `yamelias-classify` / `yamelias-llm` / `yamelias-rag` | Standalone per-step CLI wrappers. |
+| `yamelias-preprocess --input <file> --output-dir <dir> [--set option=value]` | Clean and label files without a pipeline ([details](#using-one-step-on-its-own)). |
+| `yamelias-topic` / `yamelias-classify` / `yamelias-llm` / `yamelias-rag` | Run one step of a pipeline: `yamelias-topic <config.yml>`. |
 | `yamelias predict --model <m.joblib> (--text '...' \| --input <file>)` | SHA-256 verified inference with training cleaning & plugin parity (`--no-clean` to opt out). |
 | `yamelias rag query --index <run>/rag/index --question '...'` | Retrieve context from a saved index and answer (`--mode dense\|lexical\|hybrid`, `--top-k`, `--json`). |
 | `yamelias llm benchmark --base-model <id> [--adapter <dir>] (--prompt '...' \| --prompts <file>)` | Benchmark a base model, optionally against its LoRA/QLoRA adapter. |
@@ -320,6 +321,22 @@ colab:
 | `yamelias colab pack <config.yml> --stage <stage>` | Generate redacted config, Parquet snapshot, and nbformat v4.5 notebook for Colab / `colab-mcp`. |
 | `yamelias-report merge <r1.html> <r2.html> ...` *(or `yamelias merge-reports`)* | Merge standalone HTML reports into a sandboxed viewer (`sandbox="allow-scripts"`). |
 | `yamelias-report compare <run_A> <run_B>` *(or `yamelias compare-runs`)* | Compare two runs (metric deltas, redacted config diff, input hashes) as HTML + JSON. |
+
+---
+
+### Using one step on its own
+
+Preprocessing works without a pipeline YAML. The other steps will follow.
+
+```bash
+yamelias-preprocess --describe                          # every option, with its type and default
+yamelias-preprocess --input posts.csv --check           # find problems, write nothing
+yamelias-preprocess --input posts.csv --output-dir out \
+  --set variables.content_text_column=text --set config.lowercase=false
+yamelias-preprocess --step-config out/settings.yml --input new.csv --output-dir out2
+```
+
+It writes `corpus.parquet` (or `--format csv`) and `settings.yml`, which holds the exact options used and can be pasted into a pipeline. Set `config.generate_report=true` for an HTML report. Add `--json` to get one JSON document on standard output, also for errors; the exit code is 0 when it worked and 1 when it failed. Plugin transforms still need a pipeline.
 
 ---
 

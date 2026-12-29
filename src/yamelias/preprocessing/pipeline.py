@@ -31,6 +31,17 @@ def _merge_unique_tokens(first: list[str], second: list[str]) -> str:
     return " ".join(seen.keys())
 
 
+def _require_columns(df: pd.DataFrame, entry: DatasetEntryConfig, columns: list[str]) -> None:
+    missing_cols = [c for c in columns if c not in df.columns]
+    if missing_cols:
+        raise DataError(
+            code="YAM-DAT-003",
+            origin=entry.file,
+            cause=f"Missing required column(s): {missing_cols}.",
+            hint=f"Available columns: {list(df.columns)}.",
+        )
+
+
 def prepare_dataset(df: pd.DataFrame, entry: DatasetEntryConfig) -> pd.DataFrame:
     """Prepare raw DataFrame without mutating the caller's DataFrame."""
     work = df.copy()
@@ -100,14 +111,7 @@ def prepare_dataset(df: pd.DataFrame, entry: DatasetEntryConfig) -> pd.DataFrame
     required_cols = [vars_cfg.content_text_column, vars_cfg.label_column]
     if vars_cfg.title_column:
         required_cols.append(vars_cfg.title_column)
-    missing_cols = [c for c in required_cols if c not in work.columns]
-    if missing_cols:
-        raise DataError(
-            code="YAM-DAT-003",
-            origin=entry.file,
-            cause=f"Missing required column(s): {missing_cols}.",
-            hint=f"Available columns: {list(work.columns)}.",
-        )
+    _require_columns(work, entry, required_cols)
 
     # 4. Drop NaNs ONLY on required columns (fixes P10).
     if prep.dropna:
@@ -164,6 +168,23 @@ def _clean_series_values(
     ]
 
 
+def select_rows(
+    df: pd.DataFrame, entry: DatasetEntryConfig, *, plugin_registry: object | None = None
+) -> pd.DataFrame:
+    """Return the rows that will be cleaned, after checking the columns and the transform names."""
+    work = prepare_dataset(df, entry) if entry.config.prepare_dataset else df.copy()
+    _require_columns(work, entry, [entry.variables.content_text_column, entry.variables.label_column])
+    # Checked before cleaning, so that typos are caught even when there are no rows.
+    if entry.config.transforms is not None:
+        from yamelias.preprocessing.registry import validate_transform_sequence
+
+        validate_transform_sequence(
+            entry.config.transforms,
+            plugin_registry=plugin_registry,  # type: ignore[arg-type]
+        )
+    return work
+
+
 def preprocess_dataset(
     df: pd.DataFrame,
     entry: DatasetEntryConfig,
@@ -173,18 +194,9 @@ def preprocess_dataset(
     n_jobs: int = 1,
 ) -> pd.DataFrame:
     """Prepare and clean one dataset into the canonical yamelias corpus schema."""
-    work = prepare_dataset(df, entry) if entry.config.prepare_dataset else df.copy()
+    work = select_rows(df, entry, plugin_registry=plugin_registry)
     vars_cfg = entry.variables
     clean_cfg = entry.config
-
-    # Pre-validate custom transform names once up front (catches typos even if work is empty).
-    if clean_cfg.transforms is not None:
-        from yamelias.preprocessing.registry import validate_transform_sequence
-
-        validate_transform_sequence(
-            clean_cfg.transforms,
-            plugin_registry=plugin_registry,  # type: ignore[arg-type]
-        )
 
     title_col = vars_cfg.title_column if (vars_cfg.title_column and vars_cfg.title_column in work.columns) else None
     content_col = vars_cfg.content_text_column

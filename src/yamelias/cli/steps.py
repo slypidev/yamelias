@@ -6,8 +6,11 @@ import sys
 
 import click
 
+from yamelias.cli.preprocess import preprocess_cli
 from yamelias.cli.runner import StageName, run_pipeline
 from yamelias.core.errors import YameliasError
+
+__all__ = ["classify_cli", "llm_cli", "preprocess_cli", "rag_cli", "report_cli", "topic_cli"]
 
 
 def _run_single_stage(config_path: str, stage: StageName) -> None:
@@ -20,13 +23,6 @@ def _run_single_stage(config_path: str, stage: StageName) -> None:
         f"[{stage}] Completed {result['run_id']} ({result['corpus_rows']} corpus rows). "
         f"Manifest: {result['manifest']}"
     )
-
-
-@click.command("yamelias-preprocess")
-@click.argument("config_path", type=click.Path(exists=False))
-def preprocess_cli(config_path: str) -> None:
-    """Run ONLY the preprocessing stage for CONFIG_PATH."""
-    _run_single_stage(config_path, "preprocessing")
 
 
 @click.command("yamelias-topic")

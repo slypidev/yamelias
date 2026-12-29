@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from difflib import get_close_matches
-from typing import Any, get_args
+from typing import Any, Literal, get_args, get_origin
 
 from pydantic import BaseModel, ValidationError
 
@@ -36,12 +36,46 @@ def _unknown_option_hint(settings: type[BaseModel], location: Sequence[int | str
     return f"Did you mean '{close[0]}'?" if close else f"Valid options: {', '.join(sorted(valid))}."
 
 
-def settings_error(settings: type[BaseModel], exc: ValidationError) -> ConfigError:
+def _type_name(annotation: Any) -> str:
+    if get_origin(annotation) is Literal:
+        return " | ".join(map(str, get_args(annotation)))
+    if isinstance(annotation, type) and not get_args(annotation):
+        return annotation.__name__
+    return str(annotation).replace("typing.", "")
+
+
+def describe_options(
+    settings: type[BaseModel], *, skip: Collection[str] = (), prefix: str = ""
+) -> list[dict[str, Any]]:
+    """List every option with its full name, type and default value."""
+    options: list[dict[str, Any]] = []
+    for name, field in settings.model_fields.items():
+        path = f"{prefix}{field.alias or name}"
+        if name in skip:
+            continue
+        if isinstance(field.annotation, type) and issubclass(field.annotation, BaseModel):
+            options += describe_options(field.annotation, prefix=f"{path}.")
+        else:
+            default = "(required)" if field.is_required() else field.get_default(call_default_factory=True)
+            options.append({"option": path, "type": _type_name(field.annotation), "default": default})
+    return options
+
+
+def validate_settings[S: BaseModel](settings: type[S], data: Any, *, origin: str = "") -> S:
+    """Build ``settings`` from ``data``, or explain every problem. ``origin`` is the section's name."""
+    try:
+        return settings.model_validate(data)
+    except ValidationError as exc:
+        error = settings_error(settings, exc, origin)
+    raise error  # outside the except block: the original error could show a secret value
+
+
+def settings_error(settings: type[BaseModel], exc: ValidationError, prefix: str = "") -> ConfigError:
     """Describe every problem in ``exc`` without showing any value, which could be a secret."""
     problems: list[tuple[str, str, str]] = []
     for error in exc.errors(include_input=False, include_url=False):
         location = error["loc"]
-        origin = ".".join(map(str, location)) or "root"
+        origin = ".".join(map(str, filter(None, [prefix, *map(str, location)]))) or "root"
         if error["type"] == "extra_forbidden":
             problems.append((origin, "Unknown option.", _unknown_option_hint(settings, location)))
         else:
