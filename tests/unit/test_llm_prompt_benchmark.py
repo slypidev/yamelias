@@ -223,7 +223,10 @@ class TestLLMPromptBenchmarkAndSFT(unittest.TestCase):
         self.assertIn("SyntaxError", bad_eval["syntax_error"] or "")
 
         # Regression M1: deeply nested degenerate operator output must not crash with RecursionError
-        ok_deep, err_deep, names_deep = verify_python_ast("-" * 3000 + "1")
+        # (valid Python that only some systems can parse: either answer is right, a crash is not)
+        self.assertEqual(verify_python_ast("-" * 3000 + "1")[2], set())
+        # (too deep for any system: must be rejected)
+        ok_deep, err_deep, names_deep = verify_python_ast("-" * 100_000 + "1")
         self.assertFalse(ok_deep)
         self.assertIsNotNone(err_deep)
         self.assertEqual(names_deep, set())
