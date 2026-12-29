@@ -1,0 +1,11 @@
+#!/bin/sh
+# Every automatic check, in one place. The git hook and GitHub Actions both run this file.
+set -e
+cd "$(git rev-parse --show-toplevel)"
+
+python=.venv/bin/python
+[ -x "$python" ] || python=.venv/Scripts/python.exe
+[ -x "$python" ] || { echo "No .venv found. Create it: uv venv && uv pip install -e '.[all]'" >&2; exit 1; }
+
+uvx ruff@0.17.8 check .
+PYTHONPATH=src "$python" -W ignore -m unittest discover -s tests -t .

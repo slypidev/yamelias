@@ -362,3 +362,10 @@ All local unit and integration tests run lightweight (`n_jobs=1`, `<6s`, no MySQ
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+Before changing code, read [AGENTS.md](AGENTS.md). To run lint, architecture and behaviour tests together (needs [uv](https://docs.astral.sh/uv/) and a `.venv` with `.[all]`), and to run them on every commit:
+
+```bash
+sh .githooks/pre-commit
+git config core.hooksPath .githooks
+```
