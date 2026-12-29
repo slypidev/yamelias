@@ -23,6 +23,7 @@ from yamelias.core.config import (
     RAGVectorStoreConfig,
 )
 from yamelias.core.errors import DataError, StepExecutionError
+from yamelias.core.hf import disable_hub_kernels_by_default
 from yamelias.core.manifest import sha256_file
 from yamelias.rag.chunker import RAGChunk
 
@@ -160,6 +161,7 @@ class SentenceTransformerChunkEmbedder:
     def _load_model(self) -> Any:
         if self._model is not None:
             return self._model
+        disable_hub_kernels_by_default()
         try:
             from sentence_transformers import SentenceTransformer
         except ImportError as exc:
@@ -688,6 +690,7 @@ class LocalVectorStore:
         else:
             model = self._cross_encoders.get(reranker_cfg.model_name)
             if model is None:
+                disable_hub_kernels_by_default()
                 try:
                     from sentence_transformers import CrossEncoder
                 except ImportError as exc:

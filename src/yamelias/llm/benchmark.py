@@ -28,6 +28,7 @@ from yamelias.core.config import (
     _validate_env_var_name,
 )
 from yamelias.core.errors import ConfigError, DataError, StepExecutionError
+from yamelias.core.hf import disable_hub_kernels_by_default
 from yamelias.core.manifest import sha256_file
 from yamelias.llm.formatting import format_instruction_prompt, truncate_instruction_prompt
 from yamelias.report.engine import ReportEngine
@@ -726,6 +727,7 @@ def run_standalone_prompt_benchmark(
     torch_mod: Any = None
 
     if generate_fn is None:
+        disable_hub_kernels_by_default()
         missing: list[str] = []
         mods: dict[str, Any] = {}
         for pkg in ("torch", "transformers", "accelerate"):

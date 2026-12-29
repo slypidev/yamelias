@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 from yamelias.core.benchmark import cuda_native_bf16_supported, detect_hardware, resolve_backend_device
 from yamelias.core.config import RAGGeneratorConfig
 from yamelias.core.errors import ConfigError, StepExecutionError
+from yamelias.core.hf import disable_hub_kernels_by_default
 from yamelias.rag.store import RetrievedChunk, tokenize_for_retrieval
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
@@ -294,6 +295,7 @@ class _HFLocalGeneratorCache:
         # Evict any previous cached model before loading a new one so VRAM does not accumulate.
         if cls._cache:
             cls.clear()
+        disable_hub_kernels_by_default()
         try:
             import torch
             import transformers

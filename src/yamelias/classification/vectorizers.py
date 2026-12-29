@@ -9,6 +9,7 @@ import numpy as np
 from sklearn.base import BaseEstimator, TransformerMixin
 
 from yamelias.core.errors import StepExecutionError
+from yamelias.core.hf import disable_hub_kernels_by_default
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -47,6 +48,7 @@ class SentenceTransformerVectorizer(BaseEstimator, TransformerMixin):
     def _get_model(self) -> Any:
         if self._model is not None:
             return self._model
+        disable_hub_kernels_by_default()
         try:
             from sentence_transformers import SentenceTransformer
         except ImportError as exc:

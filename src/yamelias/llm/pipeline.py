@@ -28,6 +28,7 @@ from yamelias.core.benchmark import (
 )
 from yamelias.core.config import LLMConfig, RuntimeConfig
 from yamelias.core.errors import ConfigError, DataError, StepExecutionError
+from yamelias.core.hf import disable_hub_kernels_by_default
 from yamelias.core.manifest import sha256_file
 from yamelias.core.splitting import SplitBundle, split_train_test_leak_free, split_train_test_temporal
 from yamelias.llm.benchmark import (
@@ -159,6 +160,7 @@ def _resolve_precision(precision: str, *, torch_mod: Any, device: str) -> tuple[
 
 def _require_llm_deps(mode: str, *, require_peft: bool) -> dict[str, Any]:
     """Lazily import optional LLM dependencies with an actionable install error."""
+    disable_hub_kernels_by_default()
     missing: list[str] = []
     mods: dict[str, Any] = {}
     for pkg in ("torch", "transformers", "accelerate"):
@@ -259,6 +261,8 @@ def _run_hf_encoder_backend(
     id2label = {i: lbl for i, lbl in enumerate(label_classes)}
     label2id = {lbl: i for i, lbl in enumerate(label_classes)}
 
+    # Seed before loading: Trainer seeds too late for the new LoRA / classification head weights.
+    transformers.set_seed(int(runtime.random_state))
     tokenizer = transformers.AutoTokenizer.from_pretrained(config.base_model, token=hf_token)
     if tokenizer.pad_token is None and tokenizer.eos_token is not None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -413,6 +417,8 @@ def _run_hf_causal_backend(
     label_classes = [str(c) for c in split.label_encoder.classes_.tolist()]
     label_to_idx = {lbl: idx for idx, lbl in enumerate(label_classes)}
 
+    # Seed before loading: Trainer seeds too late for the new LoRA / classification head weights.
+    transformers.set_seed(int(runtime.random_state))
     tokenizer = transformers.AutoTokenizer.from_pretrained(config.base_model, token=hf_token)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -732,6 +738,8 @@ def _run_hf_instruction_sft_backend(
         config.precision, torch_mod=torch, device=device
     )
 
+    # Seed before loading: Trainer seeds too late for the new LoRA / classification head weights.
+    transformers.set_seed(int(runtime.random_state))
     tokenizer = transformers.AutoTokenizer.from_pretrained(config.base_model, token=hf_token)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token

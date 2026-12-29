@@ -394,7 +394,11 @@ def run_topic_modeling(
                 import pyLDAvis
                 import pyLDAvis.gensim_models
 
-                vis = pyLDAvis.gensim_models.prepare(best_model, corpus, dictionary, mds="mmds")
+                # n_jobs=1: the default (-1) resizes the joblib pool that the model search shares when
+                # runtime.parallel_stages is true, and both stages then wait for each other forever.
+                vis = pyLDAvis.gensim_models.prepare(
+                    best_model, corpus, dictionary, mds="mmds", n_jobs=1
+                )
                 vis_html = pyLDAvis.prepared_data_to_html(vis)
             except Exception as exc:
                 _LOGGER.warning("pyLDAvis preparation failed for label '%s': %s", label_val, exc)
