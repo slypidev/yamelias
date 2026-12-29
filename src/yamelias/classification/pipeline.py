@@ -7,6 +7,7 @@ import logging
 import tempfile
 import time
 from dataclasses import dataclass, field
+from difflib import get_close_matches
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ from sklearn.metrics import (
     accuracy_score,
     confusion_matrix,
     f1_score,
+    get_scorer,
     precision_score,
     recall_score,
 )
@@ -66,7 +68,11 @@ from yamelias.core.config import (
 )
 from yamelias.core.errors import ConfigError, DataError, StepExecutionError
 from yamelias.core.manifest import sha256_file
-from yamelias.core.splitting import split_train_test_leak_free, split_train_test_temporal
+from yamelias.core.splitting import (
+    SplitBundle,
+    split_train_test_leak_free,
+    split_train_test_temporal,
+)
 
 
 class DenseTransformer(BaseEstimator, TransformerMixin):
@@ -87,6 +93,11 @@ class PipelineSpec:
     pipeline: Pipeline
     param_grid: dict[str, list[Any]]
 
+    @property
+    def slug(self) -> str:
+        """Name of the model's file."""
+        return f"{self.vectorizer_name}_{self.model_id}".replace(" ", "_")
+
 
 @dataclass
 class ClassificationRunResult:
@@ -99,6 +110,13 @@ class ClassificationRunResult:
     confusion_matrices: dict[str, list[list[int]]] = field(default_factory=dict)
     dropped_classes: dict[str, int] = field(default_factory=dict)
     ensemble_result: EnsembleTournamentResult | None = None
+
+    def saved_models(self) -> dict[str, dict[str, str]]:
+        """Return the path and SHA-256 of every model, under the name it has in ``manifest.json``."""
+        models = {f"model:{slug}": info for slug, info in self.model_artifacts.items()}
+        if self.ensemble_result is not None:
+            models |= {f"ensemble:{slug}": info for slug, info in self.ensemble_result.model_artifacts.items()}
+        return models
 
 
 VECTORIZER_MAP: dict[str, Any] = {
@@ -304,16 +322,64 @@ def build_search_pipelines(
     return specs
 
 
-def run_classification(
-    df: pd.DataFrame,
-    config: ClassificationConfig,
-    runtime: RuntimeConfig,
-    *,
-    output_dir: str | Path,
-) -> ClassificationRunResult:
-    """Run leak-free classification search, persist models + SHA-256 + results.csv."""
+@dataclass(frozen=True)
+class ClassificationPlan:
+    """Everything that is decided before training."""
+
+    split: SplitBundle
+    specs: list[PipelineSpec]
+    cv_splitter: Any
+    groups: np.ndarray | None = None
+
+
+def plan_classification(
+    df: pd.DataFrame, config: ClassificationConfig, runtime: RuntimeConfig, *, memory: Any = None
+) -> ClassificationPlan:
+    """Split the data and prepare every model, or explain why they do not fit together. Trains nothing."""
+    split = _split_corpus(df, config, runtime.random_state)
+    hw = detect_hardware(runtime.device, probe_gpu=(runtime.device != "cpu"))
+    specs = build_search_pipelines(
+        models=config.models,
+        vectorizers=config.vectorizers,
+        num_classes=len(split.label_encoder.classes_),
+        random_state=runtime.random_state,
+        torch_device=resolve_backend_device(runtime.device, backend="torch", hardware=hw),
+        xgboost_device=resolve_backend_device(runtime.device, backend="xgboost", hardware=hw),
+        memory=memory,
+    )
+    if not specs:
+        raise StepExecutionError(
+            code="YAM-RUN-003",
+            origin="classification",
+            cause="No compatible vectorizer/model pairs were configured.",
+        )
+    for spec in specs:
+        _check_param_names(spec)
+    groups = _cv_groups(split, config.cv)
+    try:
+        cv_splitter = build_cv_splitter(config.cv, random_state=runtime.random_state)
+        next(iter(cv_splitter.split(split.x_train, split.y_train, groups)))
+    except (TypeError, ValueError) as exc:
+        raise DataError(
+            code="YAM-DAT-005",
+            origin="classification.cv",
+            cause=f"The training rows cannot be divided for cross-validation: {exc}",
+            hint="Check cv.parameters: lower n_splits, or add more rows of each label.",
+        ) from exc
+    try:
+        for spec in specs:
+            _build_searcher(spec, config, runtime, cv_splitter)
+        get_scorer(config.search.parameters.get("scoring", "f1_macro"))
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(
+            code="YAM-CFG-013", origin="classification.search.parameters", cause=str(exc).splitlines()[0]
+        ) from exc
+    return ClassificationPlan(split, specs, cv_splitter, groups)
+
+
+def _split_corpus(df: pd.DataFrame, config: ClassificationConfig, random_state: int) -> SplitBundle:
     if config.split.strategy == "temporal":
-        split = split_train_test_temporal(
+        return split_train_test_temporal(
             df,
             title_column=config.title_column,
             content_column=config.content_column,
@@ -322,32 +388,119 @@ def run_classification(
             cutoff_date=config.split.cutoff_date,
             test_size=config.test_size,
             missing_date_policy=config.split.missing_date_policy,
-            random_state=runtime.random_state,
+            random_state=random_state,
             balance_scope=config.balance_scope,
             balance_strategy=config.balance_strategy,
             min_class_samples=config.min_class_samples,
             max_elements=config.elements,
         )
-    else:
-        split = split_train_test_leak_free(
-            df,
-            title_column=config.title_column,
-            content_column=config.content_column,
-            label_column=config.label_column,
-            test_size=config.test_size,
-            random_state=runtime.random_state,
-            balance_scope=config.balance_scope,
-            balance_strategy=config.balance_strategy,
-            min_class_samples=config.min_class_samples,
-            max_elements=config.elements,
+    return split_train_test_leak_free(
+        df,
+        title_column=config.title_column,
+        content_column=config.content_column,
+        label_column=config.label_column,
+        test_size=config.test_size,
+        random_state=random_state,
+        balance_scope=config.balance_scope,
+        balance_strategy=config.balance_strategy,
+        min_class_samples=config.min_class_samples,
+        max_elements=config.elements,
+    )
+
+
+def _check_param_names(spec: PipelineSpec) -> None:
+    valid = spec.pipeline.get_params()
+    unknown = sorted(set(spec.param_grid) - set(valid))
+    if unknown:
+        close = get_close_matches(unknown[0], valid, n=1)
+        raise ConfigError(
+            code="YAM-CFG-013",
+            origin=f"{spec.vectorizer_name} + {spec.model_id}",
+            cause=f"Unknown parameter(s): {', '.join(unknown)}.",
+            hint=(f"Did you mean '{close[0]}'? " if close else "")
+            + "Model parameters start with 'clf__', and vectorizer parameters with its name and '__'.",
         )
 
-    hw = detect_hardware(runtime.device, probe_gpu=(runtime.device != "cpu"))
-    torch_device = resolve_backend_device(runtime.device, backend="torch", hardware=hw)
-    xgb_device = resolve_backend_device(runtime.device, backend="xgboost", hardware=hw)
-    num_classes = len(split.label_encoder.classes_)
-    cv_splitter = build_cv_splitter(config.cv, random_state=runtime.random_state)
 
+def _cv_groups(split: SplitBundle, cv: CVConfig) -> np.ndarray | None:
+    """Return the group of each training row when the CV method needs one."""
+    if cv.method not in {"group_kfold", "stratified_group_kfold"}:
+        return None
+    if split.train_groups is None:
+        raise DataError(
+            code="YAM-DAT-005",
+            origin="classification.cv",
+            cause=f"CV method '{cv.method}' requires a 'source_dataset' column for groups.",
+            hint="Run preprocessing so 'source_dataset' is populated, or choose a non-grouped CV method.",
+        )
+    unique_groups = len(set(split.train_groups.tolist()))
+    n_splits = int(cv.parameters.get("n_splits", 5))
+    if unique_groups < n_splits:
+        raise DataError(
+            code="YAM-DAT-005",
+            origin="classification.cv",
+            cause=f"CV method '{cv.method}' needs at least {n_splits} groups; found {unique_groups}.",
+            hint="Lower cv.parameters.n_splits or include more source datasets.",
+        )
+    return split.train_groups
+
+
+def _build_searcher(
+    spec: PipelineSpec, config: ClassificationConfig, runtime: RuntimeConfig, cv_splitter: Any
+) -> Any:
+    requested_jobs = int(config.search.parameters.get("n_jobs", runtime.n_jobs))
+    n_jobs = runtime.n_jobs if requested_jobs < 1 else min(requested_jobs, runtime.n_jobs)
+    search_kwargs = copy.deepcopy(config.search.parameters)
+    search_kwargs["n_jobs"] = 1 if _spec_uses_gpu_or_st(spec) else n_jobs
+    search_kwargs.setdefault("scoring", "f1_macro")
+
+    if config.search.method == "randomized":
+        search_kwargs.setdefault("random_state", runtime.random_state)
+        return RandomizedSearchCV(
+            estimator=spec.pipeline,
+            param_distributions=spec.param_grid,
+            cv=cv_splitter,
+            **search_kwargs,
+        )
+    if config.search.method in {"halving_grid", "halving_random"}:
+        return build_halving_searcher(
+            config.search.method,
+            estimator=spec.pipeline,
+            param_grid=spec.param_grid,
+            cv=cv_splitter,
+            search_kwargs=search_kwargs,
+            random_state=runtime.random_state,
+        )
+    if config.search.method == "optuna":
+        optuna_kwargs = copy.deepcopy(config.search.parameters)
+        return OptunaSearchRunner(
+            estimator=spec.pipeline,
+            param_grid=spec.param_grid,
+            cv=cv_splitter,
+            scoring=str(optuna_kwargs.get("scoring", "f1_macro")),
+            n_trials=int(optuna_kwargs.get("n_trials", optuna_kwargs.get("n_iter", 10))),
+            pruner=str(optuna_kwargs.get("pruner", "median")),
+            random_state=int(optuna_kwargs.get("random_state", runtime.random_state)),
+            timeout=optuna_kwargs.get("timeout"),
+        )
+    search_kwargs.pop("n_iter", None)
+    search_kwargs.pop("random_state", None)
+    return GridSearchCV(
+        estimator=spec.pipeline,
+        param_grid=spec.param_grid,
+        cv=cv_splitter,
+        **search_kwargs,
+    )
+
+
+def run_classification(
+    df: pd.DataFrame,
+    config: ClassificationConfig,
+    runtime: RuntimeConfig,
+    *,
+    output_dir: str | Path,
+) -> ClassificationRunResult:
+    """Run leak-free classification search, persist models + SHA-256 + results.csv."""
     cache_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
     pipe_memory: Any = None
     if runtime.cache_pipelines:
@@ -358,47 +511,12 @@ def run_classification(
         pipe_memory = joblib.Memory(location=cache_tmp_dir.name, verbose=0)
 
     try:
-        specs = build_search_pipelines(
-            models=config.models,
-            vectorizers=config.vectorizers,
-            num_classes=num_classes,
-            random_state=runtime.random_state,
-            torch_device=torch_device,
-            xgboost_device=xgb_device,
-            memory=pipe_memory,
-        )
-        if not specs:
-            raise StepExecutionError(
-                code="YAM-RUN-003",
-                origin="classification",
-                cause="No compatible vectorizer/model pairs were configured.",
-            )
+        plan = plan_classification(df, config, runtime, memory=pipe_memory)
+        split, cv_splitter = plan.split, plan.cv_splitter
+        fit_kwargs = {} if plan.groups is None else {"groups": plan.groups}
 
         out_path = Path(output_dir)
         out_path.mkdir(parents=True, exist_ok=True)
-        requested_jobs = int(config.search.parameters.get("n_jobs", runtime.n_jobs))
-        n_jobs = runtime.n_jobs if requested_jobs < 1 else min(requested_jobs, runtime.n_jobs)
-
-        needs_groups = config.cv.method in {"group_kfold", "stratified_group_kfold"}
-        fit_kwargs: dict[str, Any] = {}
-        if needs_groups:
-            if split.train_groups is None:
-                raise DataError(
-                    code="YAM-DAT-005",
-                    origin="classification.cv",
-                    cause=f"CV method '{config.cv.method}' requires a 'source_dataset' column for groups.",
-                    hint="Run preprocessing so 'source_dataset' is populated, or choose a non-grouped CV method.",
-                )
-            unique_groups = len(set(split.train_groups.tolist()))
-            n_splits = int(config.cv.parameters.get("n_splits", 5))
-            if unique_groups < n_splits:
-                raise DataError(
-                    code="YAM-DAT-005",
-                    origin="classification.cv",
-                    cause=f"CV method '{config.cv.method}' needs at least {n_splits} groups; found {unique_groups}.",
-                    hint="Lower cv.parameters.n_splits or include more source datasets.",
-                )
-            fit_kwargs["groups"] = split.train_groups
 
         records: list[dict[str, Any]] = []
         artifacts: dict[str, dict[str, str]] = {}
@@ -407,50 +525,8 @@ def run_classification(
         base_candidates: list[BaseCandidate] = []
         label_indices = list(range(len(split.label_encoder.classes_)))
 
-        for spec in specs:
-            search_kwargs = copy.deepcopy(config.search.parameters)
-            search_kwargs["n_jobs"] = 1 if _spec_uses_gpu_or_st(spec) else n_jobs
-            search_kwargs.setdefault("scoring", "f1_macro")
-
-            if config.search.method == "randomized":
-                search_kwargs.setdefault("random_state", runtime.random_state)
-                searcher = RandomizedSearchCV(
-                    estimator=spec.pipeline,
-                    param_distributions=spec.param_grid,
-                    cv=cv_splitter,
-                    **search_kwargs,
-                )
-            elif config.search.method in {"halving_grid", "halving_random"}:
-                searcher = build_halving_searcher(
-                    config.search.method,
-                    estimator=spec.pipeline,
-                    param_grid=spec.param_grid,
-                    cv=cv_splitter,
-                    search_kwargs=search_kwargs,
-                    random_state=runtime.random_state,
-                )
-            elif config.search.method == "optuna":
-                optuna_kwargs = copy.deepcopy(config.search.parameters)
-                searcher = OptunaSearchRunner(
-                    estimator=spec.pipeline,
-                    param_grid=spec.param_grid,
-                    cv=cv_splitter,
-                    scoring=str(optuna_kwargs.get("scoring", "f1_macro")),
-                    n_trials=int(optuna_kwargs.get("n_trials", optuna_kwargs.get("n_iter", 10))),
-                    pruner=str(optuna_kwargs.get("pruner", "median")),
-                    random_state=int(optuna_kwargs.get("random_state", runtime.random_state)),
-                    timeout=optuna_kwargs.get("timeout"),
-                )
-            else:
-                search_kwargs.pop("n_iter", None)
-                search_kwargs.pop("random_state", None)
-                searcher = GridSearchCV(
-                    estimator=spec.pipeline,
-                    param_grid=spec.param_grid,
-                    cv=cv_splitter,
-                    **search_kwargs,
-                )
-
+        for spec in plan.specs:
+            searcher = _build_searcher(spec, config, runtime, cv_splitter)
             t0 = time.perf_counter()
             searcher.fit(split.x_train, split.y_train, **fit_kwargs)
             elapsed = round(time.perf_counter() - t0, 4)
@@ -481,7 +557,7 @@ def run_classification(
             train_f1 = round(float(f1_score(split.y_train, y_train_pred, average="macro", zero_division=0)), 6)
             test_f1 = round(float(f1_score(split.y_test, y_pred, average="macro", zero_division=0)), 6)
 
-            slug = f"{spec.vectorizer_name}_{spec.model_id}".replace(" ", "_")
+            slug = spec.slug
             confusion_matrices[slug] = [
                 [int(v) for v in row]
                 for row in confusion_matrix(split.y_test, y_pred, labels=label_indices).tolist()
@@ -577,7 +653,7 @@ def run_classification(
             scoring=scoring,
             runtime=runtime,
             output_dir=out_path / "ensembles",
-            groups=fit_kwargs.get("groups"),
+            groups=plan.groups,
         )
 
     return ClassificationRunResult(

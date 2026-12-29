@@ -49,7 +49,7 @@ yamelias run pipeline.yml
 # 4. Run a single stage independently
 yamelias run pipeline.yml --only preprocessing
 yamelias run pipeline.yml --only topic_modeling
-yamelias-classify pipeline.yml
+yamelias run pipeline.yml --only classification
 yamelias-llm pipeline.yml
 yamelias-rag pipeline.yml
 
@@ -313,7 +313,8 @@ colab:
 | `yamelias run <config.yml> [--only <stage>] [--benchmark]` | Run all enabled stages or one isolated stage (`preprocessing`, `topic_modeling`, `classification`, `llm`, `rag`). `--benchmark` adds hardware and throughput results. |
 | `yamelias-preprocess --input <file> --output-dir <dir> [--set option=value]` | Clean and label files without a pipeline ([details](#using-one-step-on-its-own)). |
 | `yamelias-topic --input <file> --output-dir <dir> [--set option=value]` | Find the topics of each label without a pipeline ([details](#using-one-step-on-its-own)). |
-| `yamelias-classify` / `yamelias-llm` / `yamelias-rag` | Run one step of a pipeline: `yamelias-classify <config.yml>`. |
+| `yamelias-classify --input <file> --output-dir <dir> [--set option=value]` | Train and compare text classifiers without a pipeline ([details](#using-one-step-on-its-own)). |
+| `yamelias-llm` / `yamelias-rag` | Run one step of a pipeline: `yamelias-llm <config.yml>`. |
 | `yamelias predict --model <m.joblib> (--text '...' \| --input <file>)` | SHA-256 verified inference with training cleaning & plugin parity (`--no-clean` to opt out). |
 | `yamelias rag query --index <run>/rag/index --question '...'` | Retrieve context from a saved index and answer (`--mode dense\|lexical\|hybrid`, `--top-k`, `--json`). |
 | `yamelias llm benchmark --base-model <id> [--adapter <dir>] (--prompt '...' \| --prompts <file>)` | Benchmark a base model, optionally against its LoRA/QLoRA adapter. |
@@ -327,9 +328,9 @@ colab:
 
 ### Using one step on its own
 
-Preprocessing and topic modeling work without a pipeline YAML. The other steps will follow.
+Preprocessing, topic modeling and classification work without a pipeline YAML. The other steps will follow.
 
-Both commands share these flags: `--set option=value`, `--step-config settings.yml`, `--describe` (every option, with its type and default), `--check` (find problems, write no results) and `--json` (one JSON document on standard output, also for errors). The exit code is 0 when it worked and 1 when it failed. Each run saves `settings.yml` with the exact options used, which can be reused or pasted into a pipeline.
+These commands share these flags: `--set option=value`, `--step-config settings.yml`, `--describe` (every option, with its type and default), `--check` (find problems, write no results) and `--json` (one JSON document on standard output, also for errors). The exit code is 0 when it worked and 1 when it failed. Each run saves `settings.yml` with the exact options used, which can be reused or pasted into a pipeline.
 
 **Clean and label files**
 
@@ -352,6 +353,18 @@ yamelias-topic --step-config topics/settings.yml --input new.parquet --output-di
 ```
 
 It writes `topics.json` (the words of each topic and the score of every number of topics tried) and an HTML report. The input needs a text column and a label column, and the text should be clean already. The saved settings do not include the input file.
+
+**Train and compare classifiers**
+
+```bash
+yamelias-classify --input out/corpus.parquet --check
+yamelias-classify --input out/corpus.parquet --cleaned-with out/settings.yml --output-dir models
+yamelias-classify --input out/corpus.parquet --output-dir models2 \
+  --set "models.svm={name: SVM, class: LinearSVC, parameters: {clf__C: [0.1, 1]}}"
+yamelias predict --model models/TfidfVectorizer_lr.joblib --text "A new text"
+```
+
+It writes the trained models, `results.csv`, an HTML report, and the `manifest.json` that `yamelias predict` needs. Without `models` or `vectorizers` of your own it tries Logistic Regression and Naive Bayes on TF-IDF. With `--cleaned-with`, `yamelias predict` cleans new texts the same way as the training texts; without it, clean them yourself first. That file is not part of the saved settings.
 
 ---
 

@@ -50,17 +50,7 @@ def _execute_classification_stage(
     run_dir: Path,
 ) -> dict[str, Any]:
     from yamelias.classification.pipeline import run_classification
-    from yamelias.report.charts import (
-        build_classification_comparison_chart,
-        build_efficiency_scatter_chart,
-        build_ensemble_tournament_chart,
-        build_fails_per_model_chart,
-        build_failures_per_text_dist_chart,
-        build_interactive_confusion_matrix_chart,
-        build_overfitting_gap_chart,
-        build_train_vs_test_f1_chart,
-        summarize_hardest_texts,
-    )
+    from yamelias.report.classification import render_classification_report
 
     cls_dir = run_dir / "classification"
     cls_dir.mkdir(parents=True, exist_ok=True)
@@ -70,232 +60,19 @@ def _execute_classification_stage(
         runtime,
         output_dir=cls_dir,
     )
-    artifacts = {f"model:{slug}": info["sha256"] for slug, info in cls_result.model_artifacts.items()}
-    model_paths = {slug: info["path"] for slug, info in cls_result.model_artifacts.items()}
+    models = cls_result.saved_models()
     ens_res = cls_result.ensemble_result
+    speed_columns = ("fit_seconds", "predict_seconds", "predict_docs_per_sec", "predict_ms_per_doc", "model_size_mb")
+    named_rows = [(f"{row['vectorizer']} · {row['model_name']}", row) for _, row in cls_result.results_df.iterrows()]
     if ens_res is not None:
-        for slug, info in ens_res.model_artifacts.items():
-            artifacts[f"ensemble:{slug}"] = info["sha256"]
-            model_paths[slug] = info["path"]
-
-    rep = ReportEngine(title="Classification Report", output_dir=cls_dir)
-    rep.add_label("Model Performance", hide_label_badge=True)
-    if not cls_result.results_df.empty:
-        top = cls_result.results_df.iloc[0]
-        gap_val = float(top["f1_gap"]) if "f1_gap" in top and pd.notna(top["f1_gap"]) else 0.0
-        gap_tone = "neg" if gap_val < -0.05 else "pos"
-        rep.add_section("Model Performance", "Overview & Score Comparison")
-        rep.add_metrics(
-            "Model Performance",
-            "Overview & Score Comparison",
-            [
-                {"label": "Best Model", "value": f"{top['vectorizer']} · {top['model_name']}"},
-                {"label": "Best Test F1", "value": f"{float(top['test_f1_macro']):.4f}", "tone": "pos"},
-                {
-                    "label": "Test − Train F1 Gap",
-                    "value": f"{gap_val:+.4f}",
-                    "delta": "Overfit warning" if gap_val < -0.05 else "Healthy generalization",
-                    "tone": gap_tone,
-                },
-                {"label": "Pipelines Evaluated", "value": str(len(cls_result.results_df))},
-            ],
-        )
-        if cls_result.dropped_classes:
-            dropped_str = ", ".join(f"{k} ({v})" for k, v in sorted(cls_result.dropped_classes.items()))
-            rep.add_text(
-                "Model Performance",
-                "Overview & Score Comparison",
-                f"Dropped rare class(es) below min_class_samples={cfg.classification.min_class_samples}: {dropped_str}.",
-            )
-        rep.add_plotly(
-            "Model Performance",
-            "Overview & Score Comparison",
-            build_classification_comparison_chart(cls_result.results_df),
-            height=430,
-        )
-
-        rep.add_section(
-            "Model Performance",
-            "Train vs Test & Overfitting Pitfalls",
-            description="Compare in-sample vs held-out F1 to detect overfitting beyond -0.05 (moderate) or -0.12 (severe).",
-        )
-        rep.add_plotly(
-            "Model Performance",
-            "Train vs Test & Overfitting Pitfalls",
-            build_train_vs_test_f1_chart(cls_result.results_df),
-        )
-        rep.add_plotly(
-            "Model Performance",
-            "Train vs Test & Overfitting Pitfalls",
-            build_overfitting_gap_chart(cls_result.results_df),
-        )
-
-        if len(cls_result.results_df) >= 2:
-            rep.add_section("Model Performance", "Execution Efficiency")
-            rep.add_plotly(
-                "Model Performance",
-                "Execution Efficiency",
-                build_efficiency_scatter_chart(cls_result.results_df),
-            )
-
-        rep.add_section("Model Performance", "Run Options Summary", collapsed=True)
-        rep.add_table(
-            "Model Performance",
-            "Run Options Summary",
-            columns=["option", "value"],
-            rows=[
-                {"option": "split.strategy", "value": str(cfg.classification.split.strategy)},
-                {"option": "test_size", "value": str(cfg.classification.test_size)},
-                {"option": "elements", "value": str(cfg.classification.elements)},
-                {"option": "balance_scope", "value": str(cfg.classification.balance_scope)},
-                {"option": "balance_strategy", "value": str(cfg.classification.balance_strategy)},
-                {"option": "min_class_samples", "value": str(cfg.classification.min_class_samples)},
-                {"option": "cv.method", "value": f"{cfg.classification.cv.method} ({cfg.classification.cv.parameters})"},
-                {"option": "search.method", "value": f"{cfg.classification.search.method} ({cfg.classification.search.parameters})"},
-                {"option": "random_state", "value": str(runtime.random_state)},
-            ],
-        )
-
-    if ens_res is not None:
-        rep.add_label("Ensemble Tournament", hide_label_badge=True)
-        if not ens_res.results_df.empty:
-            champ = ens_res.results_df.iloc[0]
-            delta = float(champ.get("delta_vs_best_base", 0.0))
-            delta_tone = "pos" if delta > 0 else ("neg" if delta < 0 else "")
-            rep.add_section(
-                "Ensemble Tournament",
-                "Tournament Champion & Comparison",
-                description=(
-                    "Base members selected strictly by train-CV score (zero test leakage) "
-                    "and compared head-to-head against the best individual base model."
-                ),
-            )
-            rep.add_metrics(
-                "Ensemble Tournament",
-                "Tournament Champion & Comparison",
-                [
-                    {"label": "Tournament Champion", "value": str(champ["ensemble_id"]).removeprefix("ensemble_")},
-                    {"label": "Champion Test F1", "value": f"{float(champ['test_f1_macro']):.4f}", "tone": "pos"},
-                    {
-                        "label": "Delta vs Best Base",
-                        "value": f"{delta:+.4f}",
-                        "delta": f"Base: {ens_res.best_base_slug} ({ens_res.best_base_test_f1:.4f})",
-                        "tone": delta_tone,
-                    },
-                    {"label": "Ensembles Evaluated", "value": str(len(ens_res.results_df))},
-                ],
-            )
-            rep.add_plotly(
-                "Ensemble Tournament",
-                "Tournament Champion & Comparison",
-                build_ensemble_tournament_chart(
-                    ens_res.results_df,
-                    best_base_f1=ens_res.best_base_test_f1,
-                    best_base_slug=ens_res.best_base_slug,
-                ),
-            )
-            rep.add_section("Ensemble Tournament", "Tournament Leaderboard")
-            rep.add_df_as_table("Ensemble Tournament", "Tournament Leaderboard", ens_res.results_df)
-        else:
-            rep.add_section("Ensemble Tournament", "Tournament Diagnostics")
-            rep.add_text(
-                "Ensemble Tournament",
-                "Tournament Diagnostics",
-                "No ensemble contenders completed evaluation.",
-            )
-        if ens_res.skipped_notes:
-            rep.add_section("Ensemble Tournament", "Skipped Contenders & Notes", collapsed=True)
-            rep.add_text(
-                "Ensemble Tournament",
-                "Skipped Contenders & Notes",
-                "\n".join(ens_res.skipped_notes),
-            )
-
-    combined_cms = dict(cls_result.confusion_matrices)
-    if ens_res is not None and ens_res.confusion_matrices:
-        combined_cms.update(ens_res.confusion_matrices)
-
-    if combined_cms and cls_result.label_classes:
-        rep.add_label("Confusion Matrix", hide_label_badge=True)
-        rep.add_section(
-            "Confusion Matrix",
-            "Interactive Per-Model Confusion Matrix",
-            description="Use the dropdown inside the chart to inspect any evaluated vectorizer × model pipeline or ensemble.",
-        )
-        rep.add_plotly(
-            "Confusion Matrix",
-            "Interactive Per-Model Confusion Matrix",
-            build_interactive_confusion_matrix_chart(
-                combined_cms,
-                cls_result.label_classes,
-            ),
-            height=440 if len(combined_cms) > 1 else 390,
-            title="Per-Model Confusion Matrix",
-        )
-
-    rep.add_label("Failure Analysis", hide_label_badge=True)
-    if not cls_result.failures_df.empty:
-        rep.add_section("Failure Analysis", "Error Charts & Consensus")
-        rep.add_plotly(
-            "Failure Analysis",
-            "Error Charts & Consensus",
-            build_fails_per_model_chart(cls_result.failures_df),
-        )
-        rep.add_plotly(
-            "Failure Analysis",
-            "Error Charts & Consensus",
-            build_failures_per_text_dist_chart(cls_result.failures_df),
-            height=340,
-        )
-        hardest_df = summarize_hardest_texts(cls_result.failures_df, max_rows=50)
-        if not hardest_df.empty:
-            rep.add_section(
-                "Failure Analysis",
-                "Hardest Texts (Most Models Failed)",
-                description="Test examples missed by multiple models — inspect for noisy or mislabeled ground truth.",
-            )
-            rep.add_df_as_table("Failure Analysis", "Hardest Texts (Most Models Failed)", hardest_df, max_rows=50)
-        rep.add_section("Failure Analysis", "All Misclassified Examples", collapsed=True)
-        rep.add_df_as_table("Failure Analysis", "All Misclassified Examples", cls_result.failures_df, max_rows=100)
-    else:
-        rep.add_section("Failure Analysis", "Error Summary")
-        rep.add_text("Failure Analysis", "Error Summary", "Zero misclassifications recorded on the held-out test set.")
-
-    rep.add_label("Metrics Table", hide_label_badge=True)
-    rep.add_section("Metrics Table", "Full Classification Metrics")
-    rep.add_df_as_table("Metrics Table", "Full Classification Metrics", cls_result.results_df)
-    model_speeds: list[dict[str, Any]] = []
-    if not cls_result.results_df.empty:
-        for _, row in cls_result.results_df.iterrows():
-            model_speeds.append(
-                {
-                    "pipeline": f"{row['vectorizer']} · {row['model_name']}",
-                    "fit_seconds": row.get("fit_seconds", "—"),
-                    "predict_seconds": row.get("predict_seconds", "—"),
-                    "predict_docs_per_sec": row.get("predict_docs_per_sec", "—"),
-                    "predict_ms_per_doc": row.get("predict_ms_per_doc", "—"),
-                    "model_size_mb": row.get("model_size_mb", "—"),
-                }
-            )
-    if ens_res is not None and not ens_res.results_df.empty:
-        for _, row in ens_res.results_df.iterrows():
-            model_speeds.append(
-                {
-                    "pipeline": str(row["ensemble_id"]),
-                    "fit_seconds": row.get("fit_seconds", "—"),
-                    "predict_seconds": row.get("predict_seconds", "—"),
-                    "predict_docs_per_sec": row.get("predict_docs_per_sec", "—"),
-                    "predict_ms_per_doc": row.get("predict_ms_per_doc", "—"),
-                    "model_size_mb": row.get("model_size_mb", "—"),
-                }
-            )
-
-    html_p, _ = rep.render()
+        named_rows += [(str(row["ensemble_id"]), row) for _, row in ens_res.results_df.iterrows()]
+    model_speeds = [{"pipeline": name, **{c: row.get(c, "—") for c in speed_columns}} for name, row in named_rows]
+    report = render_classification_report(cls_result, cfg.classification, runtime.random_state, cls_dir)
     return {
-        "report": str(html_p),
-        "artifacts": artifacts,
+        "report": str(report),
+        "artifacts": {name: info["sha256"] for name, info in models.items()},
         "label_classes": cls_result.label_classes,
-        "model_paths": model_paths,
+        "model_paths": {name.partition(":")[2]: info["path"] for name, info in models.items()},
         "model_speeds": model_speeds,
     }
 
@@ -947,19 +724,9 @@ def run_pipeline(
         summary["reports"].append(str(bench_html))
 
     if cfg.preprocessing.datasets:
-        first_ds = cfg.preprocessing.datasets[0]
-        model_metadata["cleaning_config"] = first_ds.config.model_dump(mode="json")
-        if first_ds.variables.stopwords:
-            model_metadata["extra_stopwords"] = list(first_ds.variables.stopwords)
-        if first_ds.config.transforms:
-            from yamelias.preprocessing.registry import list_builtin_transforms
+        from yamelias.preprocessing.registry import cleaning_metadata
 
-            builtins = set(list_builtin_transforms())
-            used_prep_plugins = [
-                name for name in first_ds.config.transforms if name not in builtins
-            ]
-            if used_prep_plugins:
-                model_metadata["preprocessor_plugins"] = used_prep_plugins
+        model_metadata |= cleaning_metadata(cfg.preprocessing.datasets[0])
 
     manifest_path = write_manifest(
         run_dir,

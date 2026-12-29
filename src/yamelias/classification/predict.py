@@ -34,8 +34,8 @@ def _resolve_manifest_path(model_path: Path, manifest_path: str | Path | None) -
     if manifest_path is not None:
         return Path(manifest_path)
     candidates = [
-        model_path.parent.parent / "manifest.json",
         model_path.parent / "manifest.json",
+        model_path.parent.parent / "manifest.json",
         model_path.parent.parent.parent / "manifest.json",
     ]
     for candidate in candidates:

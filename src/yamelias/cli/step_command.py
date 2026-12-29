@@ -8,15 +8,18 @@ import time
 import traceback
 from collections.abc import Callable, Iterable
 from contextlib import redirect_stdout
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
 import click
 import yaml
+from pydantic import BaseModel
 from pydantic_core import to_json
 
-from yamelias.core.config import expand_env_vars, read_config_file
+from yamelias.core.config import RuntimeConfig, expand_env_vars, read_config_file
 from yamelias.core.errors import ConfigError, StepExecutionError, YameliasError
+from yamelias.core.options import describe_options, validate_settings
 
 SETTINGS_FILE = "settings.yml"
 
@@ -164,6 +167,55 @@ def set_option(settings: dict[str, Any], path: str, value: Any) -> None:
                 hint="Use --describe to list the options.",
             )
     settings[last] = value
+
+
+@dataclass(frozen=True)
+class StepSettings[S: BaseModel]:
+    """Settings of a step that also uses options of the ``runtime`` section."""
+
+    step: str
+    model: type[S]
+    runtime: frozenset[str]  # the only options of the runtime section that change this step
+    no_effect: frozenset[str] = frozenset()  # accepted in a pipeline, but they change nothing
+
+    @property
+    def _hidden(self) -> set[str]:
+        others = set(RuntimeConfig.model_fields) - self.runtime
+        return {"enabled", *self.no_effect, *(f"runtime.{name}" for name in others)}
+
+    def describe(self) -> list[dict[str, Any]]:
+        options = [*describe_options(self.model), *describe_options(RuntimeConfig, prefix="runtime.")]
+        return [option for option in options if option["option"] not in self._hidden]
+
+    def build(
+        self, step_config: str | None, options: tuple[str, ...], *, starter: dict[str, Any] | None = None
+    ) -> tuple[S, RuntimeConfig]:
+        """Join the file and the options. ``starter`` fills the groups that neither of them mentions."""
+        section = read_section(step_config, self.step) if step_config else {}
+        runtime = read_section(step_config, "runtime", required=False) if step_config else {}
+        section["enabled"] = True
+        for path, value in parse_options(options, fixed=self._hidden):
+            in_runtime = path.startswith("runtime.")
+            set_option(runtime if in_runtime else section, path.removeprefix("runtime."), value)
+        for name, value in (starter or {}).items():
+            section[name] = section.get(name) or value
+        return (
+            validate_settings(self.model, section, origin=self.step),
+            validate_settings(RuntimeConfig, runtime, origin="runtime"),
+        )
+
+    def save(self, folder: Path, settings: S, runtime: RuntimeConfig) -> Path:
+        sections = {
+            self.step: settings.model_dump(mode="json", by_alias=True),
+            "runtime": runtime.model_dump(mode="json", include=set(self.runtime)),
+        }
+        return save_settings(folder, sections)
+
+
+def require_input(input_file: str | None) -> str:
+    if not input_file:
+        raise ConfigError(code="YAM-CFG-012", origin="--input", cause="Missing --input.", hint="Add --input FILE.")
+    return input_file
 
 
 def check_output_dir(output_dir: str) -> Path:

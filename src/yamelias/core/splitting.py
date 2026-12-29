@@ -13,6 +13,10 @@ from yamelias.core.errors import ConfigError, DataError
 from yamelias.preprocessing.transforms import normalized_text_hash
 
 _LOGGER = logging.getLogger(__name__)
+_REPEATED_TEXTS_HINT = (
+    "yamelias-preprocess removes repeated texts. In a pipeline, use "
+    "preprocessing.deduplicate_across_datasets and storage.write_mode: replace."
+)
 BalanceStrategy = Literal["equal_undersample", "cap_per_class", "none"]
 
 
@@ -182,7 +186,7 @@ def split_train_test_leak_free(
             code="YAM-DAT-004",
             origin="splitting",
             cause=f"Detected {dup_count} duplicate normalized text(s) before train/test split.",
-            hint="Enable preprocessing.deduplicate_across_datasets and storage.write_mode: replace.",
+            hint=_REPEATED_TEXTS_HINT,
         )
 
     if balance_scope == "full_corpus":
@@ -362,7 +366,7 @@ def split_train_test_temporal(
             code="YAM-DAT-004",
             origin="splitting",
             cause=f"Detected {dup_count} duplicate normalized text(s) before temporal split.",
-            hint="Enable preprocessing.deduplicate_across_datasets and storage.write_mode: replace.",
+            hint=_REPEATED_TEXTS_HINT,
         )
 
     work["_parsed_ts"] = parsed_dates

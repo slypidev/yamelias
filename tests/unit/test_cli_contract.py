@@ -15,6 +15,8 @@ import pandas as pd
 import yaml
 from click.testing import CliRunner
 
+from yamelias.cli.classify import classify_cli
+from yamelias.cli.main import cli
 from yamelias.cli.preprocess import preprocess_cli
 from yamelias.cli.step_command import _as_text, json_text, run_step
 from yamelias.cli.topic import topic_cli
@@ -23,6 +25,8 @@ from yamelias.preprocessing.transforms import _resolve_default_stopwords, get_ba
 from yamelias.topic.pipeline import _tokenize_documents
 
 TOPIC_OPTIONS = ("--set", "content_column=content_text", "--set", "options.lda_model_rush_topic_range=[1,2]")
+# One worker: on Windows, the others would keep the temporary folder open.
+CLASSIFY_QUICK = ("--set", "runtime.n_jobs=1", "--set", "runtime.device=cpu")
 # Step -> its command, the flags for a small run on ``data.csv``, one valid option, and the flags that
 # a second run needs besides its saved settings.
 STEP_COMMANDS = {
@@ -35,6 +39,12 @@ STEP_COMMANDS = {
     "topic_modeling": (
         topic_cli,
         ["--input", "data.csv", *TOPIC_OPTIONS, "--set", "engine=nmf"],
+        "content_column",
+        ["--input", "data.csv"],
+    ),
+    "classification": (
+        classify_cli,
+        ["--input", "data.csv", "--set", "content_column=content_text", "--set", "cv.parameters.n_splits=2", *CLASSIFY_QUICK],
         "content_column",
         ["--input", "data.csv"],
     ),
@@ -51,11 +61,11 @@ class ContractCase(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.enterContext(contextlib.chdir(folder.name))
-        texts = [f"Visit https://x.org NOW number {i}" for i in range(6)]
+        texts = [f"Visit https://x.org NOW number {i}" for i in range(12)]
         patch = mock.patch("yamelias.topic.pipeline._tokenize_documents", side_effect=split_words)
         self.tokenizer = patch.start()
         self.addCleanup(patch.stop)
-        data = {"title": ["A title"] * 6, "content_text": texts, "label": ["real", "fake"] * 3}
+        data = {"title": ["A title"] * 12, "content_text": texts, "label": ["real", "fake"] * 6}
         pd.DataFrame(data).to_csv("data.csv", index=False)
 
     def invoke(self, command, *args: str, code: int = 0):
@@ -184,7 +194,7 @@ class PreprocessCommand(ContractCase):
         result = self.run_json("--input", "data.csv", *self.QUICK, "--output-dir", "out")
         corpus = pd.read_parquet(result["files"]["corpus"])
         self.assertEqual(corpus["content"][0], "visit now number 0")
-        self.assertEqual((result["rows"], result["labels"]), (6, {"fake": 3, "real": 3}))
+        self.assertEqual((result["rows"], result["labels"]), (12, {"fake": 6, "real": 6}))
         pipeline = yaml.safe_load(Path(result["files"]["settings"]).read_text("utf-8"))
         pipeline["storage"] = {"backend": "parquet", "path": "yaml.parquet"}
         Path("p.yml").write_text(yaml.safe_dump(pipeline), encoding="utf-8")
@@ -197,9 +207,9 @@ class PreprocessCommand(ContractCase):
             "--input", "data.csv", "--input", "more.csv", *self.QUICK, "--set", "config.lowercase=false",
             "--format", "csv", "--output-dir", "out",
         )  # fmt: skip
-        self.assertEqual(result["sources"], {"data": 6, "more": 1})
+        self.assertEqual(result["sources"], {"data": 12, "more": 1})
         texts = pd.read_csv(result["files"]["corpus"])["content"]
-        self.assertEqual((texts[0], texts[6]), ("Visit NOW number 0", "BRAND New Text"))
+        self.assertEqual((texts[0], texts[12]), ("Visit NOW number 0", "BRAND New Text"))
 
     def test_saved_settings_work_on_another_file(self) -> None:
         first = self.run_json("--input", "data.csv", *self.QUICK, "--set", "source_name=a", "--output-dir", "out")
@@ -207,7 +217,7 @@ class PreprocessCommand(ContractCase):
         result = self.run_json(
             "--step-config", first["files"]["settings"], "--input", "new.csv", "--output-dir", "two"
         )
-        self.assertEqual(result["sources"], {"new": 6})
+        self.assertEqual(result["sources"], {"new": 12})
 
     def test_default_cleaning_and_a_repeated_csv_run(self) -> None:
         rows = [
@@ -438,6 +448,126 @@ class TopicCommand(ContractCase):
         pd.read_csv("data.csv").to_json("topics.json")
         error = self.json(topic_cli, "--input", "topics.json", "--output-dir", ".", code=1)["error"]
         self.assertEqual(error["origin"], "--output-dir")
+
+
+class ClassifyCommand(ContractCase):
+    BASE = ("--set", "content_column=content_text", "--set", "cv.parameters.n_splits=2", *CLASSIFY_QUICK)
+    ONE_MODEL = ("--set", "models.nb={name: NB, class: ComplementNB}", "--set", "vectorizers={CountVectorizer: {}}")
+
+    def setUp(self) -> None:
+        super().setUp()
+        words = {"real": "doctor hospital vaccine nurse clinic", "fake": "alien moon rocket hoax plot"}
+        rows = [
+            {"content_text": f"{words[label]} number{i}", "label": label, "source_dataset": f"s{i % 2}"}
+            for label in words
+            for i in range(12)
+        ]
+        pd.DataFrame([*rows, {"content_text": "joke pun", "label": "satire"}]).to_csv("data.csv", index=False)
+        self.BASE = (*self.BASE, "--set", "min_class_samples=2")
+
+    def run_json(self, *args: str, code: int = 0) -> dict:
+        return self.json(classify_cli, "--input", "data.csv", *self.BASE, *args, code=code)
+
+    def predict(self, model: str, text: str) -> dict:
+        return json.loads(self.invoke(cli, "predict", "--model", model, "--text", text).stdout)[0]
+
+    def test_trains_the_same_models_as_the_yaml(self) -> None:
+        from yamelias.cli.runner import run_pipeline
+
+        result = self.run_json("--set", "runtime.random_state=7", "--output-dir", "out")
+        self.assertEqual([model["model"] for model in result["models"]], ["TfidfVectorizer_lr", "TfidfVectorizer_nb"])
+        self.assertEqual((result["labels"], result["too_small"]), (["fake", "real"], {"satire": 1}))
+        self.assertIn(result["best_model"], [model["model"] for model in result["models"]])
+        pipeline = yaml.safe_load(Path(result["files"]["settings"]).read_text("utf-8"))
+        self.assertEqual(pipeline["runtime"]["random_state"], 7)
+        pd.read_csv("data.csv").to_parquet("corpus.parquet")
+        pipeline["storage"] = {"backend": "parquet", "path": "corpus.parquet"}
+        Path("p.yml").write_text(yaml.safe_dump(pipeline), encoding="utf-8")
+        run = run_pipeline("p.yml", only_stage="classification")
+        ours, theirs = (
+            pd.read_csv(file)[["model_id", "cv_best_score", "test_f1_macro", "best_params"]]
+            for file in (result["files"]["results"], Path(run["manifest"]).parent / "classification" / "results.csv")
+        )
+        pd.testing.assert_frame_equal(ours, theirs)
+
+    def test_new_texts_can_be_classified_with_every_model(self) -> None:
+        ensembles = ("--set", "ensembles={enabled: true, k: 2, presets: [top_k], methods: [hard_voting]}")
+        Path("manifest.json").write_text("{}", encoding="utf-8")  # of something else, one folder up
+        result = self.run_json(*ensembles, "--output-dir", "out")
+        self.assertEqual(len(result["ensembles"]), 1)
+        models = [file for file in result["files"].values() if file.endswith(".joblib")]
+        self.assertEqual(len(models), 3)
+        for model in models:
+            self.assertEqual(self.predict(model, "alien rocket hoax")["predicted_label"], "fake")
+
+    def test_new_texts_are_cleaned_like_the_input(self) -> None:
+        quick = ("--set", "config.filter_english=false", "--set", "config.remove_stopwords=false")
+        columns = ("--set", "variables.title_column=label", "--output-dir", "clean")
+        cleaned = self.json(preprocess_cli, "--input", "data.csv", *quick, *columns)["files"]
+        args = ("--input", cleaned["corpus"], *self.BASE[2:], *self.ONE_MODEL, "--set", "title_column=null")
+        plain = self.json(classify_cli, *args, "--output-dir", "plain")["files"]
+        linked = self.json(classify_cli, *args, "--cleaned-with", cleaned["settings"], "--output-dir", "linked")["files"]
+        metadata = [json.loads(Path(f["manifest"]).read_text("utf-8"))["model_metadata"] for f in (plain, linked)]
+        self.assertNotIn("cleaning_config", metadata[0])
+        self.assertFalse(metadata[1]["cleaning_config"]["remove_stopwords"])
+        self.assertEqual(self.predict(linked["model:CountVectorizer_nb"], "ALIEN rocket")["predicted_label"], "fake")
+        for wrong in ("missing.yml", plain["settings"]):
+            self.assertEqual(self.run_json("--cleaned-with", wrong, "--check", code=1)["error"]["origin"], wrong)
+
+    def test_check_shows_the_split_and_the_models(self) -> None:
+        result = self.run_json("--check")
+        self.assertEqual([row["label"] for row in result["labels"]], ["fake", "real"])
+        self.assertEqual([row["train"] for row in result["labels"]], [9, 9])
+        self.assertEqual(sum(row["test"] for row in result["labels"]), 5)
+        self.assertEqual(result["too_small"], {"satire": 1})
+        self.assertEqual([model["class"] for model in result["models"]], ["LogisticRegression", "ComplementNB"])
+
+    def test_own_models_replace_the_starting_ones(self) -> None:
+        result = self.run_json(*self.ONE_MODEL, "--check")
+        self.assertEqual([model["model"] for model in result["models"]], ["CountVectorizer_nb"])
+
+    def test_check_and_run_find_the_same_problems(self) -> None:
+        model = "models.x={name: X, class: %s, parameters: {%s: [1]}}"
+        for option, code, expected in (
+            ("min_class_samples=50", "YAM-DAT-005", "2 distinct classes"),
+            ("cv.parameters.n_splits=50", "YAM-DAT-005", "n_splits"),
+            ("cv.parameters.n_split=2", "YAM-DAT-005", "n_split"),
+            ("cv={method: group_kfold, parameters: {n_splits: 5}}", "YAM-DAT-005", "groups"),
+            ("search.parameters.n_itr=2", "YAM-CFG-013", "n_itr"),
+            ("search.parameters.scoring=f1_macor", "YAM-CFG-013", "f1_macor"),
+            (model % ("LogisticRegresion", "clf__C"), "YAM-CFG-007", "LogisticRegression"),
+            (model % ("LogisticRegression", "clf__c"), "YAM-CFG-013", "clf__C"),
+            ("vectorizers={TfidfVectoriser: {}}", "YAM-CFG-009", "TfidfVectorizer"),
+        ):
+            for extra in (("--check",), ("--output-dir", "out")):
+                with self.subTest(option=option, extra=extra):
+                    error = self.run_json("--set", option, *extra, code=1)["error"]
+                    self.assertEqual(error["code"], code, error)
+                    self.assertIn(expected, str(error))
+
+    def test_repeated_texts_are_explained(self) -> None:
+        rows = pd.read_csv("data.csv")
+        pd.concat([rows, rows]).to_csv("data.csv", index=False)
+        error = self.run_json("--check", code=1)["error"]
+        self.assertEqual(error["code"], "YAM-DAT-004")
+        self.assertIn("yamelias-preprocess", error["hint"])
+
+    def test_results_of_others_are_never_overwritten(self) -> None:
+        Path("run").mkdir()
+        Path("run", "manifest.json").write_text("{}", encoding="utf-8")
+        for extra in ((), ("--check",)):
+            error = self.run_json("--output-dir", "run", *extra, code=1)["error"]
+            self.assertIn("pipeline run", error["cause"])
+        Path("data.csv").rename("results.csv")
+        error = self.json(classify_cli, "--input", "results.csv", *self.BASE, "--output-dir", ".", code=1)["error"]
+        self.assertIn("replace the input", error["cause"])
+
+    def test_describe_shows_what_is_used_when_not_set(self) -> None:
+        result = self.json(classify_cli, "--describe")
+        self.assertIn("lr", result["used_when_not_set"]["models"])
+        offered = {item["option"] for item in result["options"]}
+        self.assertLessEqual({"models.<name>.class", "runtime.device", "ensembles.enabled"}, offered)
+        self.assertFalse({"enabled", "runtime.benchmark", "runtime.experiments_dir"} & offered)
 
 
 if __name__ == "__main__":

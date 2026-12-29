@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from typing import Any
 
-from yamelias.core.config import DatasetCleaningConfig
+from yamelias.core.config import DatasetCleaningConfig, DatasetEntryConfig
 from yamelias.core.errors import ConfigError, PluginError
 from yamelias.core.plugins import PluginRegistry
 from yamelias.preprocessing import transforms as tx
@@ -87,6 +88,17 @@ BUILTIN_TRANSFORMS: dict[str, TransformFn] = {
 def list_builtin_transforms() -> list[str]:
     """Return sorted names of all built-in atomic preprocessing transforms."""
     return sorted(BUILTIN_TRANSFORMS.keys())
+
+
+def cleaning_metadata(dataset: DatasetEntryConfig) -> dict[str, Any]:
+    """Describe how a dataset was cleaned, so that ``yamelias predict`` can repeat it."""
+    metadata: dict[str, Any] = {"cleaning_config": dataset.config.model_dump(mode="json")}
+    if dataset.variables.stopwords:
+        metadata["extra_stopwords"] = list(dataset.variables.stopwords)
+    builtins = set(list_builtin_transforms())
+    if plugins := [name for name in dataset.config.transforms or [] if name not in builtins]:
+        metadata["preprocessor_plugins"] = plugins
+    return metadata
 
 
 def resolve_transform(

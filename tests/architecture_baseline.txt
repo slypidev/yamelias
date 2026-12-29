@@ -11,10 +11,9 @@ import llm/benchmark.py -> yamelias.report.charts
 import llm/benchmark.py -> yamelias.report.engine
 
 long llm/pipeline.py run_llm_finetuning = 433
-long cli/runner.py run_pipeline = 286
-long classification/pipeline.py run_classification = 287
+long cli/runner.py run_pipeline = 276
+long classification/pipeline.py run_classification = 174
 long llm/pipeline.py _run_hf_causal_backend = 269
-long cli/runner.py _execute_classification_stage = 255
 long cli/runner.py _execute_llm_stage = 218
 long colab/runner.py generate_colab_notebook = 218
 long llm/pipeline.py _run_hf_instruction_sft_backend = 212

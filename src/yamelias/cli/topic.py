@@ -10,29 +10,25 @@ import click
 
 from yamelias.cli.step_command import (
     StepCommand,
+    StepSettings,
     check_output_dir,
     json_text,
-    parse_options,
     protect_inputs,
-    read_section,
+    require_input,
     require_output_dir,
     run_step,
-    save_settings,
-    set_option,
     step_options,
 )
 from yamelias.core.config import RuntimeConfig, TopicModelingConfig
-from yamelias.core.errors import ConfigError, DataError
-from yamelias.core.options import describe_options, validate_settings
+from yamelias.core.errors import DataError
 
 STEP = "topic_modeling"
-RUNTIME = {"n_jobs", "random_state"}  # the only options of the runtime section that change this step
-# Accepted in a pipeline, but they change nothing in this step.
-NO_EFFECT = {
-    "title_column",
-    "options.lda_model_rush",
-    *(f"runtime.{name}" for name in set(RuntimeConfig.model_fields) - RUNTIME),
-}
+SETTINGS = StepSettings(
+    STEP,
+    TopicModelingConfig,
+    runtime=frozenset({"n_jobs", "random_state"}),
+    no_effect=frozenset({"title_column", "options.lda_model_rush"}),
+)
 RESULT_FILE = "topics.json"
 
 
@@ -60,42 +56,16 @@ def topic_cli(
 
     def work() -> dict[str, Any]:
         if describe:
-            return {"options": list_options()}
-        settings, runtime = build_settings(step_config, options)
-        if not input_file:
-            raise ConfigError(
-                code="YAM-CFG-012", origin="--input", cause="Missing --input.", hint="Add --input FILE."
-            )
+            return {"options": SETTINGS.describe()}
+        settings, runtime = SETTINGS.build(step_config, options)
+        file = require_input(input_file)
         if output_dir:
-            protect_inputs([input_file], check_output_dir(output_dir) / RESULT_FILE)
+            protect_inputs([file], check_output_dir(output_dir) / RESULT_FILE)
         if check:
-            return check_input(input_file, settings, runtime)
-        return find_topics(input_file, settings, runtime, output_dir)
+            return check_input(file, settings, runtime)
+        return find_topics(file, settings, runtime, output_dir)
 
     run_step(STEP, as_json, work)
-
-
-def list_options() -> list[dict[str, Any]]:
-    options = [
-        *describe_options(TopicModelingConfig, skip={"enabled"}),
-        *describe_options(RuntimeConfig, prefix="runtime."),
-    ]
-    return [option for option in options if option["option"] not in NO_EFFECT]
-
-
-def build_settings(
-    step_config: str | None, options: tuple[str, ...]
-) -> tuple[TopicModelingConfig, RuntimeConfig]:
-    section = read_section(step_config, STEP) if step_config else {}
-    runtime = read_section(step_config, "runtime", required=False) if step_config else {}
-    section["enabled"] = True
-    for path, value in parse_options(options, fixed={"enabled", *NO_EFFECT}):
-        in_runtime = path.startswith("runtime.")
-        set_option(runtime if in_runtime else section, path.removeprefix("runtime."), value)
-    return (
-        validate_settings(TopicModelingConfig, section, origin=STEP),
-        validate_settings(RuntimeConfig, runtime, origin="runtime"),
-    )
 
 
 def check_input(input_file: str, settings: TopicModelingConfig, runtime: RuntimeConfig) -> dict[str, Any]:
@@ -134,10 +104,6 @@ def find_topics(
     labels = [_describe_label(summary) for summary in summaries]
     topics_path = folder / RESULT_FILE
     topics_path.write_text(json_text(labels), encoding="utf-8")
-    sections = {
-        STEP: settings.model_dump(mode="json"),
-        "runtime": runtime.model_dump(mode="json", include=RUNTIME),
-    }
     return {
         "labels": [
             {key: label[key] for key in ("label", "best_num_topics", "coherence", "warning", "skipped")}
@@ -150,7 +116,7 @@ def find_topics(
         ],
         "files": _paths(
             topics=topics_path,
-            settings=save_settings(folder, sections),
+            settings=SETTINGS.save(folder, settings, runtime),
             report=render_topic_report(summaries, folder),
         ),
     }
