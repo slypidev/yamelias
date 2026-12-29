@@ -10,12 +10,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import click
 import pandas as pd
 import yaml
 from click.testing import CliRunner
 
 from yamelias.cli.preprocess import preprocess_cli
-from yamelias.cli.step_command import _as_text, json_text
+from yamelias.cli.step_command import _as_text, json_text, run_step
 from yamelias.cli.topic import topic_cli
 from yamelias.core.nlp import get_spacy_nlp
 from yamelias.preprocessing.transforms import _resolve_default_stopwords, get_base_english_stopwords
@@ -157,6 +158,15 @@ class StepCommandContract(ContractCase):
 
     def test_numbers_that_json_cannot_hold_become_null(self) -> None:
         self.assertEqual(json_text({"a": float("nan"), "b": 1.5}), '{"a": null, "b": 1.5}')
+
+    def test_a_console_without_emojis_still_shows_the_result(self) -> None:
+        @click.command()
+        def command() -> None:
+            run_step("x", False, lambda: {"words": "rocket \U0001f680 a\u00f1o"})
+
+        result = CliRunner(charset="cp1252").invoke(command)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("rocket \\U0001f680 a\u00f1o", result.stdout)
 
     def test_results_can_list_plain_values(self) -> None:
         self.assertEqual(_as_text({"files": ["a", {"b": 1}]}), "files:\n  a\n  b=1")

@@ -73,7 +73,10 @@ def run_step(step: str, as_json: bool, work: Callable[[], dict[str, Any]]) -> No
     else:
         seconds = round(time.perf_counter() - started, 2)
         result = {"step": step, "status": "ok", "seconds": seconds, **result}
-        click.echo(json_text(result) if as_json else _as_text(result))
+        text = json_text(result) if as_json else _as_text(result)
+        # Windows consoles and pipes may not support emojis: show their code instead of failing.
+        encoding = sys.stdout.encoding or "utf-8"
+        click.echo(text.encode(encoding, "backslashreplace").decode(encoding))
 
 
 def _fail(step: str, as_json: bool, error: YameliasError) -> NoReturn:
