@@ -48,7 +48,7 @@ yamelias run pipeline.yml
 
 # 4. Run a single stage independently
 yamelias run pipeline.yml --only preprocessing
-yamelias-topic pipeline.yml
+yamelias run pipeline.yml --only topic_modeling
 yamelias-classify pipeline.yml
 yamelias-llm pipeline.yml
 yamelias-rag pipeline.yml
@@ -312,7 +312,8 @@ colab:
 | `yamelias validate <config.yml> [--check-files]` | Validate YAML schema, env vars, sklearn combos, and input paths before execution. |
 | `yamelias run <config.yml> [--only <stage>] [--benchmark]` | Run all enabled stages or one isolated stage (`preprocessing`, `topic_modeling`, `classification`, `llm`, `rag`). `--benchmark` adds hardware and throughput results. |
 | `yamelias-preprocess --input <file> --output-dir <dir> [--set option=value]` | Clean and label files without a pipeline ([details](#using-one-step-on-its-own)). |
-| `yamelias-topic` / `yamelias-classify` / `yamelias-llm` / `yamelias-rag` | Run one step of a pipeline: `yamelias-topic <config.yml>`. |
+| `yamelias-topic --input <file> --output-dir <dir> [--set option=value]` | Find the topics of each label without a pipeline ([details](#using-one-step-on-its-own)). |
+| `yamelias-classify` / `yamelias-llm` / `yamelias-rag` | Run one step of a pipeline: `yamelias-classify <config.yml>`. |
 | `yamelias predict --model <m.joblib> (--text '...' \| --input <file>)` | SHA-256 verified inference with training cleaning & plugin parity (`--no-clean` to opt out). |
 | `yamelias rag query --index <run>/rag/index --question '...'` | Retrieve context from a saved index and answer (`--mode dense\|lexical\|hybrid`, `--top-k`, `--json`). |
 | `yamelias llm benchmark --base-model <id> [--adapter <dir>] (--prompt '...' \| --prompts <file>)` | Benchmark a base model, optionally against its LoRA/QLoRA adapter. |
@@ -326,17 +327,31 @@ colab:
 
 ### Using one step on its own
 
-Preprocessing works without a pipeline YAML. The other steps will follow.
+Preprocessing and topic modeling work without a pipeline YAML. The other steps will follow.
+
+Both commands share these flags: `--set option=value`, `--step-config settings.yml`, `--describe` (every option, with its type and default), `--check` (find problems, write no results) and `--json` (one JSON document on standard output, also for errors). The exit code is 0 when it worked and 1 when it failed. Each run saves `settings.yml` with the exact options used, which can be reused or pasted into a pipeline.
+
+**Clean and label files**
 
 ```bash
-yamelias-preprocess --describe                          # every option, with its type and default
-yamelias-preprocess --input posts.csv --check           # find problems, write nothing
+yamelias-preprocess --input posts.csv --check
 yamelias-preprocess --input posts.csv --output-dir out \
   --set variables.content_text_column=text --set config.lowercase=false
 yamelias-preprocess --step-config out/settings.yml --input new.csv --output-dir out2
 ```
 
-It writes `corpus.parquet` (or `--format csv`) and `settings.yml`, which holds the exact options used and can be pasted into a pipeline (`--format` is not part of it). Set `config.generate_report=true` for an HTML report. Add `--json` to get one JSON document on standard output, also for errors; the exit code is 0 when it worked and 1 when it failed. Plugin transforms still need a pipeline.
+It writes `corpus.parquet`, or `corpus.csv` with `--format csv` (the format is not part of the saved settings). Set `config.generate_report=true` for an HTML report. Plugin transforms still need a pipeline.
+
+**Find the topics of each label**
+
+```bash
+yamelias-topic --input out/corpus.parquet --output-dir topics
+yamelias-topic --input posts.csv --output-dir topics \
+  --set content_column=text --set engine=nmf --set options.lda_model_rush_topic_range=[3,5,8]
+yamelias-topic --step-config topics/settings.yml --input new.parquet --output-dir topics2
+```
+
+It writes `topics.json` (the words of each topic and the score of every number of topics tried) and an HTML report. The input needs a text column and a label column, and the text should be clean already. The saved settings do not include the input file.
 
 ---
 

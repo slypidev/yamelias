@@ -15,17 +15,34 @@ import yaml
 from click.testing import CliRunner
 
 from yamelias.cli.preprocess import preprocess_cli
-from yamelias.cli.step_command import _as_text
+from yamelias.cli.step_command import _as_text, json_text
+from yamelias.cli.topic import topic_cli
+from yamelias.core.nlp import get_spacy_nlp
 from yamelias.preprocessing.transforms import _resolve_default_stopwords, get_base_english_stopwords
+from yamelias.topic.pipeline import _tokenize_documents
 
-# Step -> its command, the flags for a small run on ``data.csv``, and one valid option.
+TOPIC_OPTIONS = ("--set", "content_column=content_text", "--set", "options.lda_model_rush_topic_range=[1,2]")
+# Step -> its command, the flags for a small run on ``data.csv``, one valid option, and the flags that
+# a second run needs besides its saved settings.
 STEP_COMMANDS = {
     "preprocessing": (
         preprocess_cli,
         ["--input", "data.csv", "--set", "config.filter_english=false", "--set", "config.remove_stopwords=false"],
         "config.lowercase",
+        [],
+    ),
+    "topic_modeling": (
+        topic_cli,
+        ["--input", "data.csv", *TOPIC_OPTIONS, "--set", "engine=nmf"],
+        "content_column",
+        ["--input", "data.csv"],
     ),
 }
+
+
+def split_words(texts: list[str], *, use_spacy: bool = True) -> list[list[str]]:
+    """Stand in for spaCy, whose language model is not installed everywhere."""
+    return [text.split() for text in texts]
 
 
 class ContractCase(unittest.TestCase):
@@ -34,6 +51,9 @@ class ContractCase(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.enterContext(contextlib.chdir(folder.name))
         texts = [f"Visit https://x.org NOW number {i}" for i in range(6)]
+        patch = mock.patch("yamelias.topic.pipeline._tokenize_documents", side_effect=split_words)
+        self.tokenizer = patch.start()
+        self.addCleanup(patch.stop)
         data = {"title": ["A title"] * 6, "content_text": texts, "label": ["real", "fake"] * 3}
         pd.DataFrame(data).to_csv("data.csv", index=False)
 
@@ -49,7 +69,7 @@ class ContractCase(unittest.TestCase):
 
 class StepCommandContract(ContractCase):
     def each_step(self):
-        for step, (command, args, option) in STEP_COMMANDS.items():
+        for step, (command, args, option, _) in STEP_COMMANDS.items():
             with self.subTest(step=step):
                 yield step, command, args, option
 
@@ -68,7 +88,9 @@ class StepCommandContract(ContractCase):
         for step, command, args, _ in self.each_step():
             first = self.json(command, *args, "--output-dir", "one")
             settings = first["files"]["settings"]
-            second = self.json(command, "--step-config", settings, "--output-dir", "two")
+            again = STEP_COMMANDS[step][3]
+            second = self.json(command, "--step-config", settings, *again, "--output-dir", "two")
+            self.assertEqual({**first, "seconds": 0, "files": 0}, {**second, "seconds": 0, "files": 0})
             saved = [yaml.safe_load(Path(r["files"]["settings"]).read_text("utf-8")) for r in (first, second)]
             self.assertEqual(saved[0], saved[1])
             self.assertTrue(getattr(load_and_validate_config(settings), step).enabled)
@@ -121,6 +143,20 @@ class StepCommandContract(ContractCase):
             for bad in (f"{option}=[sk-SECRET", "sk-SECRET"):
                 output = self.invoke(command, *args, "--set", bad, "--check", "--json", code=1).output
                 self.assertNotIn("SECRET", output)
+
+    def test_a_missing_library_says_what_to_install(self) -> None:
+        for _, command, args, _ in self.each_step():
+            with mock.patch("yamelias.core.io.read_input_file", side_effect=ModuleNotFoundError("No module named 'x'")):
+                error = self.json(command, *args, "--check", code=1)["error"]
+            self.assertIn("pip install", error["hint"])
+
+    def test_a_pipeline_as_argument_is_explained(self) -> None:
+        for step, command, _, _ in self.each_step():
+            error = self.json(command, "pipeline.yml", code=1)["error"]
+            self.assertIn(f"yamelias run PIPELINE.yml --only {step}", error["hint"])
+
+    def test_numbers_that_json_cannot_hold_become_null(self) -> None:
+        self.assertEqual(json_text({"a": float("nan"), "b": 1.5}), '{"a": null, "b": 1.5}')
 
     def test_results_can_list_plain_values(self) -> None:
         self.assertEqual(_as_text({"files": ["a", {"b": 1}]}), "files:\n  a\n  b=1")
@@ -263,6 +299,83 @@ class PreprocessCommand(ContractCase):
             with self.subTest(args=args):
                 error = self.run_json(*args, code=1)["error"]
                 self.assertIn(expected, f"{error['cause']} {error['hint']} {error['origin']}")
+
+
+class TopicCommand(ContractCase):
+    def setUp(self) -> None:
+        super().setUp()
+        words = {"real": "doctor hospital vaccine nurse clinic", "fake": "alien moon rocket hoax plot"}
+        rows = [
+            {"content_text": " ".join(words[label].split()[i % 3 :]), "label": label}
+            for label in words
+            for i in range(12)
+        ]
+        pd.DataFrame([*rows, {"content_text": "joke pun", "label": "satire"}]).to_csv("data.csv", index=False)
+
+    def run_json(self, *args: str, code: int = 0) -> dict:
+        return self.json(topic_cli, "--input", "data.csv", *TOPIC_OPTIONS, *args, code=code)
+
+    def test_finds_the_same_topics_as_the_yaml(self) -> None:
+        from yamelias.cli.runner import run_pipeline
+
+        result = self.run_json("--set", "min_class_samples=2", "--set", "runtime.random_state=7", "--output-dir", "out")
+        self.assertEqual([label["label"] for label in result["labels"]], ["fake", "real", "satire"])
+        self.assertIn("min_class_samples", result["labels"][2]["skipped"])
+        words = {(topic["label"], word) for topic in result["topics"] for word in topic["words"].split()}
+        self.assertLessEqual({("fake", "rocket"), ("real", "vaccine")}, words)
+        self.assertNotIn(("fake", "vaccine"), words)
+
+        pipeline = yaml.safe_load(Path(result["files"]["settings"]).read_text("utf-8"))
+        self.assertEqual(pipeline["runtime"]["random_state"], 7)
+        pd.read_csv("data.csv").to_parquet("corpus.parquet")
+        pipeline["storage"] = {"backend": "parquet", "path": "corpus.parquet"}
+        Path("p.yml").write_text(yaml.safe_dump(pipeline), encoding="utf-8")
+        with mock.patch("yamelias.report.topic.render_topic_report", return_value="r.html") as render:
+            run_pipeline("p.yml", only_stage="topic_modeling")
+        trials = [label["trials"] for label in json.loads(Path(result["files"]["topics"]).read_text("utf-8"))]
+        self.assertEqual(trials, [summary.trials for summary in render.call_args.args[0]])
+
+    def test_options_without_effect_are_not_offered(self) -> None:
+        offered = {item["option"] for item in self.json(topic_cli, "--describe")["options"]}
+        self.assertIn("runtime.random_state", offered)
+        for option in ("enabled", "title_column", "options.lda_model_rush", "runtime.device"):
+            self.assertNotIn(option, offered)
+            self.assertIn(option, self.run_json("--set", f"{option}=1", "--check", code=1)["error"]["cause"])
+
+    def test_check_counts_the_documents_of_each_label(self) -> None:
+        result = self.run_json("--set", "min_class_samples=2", "--check")
+        self.assertEqual(result["labels"], [{"label": "fake", "documents": 12}, {"label": "real", "documents": 12}])
+        self.assertEqual(result["too_small"], {"satire": 1})
+
+    def test_check_and_run_explain_that_there_is_nothing_to_model(self) -> None:
+        for extra in (("--check",), ("--output-dir", "out")):
+            error = self.run_json("--set", "min_class_samples=50", *extra, code=1)["error"]
+            self.assertEqual(error["code"], "YAM-DAT-010")
+            self.assertIn("satire", error["cause"])
+
+    def test_check_finds_a_missing_language_model(self) -> None:
+        self.tokenizer.side_effect = _tokenize_documents
+        get_spacy_nlp.cache_clear()
+        with mock.patch("spacy.load", side_effect=OSError("[E050]")):
+            error = self.run_json("--check", code=1)["error"]
+        self.assertEqual(error["code"], "YAM-RUN-016")
+        self.assertIn("spacy download", error["hint"])
+
+    def test_wrong_usage_is_explained(self) -> None:
+        for args, expected in (
+            (["--check"], "--input"),
+            (["--input", "data.csv", "--check"], "content_text"),
+            (["--input", "data.csv", "--check", "--set", "enabled=false"], "enabled"),
+            (["--input", "data.csv", "--check", "--set", "runtime.device=cpu"], "runtime.device"),
+            (["--input", "data.csv", "--check", "--set", "runtime.n_job=1"], "n_jobs"),
+        ):
+            with self.subTest(args=args):
+                self.assertIn(expected, str(self.json(topic_cli, *args, code=1)["error"]))
+
+    def test_the_input_is_never_overwritten(self) -> None:
+        pd.read_csv("data.csv").to_json("topics.json")
+        error = self.json(topic_cli, "--input", "topics.json", "--output-dir", ".", code=1)["error"]
+        self.assertEqual(error["origin"], "--output-dir")
 
 
 if __name__ == "__main__":

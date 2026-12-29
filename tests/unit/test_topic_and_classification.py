@@ -238,6 +238,13 @@ class TestTopicAndClassificationInvariants(unittest.TestCase):
         # Highest coherence (0.45); tie broken by HIGHER (closer-to-0) log_perplexity (-6.2 > -9.5)
         self.assertEqual(best["num_topics"], 3)
 
+    def test_a_model_without_a_coherence_value_is_never_the_best(self) -> None:
+        candidates = [
+            {"num_topics": 2, "coherence": float("nan"), "log_perplexity": -1.0},
+            {"num_topics": 3, "coherence": 0.45, "log_perplexity": -6.2},
+        ]
+        self.assertEqual(select_best_lda_result(candidates)["num_topics"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

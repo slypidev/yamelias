@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-from pathlib import Path
 from typing import Any
 
 import click
@@ -12,6 +11,7 @@ from yamelias.cli.step_command import (
     StepCommand,
     check_output_dir,
     parse_options,
+    protect_inputs,
     read_section,
     require_output_dir,
     run_step,
@@ -28,12 +28,10 @@ PER_FILE = set(DatasetEntryConfig.model_fields) - {"file"}
 
 
 @click.command("yamelias-preprocess", cls=StepCommand, step=STEP)
-@click.argument("unexpected", nargs=-1, metavar="")
 @click.option("--input", "inputs", multiple=True, type=click.Path(), help="CSV, Excel, JSON or Parquet file. Repeatable.")
 @click.option("--format", "file_format", type=click.Choice(["parquet", "csv"]), default="parquet", show_default=True, help="Format of the cleaned file. Not part of the saved settings.")
 @step_options
 def preprocess_cli(
-    unexpected: tuple[str, ...],
     inputs: tuple[str, ...],
     file_format: str,
     output_dir: str | None,
@@ -55,18 +53,12 @@ def preprocess_cli(
     """
 
     def work() -> dict[str, Any]:
-        if unexpected:
-            raise ConfigError(
-                code="YAM-CFG-012",
-                origin=unexpected[0],
-                cause="Files need a flag: --input for data, --step-config for settings.",
-                hint=f"To run this step of a pipeline: yamelias run {unexpected[0]} --only {STEP}",
-            )
         if describe:
             return {"options": list_options()}
         settings = build_settings(inputs, step_config, options)
         if output_dir:
-            protect_inputs(settings, check_output_dir(output_dir) / f"corpus.{file_format}")
+            corpus = check_output_dir(output_dir) / f"corpus.{file_format}"
+            protect_inputs([entry.file for entry in settings.datasets], corpus)
         return check_inputs(settings) if check else preprocess(settings, output_dir, file_format)
 
     run_step(STEP, as_json, work)
@@ -109,27 +101,10 @@ def build_settings(
             hint="Add --input FILE, or --step-config with a file that lists datasets.",
         )
     section |= {"enabled": True, "datasets": datasets}
-    for path, value in parse_options(options):
-        if path.split(".")[0] in {"enabled", "datasets"}:
-            raise ConfigError(
-                code="YAM-CFG-012",
-                origin="--set",
-                cause=f"'{path}' cannot be set here: this command always runs, on the files of --input.",
-                hint="Use --describe to list the options.",
-            )
+    for path, value in parse_options(options, fixed={"enabled", "datasets"}):
         for target in datasets if path.split(".")[0] in PER_FILE else [section]:
             set_option(target, path, copy.deepcopy(value))
     return validate_settings(PreprocessingConfig, section, origin=STEP)
-
-
-def protect_inputs(settings: PreprocessingConfig, corpus_path: Path) -> None:
-    if corpus_path.resolve() in {Path(entry.file).resolve() for entry in settings.datasets}:
-        raise ConfigError(
-            code="YAM-CFG-012",
-            origin="--output-dir",
-            cause=f"The result would replace the input file '{corpus_path}'.",
-            hint="Choose another folder.",
-        )
 
 
 def check_inputs(settings: PreprocessingConfig) -> dict[str, Any]:
@@ -157,7 +132,7 @@ def preprocess(settings: PreprocessingConfig, output_dir: str | None, file_forma
         filter_canonical_columns(corpus).to_csv(corpus_path, index=False, encoding="utf-8")
     else:
         StorageAdapter(StorageConfig(backend="parquet", path=str(corpus_path))).write(corpus)
-    files = {"corpus": str(corpus_path), "settings": str(save_settings(folder, STEP, settings))}
+    files = {"corpus": str(corpus_path), "settings": str(save_settings(folder, {STEP: settings.model_dump(mode="json")}))}
     if profiles:
         from yamelias.report.preprocessing import render_preprocessing_report
 

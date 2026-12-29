@@ -6,14 +6,14 @@ import json
 import sys
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any, NoReturn
 
 import click
 import yaml
-from pydantic import BaseModel
+from pydantic_core import to_json
 
 from yamelias.core.config import expand_env_vars, read_config_file
 from yamelias.core.errors import ConfigError, StepExecutionError, YameliasError
@@ -33,7 +33,10 @@ class StepCommand(click.Command):
         try:
             return super().parse_args(ctx, args)
         except click.UsageError as exc:
-            hint = f"Use {self.name} --help to list the flags."
+            hint = (
+                f"Use {self.name} --help to list the flags. "
+                f"To run this step of a pipeline: yamelias run PIPELINE.yml --only {self.step}"
+            )
             error = ConfigError(code="YAM-CFG-012", cause=exc.format_message(), hint=hint)
         _fail(self.step, as_json, error)
 
@@ -60,6 +63,9 @@ def run_step(step: str, as_json: bool, work: Callable[[], dict[str, Any]]) -> No
             result = work()
     except YameliasError as exc:
         _fail(step, as_json, exc)
+    except ModuleNotFoundError as exc:
+        hint = 'Install the libraries of the steps: pip install -e ".[all]" -c requirements.txt'
+        _fail(step, as_json, StepExecutionError(code="YAM-RUN-000", stage=step, cause=str(exc), hint=hint))
     except Exception as exc:
         traceback.print_exc()
         cause = f"{type(exc).__name__}: {exc}"
@@ -67,7 +73,7 @@ def run_step(step: str, as_json: bool, work: Callable[[], dict[str, Any]]) -> No
     else:
         seconds = round(time.perf_counter() - started, 2)
         result = {"step": step, "status": "ok", "seconds": seconds, **result}
-        click.echo(json.dumps(result) if as_json else _as_text(result))
+        click.echo(json_text(result) if as_json else _as_text(result))
 
 
 def _fail(step: str, as_json: bool, error: YameliasError) -> NoReturn:
@@ -76,6 +82,11 @@ def _fail(step: str, as_json: bool, error: YameliasError) -> NoReturn:
     else:
         click.echo(str(error), err=True)
     sys.exit(1)
+
+
+def json_text(result: Any) -> str:
+    """Write one JSON document. JSON has no NaN, so it becomes null."""
+    return json.dumps(json.loads(to_json(result, inf_nan_mode="null")))
 
 
 def _as_text(result: dict[str, Any]) -> str:
@@ -94,9 +105,11 @@ def _as_row(item: Any) -> str:
     return "  ".join(f"{k}={v}" for k, v in item.items()) if isinstance(item, dict) else str(item)
 
 
-def read_section(path: str, section: str) -> dict[str, Any]:
+def read_section(path: str, section: str, *, required: bool = True) -> dict[str, Any]:
     """Read one step's section from its settings file, or from a whole pipeline."""
     content = read_config_file(path).get(section)
+    if content is None and not required:
+        return {}
     if not isinstance(content, dict):
         raise ConfigError(
             code="YAM-CFG-001",
@@ -107,8 +120,11 @@ def read_section(path: str, section: str) -> dict[str, Any]:
     return expand_env_vars(content, origin=section)
 
 
-def parse_options(options: tuple[str, ...]) -> list[tuple[str, Any]]:
-    """Split ``a.b=value``. Values are YAML: true, 3, [a, b], {old: new}, null or plain text."""
+def parse_options(options: tuple[str, ...], *, fixed: set[str]) -> list[tuple[str, Any]]:
+    """Split ``a.b=value``. Values are YAML: true, 3, [a, b], {old: new}, null or plain text.
+
+    ``fixed`` names the options that cannot be changed: they have no effect here, or a flag decides them.
+    """
     parsed = []
     for option in options:
         path, equals, value = option.partition("=")
@@ -122,6 +138,13 @@ def parse_options(options: tuple[str, ...]) -> list[tuple[str, Any]]:
                 origin="--set",
                 cause="Cannot read the option" + (f" '{path}'." if "=" in option else ": it has no '='."),
                 hint="Write --set option=value, where the value is valid YAML.",
+            )
+        if not fixed.isdisjoint({path.strip(), path.strip().split(".")[0]}):
+            raise ConfigError(
+                code="YAM-CFG-012",
+                origin="--set",
+                cause=f"'{path}' cannot be set for this command.",
+                hint="Use --describe to list the options, and --input to choose the data.",
             )
     return parsed
 
@@ -167,9 +190,19 @@ def require_output_dir(output_dir: str | None) -> Path:
     return folder
 
 
-def save_settings(folder: Path, section: str, settings: BaseModel) -> Path:
+def protect_inputs(inputs: Iterable[str], result: Path) -> None:
+    """Refuse to replace an input file with the result."""
+    if result.resolve() in {Path(file).resolve() for file in inputs}:
+        raise ConfigError(
+            code="YAM-CFG-012",
+            origin="--output-dir",
+            cause=f"The result would replace the input file '{result}'.",
+            hint="Choose another folder.",
+        )
+
+
+def save_settings(folder: Path, sections: dict[str, dict[str, Any]]) -> Path:
     """Save the exact settings used: valid for --step-config, and as a pipeline."""
     path = folder / SETTINGS_FILE
-    content = {section: settings.model_dump(mode="json", by_alias=True)}
-    path.write_text(yaml.safe_dump(content, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    path.write_text(yaml.safe_dump(sections, sort_keys=False, allow_unicode=True), encoding="utf-8")
     return path

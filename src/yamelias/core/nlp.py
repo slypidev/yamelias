@@ -6,6 +6,8 @@ import re
 from functools import lru_cache
 from typing import Any
 
+from yamelias.core.errors import StepExecutionError
+
 
 def ensure_nltk_resource(resource_path: str, download_name: str) -> None:
     """Check local NLTK data cache before downloading a resource."""
@@ -23,7 +25,15 @@ def get_spacy_nlp(model_name: str = "en_core_web_sm", *, with_emoji: bool = True
     import spacy
     from spacy.tokenizer import _get_regex_pattern
 
-    nlp = spacy.load(model_name)
+    try:
+        nlp = spacy.load(model_name)
+    except OSError as exc:
+        raise StepExecutionError(
+            code="YAM-RUN-016",
+            origin=model_name,
+            cause=f"The spaCy language model '{model_name}' is not installed.",
+            hint=f"Run: python -m spacy download {model_name}",
+        ) from exc
     re_token_match = _get_regex_pattern(nlp.Defaults.token_match)
     re_token_match = rf"({re_token_match}|#\S+|\w+-\w+)"
     nlp.tokenizer.token_match = re.compile(re_token_match).match

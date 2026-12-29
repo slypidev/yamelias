@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 from dataclasses import dataclass
@@ -46,7 +47,12 @@ def select_best_lda_result(trials: list[dict[str, Any]]) -> dict[str, Any]:
             origin="topic_modeling",
             cause="No LDA trials were produced to select from.",
         )
-    return max(trials, key=lambda item: (float(item["coherence"]), float(item["log_perplexity"])))
+    return max(trials, key=lambda item: (_comparable(item["coherence"]), float(item["log_perplexity"])))
+
+
+def _comparable(coherence: float) -> float:
+    """Coherence is NaN when no two top words appear together: such a model is the worst, not the best."""
+    return -math.inf if math.isnan(coherence) else float(coherence)
 
 
 def _tokenize_documents(texts: list[str], *, use_spacy: bool = True) -> list[list[str]]:
@@ -219,7 +225,7 @@ def _run_nmf_topic_modeling(
             continue
         best = max(
             trials,
-            key=lambda item: (float(item["coherence"]), -float(item["reconstruction_error"])),
+            key=lambda item: (_comparable(item["coherence"]), -float(item["reconstruction_error"])),
         )
         best_k = int(best["num_topics"])
         summaries.append(
@@ -240,6 +246,33 @@ def _run_nmf_topic_modeling(
     return summaries
 
 
+def check_tokenizer() -> None:
+    """Split one sentence, so that a missing language model is found before a long run."""
+    _tokenize_documents(["A short sentence."])
+
+
+def select_documents(
+    df: pd.DataFrame, config: TopicModelingConfig, random_state: int
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Return the balanced documents to model, and the size of every label that is too small."""
+    missing = [name for name in (config.content_column, config.label_column) if name not in df.columns]
+    if missing:
+        raise DataError(
+            code="YAM-DAT-003",
+            origin="topic_modeling",
+            cause=f"Missing required column(s): {missing}.",
+            hint=f"Available columns: {list(df.columns)}. Choose them with content_column and label_column.",
+        )
+    return balance_corpus(
+        df,
+        label_column=config.label_column,
+        max_elements=config.elements,
+        strategy=config.balance_strategy,
+        min_class_samples=config.min_class_samples,
+        random_state=random_state,
+    )
+
+
 def run_topic_modeling(
     df: pd.DataFrame,
     config: TopicModelingConfig,
@@ -249,13 +282,7 @@ def run_topic_modeling(
     render_pyldavis: bool = True,
 ) -> list[TopicLabelSummary]:
     """Run Gensim LDA or sklearn NMF topic rush per label using configured columns."""
-    if config.content_column not in df.columns or config.label_column not in df.columns:
-        raise DataError(
-            code="YAM-DAT-003",
-            origin="topic_modeling",
-            cause=f"Required columns '{config.content_column}' and '{config.label_column}' missing.",
-        )
-
+    balanced, dropped_classes = select_documents(df, config, runtime.random_state)
     topic_range = list(config.options.lda_model_rush_topic_range)
     if len(topic_range) < 2:
         raise StepExecutionError(
@@ -264,14 +291,6 @@ def run_topic_modeling(
             cause="lda_model_rush_topic_range must include at least 2 topic counts.",
         )
 
-    balanced, dropped_classes = balance_corpus(
-        df,
-        label_column=config.label_column,
-        max_elements=config.elements,
-        strategy=config.balance_strategy,
-        min_class_samples=config.min_class_samples,
-        random_state=runtime.random_state,
-    )
     dropped_summaries = [
         _skipped_summary(
             lbl,
