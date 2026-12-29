@@ -6,9 +6,11 @@ from pathlib import Path
 import pandas as pd
 import yaml
 from pydantic import ValidationError
-from sklearn.linear_model import LogisticRegression
-from sklearn.pipeline import Pipeline
 from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold
+from sklearn.pipeline import Pipeline
+from sklearn.svm import LinearSVC
 
 from yamelias.classification.ensemble import (
     BaseCandidate,
@@ -26,8 +28,6 @@ from yamelias.core.config import (
 )
 from yamelias.core.errors import ConfigError, StepExecutionError
 from yamelias.core.splitting import split_train_test_leak_free
-from sklearn.model_selection import StratifiedKFold
-from sklearn.svm import LinearSVC
 
 
 def _dummy_candidate(

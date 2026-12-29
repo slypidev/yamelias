@@ -195,7 +195,14 @@ class TestInteractivePlotlyCharts(unittest.TestCase):
 
     def test_classification_run_populates_best_confusion_matrix_and_slug(self):
         from yamelias.classification.pipeline import run_classification
-        from yamelias.core.config import ClassificationConfig, CVConfig, ModelSpecConfig, RuntimeConfig, SearchConfig, VectorizerSpecConfig
+        from yamelias.core.config import (
+            ClassificationConfig,
+            CVConfig,
+            ModelSpecConfig,
+            RuntimeConfig,
+            SearchConfig,
+            VectorizerSpecConfig,
+        )
 
         rows = []
         for i in range(12):

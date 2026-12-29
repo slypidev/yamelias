@@ -2,7 +2,6 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 
 from yamelias.core.config import PipelineConfig, PluginsConfig
 from yamelias.core.errors import PluginError

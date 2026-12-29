@@ -8,14 +8,12 @@ from unittest.mock import patch
 import joblib
 import numpy as np
 import pandas as pd
+from click.testing import CliRunner
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedKFold
 from sklearn.pipeline import Pipeline
 
-from click.testing import CliRunner
-
-from yamelias.cli.main import cli
 from yamelias.classification.pipeline import run_classification
 from yamelias.classification.predict import (
     load_manifest_plugin_registry,
@@ -24,6 +22,7 @@ from yamelias.classification.predict import (
 )
 from yamelias.classification.search import OptunaSearchRunner
 from yamelias.classification.vectorizers import SentenceTransformerVectorizer
+from yamelias.cli.main import cli
 from yamelias.core.config import (
     ClassificationConfig,
     CVConfig,

@@ -6,7 +6,7 @@ import hashlib
 import json
 import platform
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -63,7 +63,7 @@ def write_manifest(
     payload: dict[str, Any] = {
         "yamelias_version": __version__,
         "python_version": platform.python_version(),
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "created_at_utc": datetime.now(UTC).isoformat(),
         "git_sha": _best_effort_git_sha(),
         "random_state": config.runtime.random_state,
         "input_hash": input_hash,

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import logging
-from functools import lru_cache
-from typing import Callable
+from collections.abc import Callable
+from functools import cache
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -51,7 +51,7 @@ DETECTOR_LOADERS: dict[str, Callable[[], Detector]] = {
 }
 
 
-@lru_cache(maxsize=None)
+@cache
 def _get_detector(backend: str) -> Detector | None:
     for name in (backend, *(other for other in DETECTOR_LOADERS if other != backend)):
         try:

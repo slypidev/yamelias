@@ -17,7 +17,6 @@ from yamelias.core.benchmark import (
     count_corpus_tokens,
     detect_hardware,
     resolve_backend_device,
-    run_hardware_benchmark_probe,
 )
 from yamelias.core.config import (
     ClassificationConfig,

@@ -22,7 +22,14 @@ from yamelias.core.config import (
 from yamelias.core.manifest import sha256_file
 from yamelias.rag.chunker import RAGChunk, chunk_corpus
 from yamelias.rag.generator import GenerateFn, _HFLocalGeneratorCache, generate_answer
-from yamelias.rag.store import DeviceMode, EmbedFn, LocalVectorStore, RerankFn, RetrievedChunk, tokenize_for_retrieval
+from yamelias.rag.store import (
+    DeviceMode,
+    EmbedFn,
+    LocalVectorStore,
+    RerankFn,
+    RetrievedChunk,
+    tokenize_for_retrieval,
+)
 
 EvalSource = Literal["configured_queries", "auto_self_retrieval", "none"]
 

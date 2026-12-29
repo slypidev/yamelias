@@ -133,6 +133,7 @@ def predict_cmd(
 ) -> None:
     """Run integrity-verified inference (applies training cleaning config by default)."""
     from pathlib import Path
+
     from yamelias.classification.predict import (
         load_manifest_plugin_registry,
         predict_file,

@@ -13,6 +13,7 @@ from unittest import mock
 import joblib
 import numpy as np
 import pandas as pd
+from pydantic import ValidationError
 
 from yamelias.classification.ensemble import BaseCandidate, _members_use_gpu_or_st
 from yamelias.classification.pipeline import _spec_uses_gpu_or_st, build_search_pipelines
@@ -20,8 +21,8 @@ from yamelias.classification.vectorizers import SentenceTransformerVectorizer
 from yamelias.colab.runner import generate_colab_notebook
 from yamelias.core.benchmark import cuda_native_bf16_supported
 from yamelias.core.config import (
-    CVConfig,
     ColabConfig,
+    CVConfig,
     LLMConfig,
     ModelSpecConfig,
     RAGConfig,
@@ -40,7 +41,6 @@ from yamelias.llm.pipeline import (
     _resolve_precision,
     run_llm_finetuning,
 )
-from pydantic import ValidationError
 from yamelias.rag.chunker import chunk_corpus
 from yamelias.rag.generator import _HFLocalGeneratorCache
 from yamelias.rag.store import LocalVectorStore

@@ -9,7 +9,7 @@ from pathlib import Path
 import pandas as pd
 import pyarrow.parquet as pq
 from sqlalchemy import create_engine
-from sqlalchemy.engine import Engine, URL
+from sqlalchemy.engine import URL, Engine
 
 from yamelias.core.config import StorageConfig
 from yamelias.core.errors import StorageError
@@ -183,7 +183,6 @@ class StorageAdapter:
 
         engine = self._create_sql_engine()
         try:
-            for chunk in pd.read_sql_table(self.config.table, engine, chunksize=size):
-                yield chunk
+            yield from pd.read_sql_table(self.config.table, engine, chunksize=size)
         finally:
             engine.dispose()

@@ -9,11 +9,16 @@ import re
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable, Literal
+from typing import Any, Literal
 from urllib.parse import urlparse
 
-from yamelias.core.benchmark import cuda_native_bf16_supported, detect_hardware, resolve_backend_device
+from yamelias.core.benchmark import (
+    cuda_native_bf16_supported,
+    detect_hardware,
+    resolve_backend_device,
+)
 from yamelias.core.config import RAGGeneratorConfig
 from yamelias.core.errors import ConfigError, StepExecutionError
 from yamelias.core.hf import disable_hub_kernels_by_default

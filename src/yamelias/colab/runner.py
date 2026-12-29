@@ -10,7 +10,12 @@ from typing import Any, Literal
 import pandas as pd
 import yaml
 
-from yamelias.core.config import ColabConfig, PipelineConfig, load_and_validate_config, redact_config
+from yamelias.core.config import (
+    ColabConfig,
+    PipelineConfig,
+    load_and_validate_config,
+    redact_config,
+)
 from yamelias.core.errors import StepExecutionError
 from yamelias.core.manifest import sha256_file
 from yamelias.core.storage import StorageAdapter

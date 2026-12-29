@@ -285,7 +285,10 @@ class TestRAGChunkerAndVectorStore(unittest.TestCase):
     def test_missing_optional_faiss_raises_dependency_error(self) -> None:
         df = _sample_corpus_df()
         chunks, _ = chunk_corpus(df, RAGConfig(id_column="doc_id"))
-        fake_embed = lambda texts: np.ones((len(texts), 8), dtype=np.float32)
+
+        def fake_embed(texts):
+            return np.ones((len(texts), 8), dtype=np.float32)
+
         with mock.patch.dict("sys.modules", {"faiss": None}):
             with self.assertRaises(StepExecutionError) as ctx:
                 LocalVectorStore.build(

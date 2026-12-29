@@ -21,7 +21,7 @@ from yamelias.core.config import (
     LLMConfig,
     LLMPromptBenchmarkConfig,
 )
-from yamelias.core.errors import ConfigError, DataError, StepExecutionError
+from yamelias.core.errors import DataError, StepExecutionError
 from yamelias.llm.benchmark import (
     _assign_unique_prompt_ids,
     _generate_with_hf_model,

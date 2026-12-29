@@ -10,9 +10,10 @@ import platform
 import subprocess
 import threading
 import time
+from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Literal
+from typing import Any, Literal
 
 _LOGGER = logging.getLogger(__name__)
 

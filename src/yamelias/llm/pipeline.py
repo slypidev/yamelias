@@ -12,13 +12,20 @@ import os
 import random
 import shutil
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_score, recall_score
+from sklearn.metrics import (
+    accuracy_score,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+)
 
 from yamelias.core.benchmark import (
     cuda_native_bf16_supported,
@@ -30,7 +37,11 @@ from yamelias.core.config import LLMConfig, RuntimeConfig
 from yamelias.core.errors import ConfigError, DataError, StepExecutionError
 from yamelias.core.hf import disable_hub_kernels_by_default
 from yamelias.core.manifest import sha256_file
-from yamelias.core.splitting import SplitBundle, split_train_test_leak_free, split_train_test_temporal
+from yamelias.core.splitting import (
+    SplitBundle,
+    split_train_test_leak_free,
+    split_train_test_temporal,
+)
 from yamelias.llm.benchmark import (
     BenchmarkGenerateFn,
     PromptBenchmarkSummary,
@@ -579,7 +590,7 @@ def _run_hf_causal_backend(
                 prompt_tok_total += int(enc["attention_mask"].sum().item())
                 prompt_width = int(enc["input_ids"].shape[1])
                 enc = {k: v.to(model_device) for k, v in enc.items()}
-                generated = model.generate(
+                generated = model.generate(  # noqa: F821 (deleted later to free memory)
                     **enc,
                     max_new_tokens=int(config.prompt.max_new_tokens),
                     do_sample=False,

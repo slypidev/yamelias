@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Iterable
 from functools import lru_cache
-from typing import Iterable
 
 from yamelias.core.config import DatasetCleaningConfig
 from yamelias.preprocessing.language import is_english_text
