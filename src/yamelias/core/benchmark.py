@@ -511,7 +511,6 @@ class RunBenchmarkTracker:
                 "Stage Timing & Throughput",
                 build_benchmark_stage_chart(payload["stages"]),
                 height=380,
-                title="Wall time and corpus throughput by stage",
             )
             stage_rows = [
                 {

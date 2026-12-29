@@ -102,6 +102,7 @@
       letter-spacing: -0.025em;
       line-height: 1.25;
       color: var(--header-fg);
+      overflow-wrap: anywhere;
     }
     .header-brand .meta {
       margin: 0;
@@ -386,6 +387,7 @@
       border: 1px solid var(--border-subtle);
       border-radius: var(--radius-sm);
       padding: 0.78rem 0.95rem;
+      overflow-wrap: anywhere;
     }
     .metric-label {
       font-size: var(--text-sm);
@@ -550,6 +552,7 @@
     }
     .yamelias-plotly {
       width: 100%;
+      min-width: 640px; /* on a phone, scroll sideways instead of squeezing the labels */
       min-height: 300px;
     }
     .plotly-fallback {

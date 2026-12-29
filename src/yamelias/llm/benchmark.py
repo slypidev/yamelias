@@ -612,7 +612,6 @@ def render_prompt_benchmark_report(
                 "Prompt Benchmark",
                 "Quality Score Comparison",
                 score_fig,
-                title="Per-prompt Quality Score (Base vs. Tuned)",
             )
         speed_fig = build_llm_prompt_benchmark_speed_chart(comp_df)
         if speed_fig is not None:
@@ -621,7 +620,6 @@ def render_prompt_benchmark_report(
                 "Prompt Benchmark",
                 "Decode Throughput Comparison",
                 speed_fig,
-                title="Per-prompt Decode Speed (tokens/sec)",
             )
 
         rep.add_label("Prompt Outputs", hide_label_badge=True)

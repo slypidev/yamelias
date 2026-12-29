@@ -276,6 +276,8 @@ class TestInteractivePlotlyCharts(unittest.TestCase):
         self.assertFalse(fig_cm.data[1].visible)
         self.assertEqual(len(fig_cm.layout.updatemenus), 1)
         self.assertEqual(len(fig_cm.layout.updatemenus[0].buttons), 2)
+        # The page shows the title: a button that sets one would draw it over the chart.
+        self.assertNotIn("title", str(fig_cm.layout.updatemenus[0].buttons))
 
         # 3. Failure analysis charts & hardest texts ranking
         failures = pd.DataFrame(
@@ -312,6 +314,7 @@ class TestInteractivePlotlyCharts(unittest.TestCase):
             html_path, _ = rep.render()
             text = html_path.read_text(encoding="utf-8")
             self.assertIn("Per-Model CM", text)
+            self.assertNotIn("Interactive Confusion Matrix", text)  # one title, not one more inside the chart
             self.assertIn("updatemenus[${idx}].bgcolor", text)
             self.assertIn("hoverlabel.bgcolor", text)
 

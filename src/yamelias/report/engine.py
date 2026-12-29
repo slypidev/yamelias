@@ -146,6 +146,9 @@ class ReportEngine:
         layout.pop("template", None)
         if height is not None:
             layout["height"] = int(height)
+        # The page shows the title above the chart: inside, a long one covers the legend.
+        own_title = (layout.pop("title", None) or {}).get("text")
+        _reserve_room_for_labels(layout)
         self._has_plotly = True
         self.add_content(
             label_name,
@@ -154,7 +157,7 @@ class ReportEngine:
                 "type": "plotly",
                 "spec": spec,
                 "height": int(layout.get("height", 400)),
-                "title": title,
+                "title": title or own_title,
             },
         )
 
@@ -240,6 +243,16 @@ class ReportEngine:
         }
         json_path.write_text(json.dumps(json_payload, indent=2), encoding="utf-8")
         return html_path, json_path
+
+
+def _reserve_room_for_labels(layout: dict[str, Any]) -> None:
+    """Grow the margins to fit the labels, and keep those of both axes apart where they meet."""
+    for name in [key for key in layout if key.startswith(("xaxis", "yaxis"))] or ["xaxis", "yaxis"]:
+        axis = layout.setdefault(name, {})
+        if axis.get("visible", True):
+            axis.update(automargin=True, ticks="outside", ticklen=8, tickcolor="rgba(0,0,0,0)")
+            if axis.get("title"):
+                axis["title"]["standoff"] = 14
 
 
 def merge_reports(

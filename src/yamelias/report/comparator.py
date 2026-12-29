@@ -288,7 +288,6 @@ def compare_runs(
                 run_b_name=dir_b.name,
             ),
             height=400,
-            title="Run A vs Run B Test F1",
         )
         rep.add_table(
             "Classification Metrics",

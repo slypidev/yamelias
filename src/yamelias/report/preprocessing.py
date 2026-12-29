@@ -60,11 +60,11 @@ def _add_cleaning(report: ReportEngine, source: str, before: dict[str, Any], aft
         source_name=source,
         sampled=is_sampled(before) or is_sampled(after),
     )
-    report.add_plotly(source, CLEANING, labels, height=360, title="Label Distribution")
+    report.add_plotly(source, CLEANING, labels, height=360)
     words = build_word_count_histogram_chart(
         before.get("word_counts"), after.get("word_counts"), source_name=source
     )
-    report.add_plotly(source, CLEANING, words, height=350, title="Word-Count Distribution")
+    report.add_plotly(source, CLEANING, words, height=350)
     columns = {"total_rows": 0, "sampled_rows": 0, "null_text_rows": 0, "avg_word_count": 0.0}
     report.add_table(
         source,
@@ -114,7 +114,7 @@ def _add_pos_tags(report: ReportEngine, source: str, after: dict[str, Any]) -> N
         ),
     )
     chart = build_pos_distribution_chart(distribution, source_name=source)
-    report.add_plotly(source, POS_TAGS, chart, title="POS Tag Distribution (Sampled)")
+    report.add_plotly(source, POS_TAGS, chart)
 
 
 def _add_data_preview(report: ReportEngine, source: str, before: dict[str, Any], after: dict[str, Any]) -> None:

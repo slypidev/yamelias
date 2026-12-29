@@ -112,7 +112,6 @@ def _execute_classification_stage(
             "Overview & Score Comparison",
             build_classification_comparison_chart(cls_result.results_df),
             height=430,
-            title="Test F1, Accuracy & CV Score",
         )
 
         rep.add_section(
@@ -124,13 +123,11 @@ def _execute_classification_stage(
             "Model Performance",
             "Train vs Test & Overfitting Pitfalls",
             build_train_vs_test_f1_chart(cls_result.results_df),
-            title="Train vs Test F1 by Pipeline",
         )
         rep.add_plotly(
             "Model Performance",
             "Train vs Test & Overfitting Pitfalls",
             build_overfitting_gap_chart(cls_result.results_df),
-            title="Overfitting Gap (Test F1 − Train F1)",
         )
 
         if len(cls_result.results_df) >= 2:
@@ -139,7 +136,6 @@ def _execute_classification_stage(
                 "Model Performance",
                 "Execution Efficiency",
                 build_efficiency_scatter_chart(cls_result.results_df),
-                title="Test F1 vs Fit Time (Median Quadrants)",
             )
 
         rep.add_section("Model Performance", "Run Options Summary", collapsed=True)
@@ -197,7 +193,6 @@ def _execute_classification_stage(
                     best_base_f1=ens_res.best_base_test_f1,
                     best_base_slug=ens_res.best_base_slug,
                 ),
-                title="Ensemble Contenders vs Best Single Model",
             )
             rep.add_section("Ensemble Tournament", "Tournament Leaderboard")
             rep.add_df_as_table("Ensemble Tournament", "Tournament Leaderboard", ens_res.results_df)
@@ -245,14 +240,12 @@ def _execute_classification_stage(
             "Failure Analysis",
             "Error Charts & Consensus",
             build_fails_per_model_chart(cls_result.failures_df),
-            title="Misclassifications per Model",
         )
         rep.add_plotly(
             "Failure Analysis",
             "Error Charts & Consensus",
             build_failures_per_text_dist_chart(cls_result.failures_df),
             height=340,
-            title="Error Consensus Across Models",
         )
         hardest_df = summarize_hardest_texts(cls_result.failures_df, max_rows=50)
         if not hardest_df.empty:
@@ -418,7 +411,6 @@ def _execute_llm_stage(
             "LLM Evaluation",
             "Training Loss Curve",
             build_llm_training_curve_chart(llm_result.epoch_history, model_name=cfg.llm.base_model),
-            title="Loss across training epochs",
         )
 
     if llm_result.confusion_matrix and llm_result.label_classes:
@@ -492,7 +484,6 @@ def _execute_llm_stage(
                 "Prompt Benchmark",
                 "Base vs. Fine-Tuned Prompt Comparison",
                 score_fig,
-                title="Per-prompt Quality Score (Base vs. Tuned)",
             )
         speed_fig = build_llm_prompt_benchmark_speed_chart(pb.comparison_df)
         if speed_fig is not None:
@@ -500,7 +491,6 @@ def _execute_llm_stage(
                 "Prompt Benchmark",
                 "Base vs. Fine-Tuned Prompt Comparison",
                 speed_fig,
-                title="Per-prompt Decode Throughput (tokens/s)",
             )
         rep.add_section("Prompt Benchmark", "Side-by-Side Prompt Outputs")
         rep.add_df_as_table(
@@ -641,7 +631,6 @@ def _execute_rag_stage(
                 "RAG Evaluation",
                 "Retrieval Quality & Groundedness",
                 scores_fig,
-                title="Per-query Recall@K, MRR, and Groundedness",
             )
 
         latency_fig = build_rag_latency_breakdown_chart(eval_df)
@@ -651,7 +640,6 @@ def _execute_rag_stage(
                 "RAG Evaluation",
                 "Latency Breakdown",
                 latency_fig,
-                title="Retrieval vs Generation latency per query",
             )
 
         rep.add_label("Query Diagnostics", hide_label_badge=True)

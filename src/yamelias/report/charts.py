@@ -473,7 +473,7 @@ def build_interactive_confusion_matrix_chart(
         )
 
     layout_kwargs = _base_layout(
-        title=f"Interactive Confusion Matrix — {slugs[0]}",
+        title="Interactive Confusion Matrix" if len(slugs) > 1 else f"Confusion Matrix — {slugs[0]}",
         height=440 if len(slugs) > 1 else 390,
     )
     if len(slugs) > 1:
@@ -484,11 +484,8 @@ def build_interactive_confusion_matrix_chart(
             buttons.append(
                 {
                     "label": slug,
-                    "method": "update",
-                    "args": [
-                        {"visible": vis},
-                        {"title": {"text": f"Interactive Confusion Matrix — {slug}", "x": 0.01, "xanchor": "left"}},
-                    ],
+                    "method": "restyle",
+                    "args": [{"visible": vis}],
                 }
             )
         layout_kwargs["updatemenus"] = [
@@ -1126,7 +1123,7 @@ def build_llm_prompt_benchmark_speed_chart(comparison_df: pd.DataFrame) -> go.Fi
         **_base_layout(title="LLM Prompt Benchmark — Decode Speed (tokens/sec)", height=360),
         barmode="group",
         xaxis_title="Prompt ID",
-        yaxis_title="Decode Throughput (tokens/s, higher is faster)",
+        yaxis_title="Tokens per second (higher is faster)",
         xaxis={"type": "category", "automargin": True},
     )
     return fig
