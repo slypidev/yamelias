@@ -25,6 +25,10 @@ class TestColabRunner(unittest.TestCase):
             ColabConfig(repo_url="http://github.com/slypidev/yamelias.git")
         with self.assertRaises(ValidationError):
             ColabConfig(branch="--upload-pack=evil")
+        for token in ("sk-SECRET_VALUE_999", "ghp_SECRETVALUE99999"):
+            with self.assertRaises(ValidationError) as caught:
+                ColabConfig(token_secret_name=token)
+            self.assertNotIn("SECRET", caught.exception.errors()[0]["msg"])
         with self.assertRaises(ValidationError):
             ColabConfig(branch="main;rm -rf /")
         with self.assertRaises(ValidationError):
