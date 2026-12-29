@@ -16,6 +16,7 @@ not touched (except by --accept). Exit code: 0 nothing breaks, 1 something break
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -71,6 +72,7 @@ def direct_requirements(full: bool) -> list[str]:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     extras = project["optional-dependencies"]
     names = re.search(r"\[(.*)\]", extras["all"][0])[1].split(",")
+    names.remove("mysql")  # no test uses a MySQL server, so its version proves nothing
     wanted = [*names, *(FULL_EXTRAS if full else ())]
     found = [*project["dependencies"], *(req for name in wanted for req in extras[name])]
     return sorted({*found, *(FULL_PACKAGES if full else ())})
@@ -79,7 +81,7 @@ def direct_requirements(full: bool) -> list[str]:
 def parse_failures(output: str) -> set[str]:
     """Read failed tests (unittest) and failed checks (end-to-end test)."""
     unit = re.findall(r"^(?:ERROR|FAIL): (.+)$", output, re.MULTILINE)
-    e2e = re.findall(r"^FAIL  ([a-z_ ]+(?:: [a-z_ ]+)?): ", output, re.MULTILINE)
+    e2e = re.findall(r"^FAIL  ([\w .-]+(?:: [\w .-]+)?): ", output, re.MULTILINE)
     return {*unit, *(f"end-to-end: {name}" for name in e2e)}
 
 
@@ -117,6 +119,12 @@ class Checker:
     def check(self, label: str, constraints: list[str]) -> Result:
         """Install the requirements under ``constraints`` in a new environment and run the tests."""
         env = self.work / label
+        try:
+            return self._check(label, env, constraints)
+        finally:
+            shutil.rmtree(env, ignore_errors=True)  # each one can take several GB; main() reports leftovers
+
+    def _check(self, label: str, env: Path, constraints: list[str]) -> Result:
         limits = self.work / f"{label}.txt"
         limits.write_text("\n".join(constraints), encoding="utf-8")
         created = self.uv("venv", "--python", self.python, str(env))
@@ -131,17 +139,20 @@ class Checker:
         if install.returncode:
             return Result(install_error=install.stderr.strip())
         freeze = self.uv("pip", "freeze", "--directory", str(ROOT), "--python", python)
-        output = self.run_tests(python)
+        if freeze.returncode:
+            return Result(install_error=freeze.stderr.strip())
+        output, failures = self.run_tests(python)
         LOGS.mkdir(parents=True, exist_ok=True)
         (LOGS / f"{label}.log").write_text(output, encoding="utf-8")
-        return Result(parse_pins(freeze.stdout), parse_failures(output), parse_warnings(output))
+        return Result(parse_pins(freeze.stdout), failures, parse_warnings(output))
 
-    def run_tests(self, python: str) -> str:
+    def run_tests(self, python: str) -> tuple[str, set[str]]:
+        """Return everything the tests printed, and the names of those that failed."""
         commands = [["-W", "default", "-m", "unittest", "discover", "-s", "tests", "-t", "."]]
         if self.full and E2E.exists():
             commands.append([str(E2E)])
         env = {**os.environ, "PYTHONPATH": "src", "PYTHONUTF8": "1"}
-        output = ""
+        output, failures = "", set()
         for command in commands:
             name = "end-to-end test" if command[0] == str(E2E) else "unit tests"
             try:
@@ -151,12 +162,13 @@ class Checker:
                     text=True, encoding="utf-8", errors="replace",
                 )  # fmt: skip
             except subprocess.TimeoutExpired:
-                output += f"\nERROR: {name} did not finish in {TEST_TIMEOUT} s\n"
+                failures.add(f"{name} did not finish in {TEST_TIMEOUT} s")
                 continue
             output += run.stdout
-            if run.returncode and not parse_failures(run.stdout):
-                output += f"\nERROR: {name} stopped with exit code {run.returncode}\n"
-        return output
+            if run.returncode:
+                stopped = {f"{name} stopped with exit code {run.returncode}"}
+                failures |= parse_failures(run.stdout) or stopped
+        return output, failures
 
     def hold_each(self, names: list[str]) -> dict[str, Result]:
         """Test the newest of everything except one library, for every library in ``names``."""
@@ -165,17 +177,17 @@ class Checker:
             results = pool.map(lambda name: self.check(f"hold-{name}", [self.pins[name]]), names)
             return dict(zip(names, results, strict=True))
 
-    def newest_working(self, name: str, version: str, fixed: set[str]) -> str:
-        """Try older versions of one library until the failures it caused are gone."""
-        for _ in range(MAX_OLDER_VERSIONS):
+    def newest_working(self, name: str, version: str, others: set[str]) -> str:
+        """Try older versions of one library until only the failures of ``others`` are left."""
+        for attempt in range(MAX_OLDER_VERSIONS):
             limit = below(version)
-            result = self.check(f"older-{name}", [f"{name}{limit}"])
+            result = self.check(f"older-{name}-{attempt}", [f"{name}{limit}"])
             if result.install_error:
                 break
             pin = result.versions.get(name, "")
             if pin == self.pins[name]:
                 break
-            if not fixed & result.failures:
+            if result.failures <= others:
                 return f"{pin} works: limit it to {name}{limit}"
             version = pin.partition("==")[2]
         return f"only the tested version is known to work: {self.pins[name]}"
@@ -197,10 +209,10 @@ def explain(checker: Checker, newest: Result) -> None:
     for name, fixed in causes.items():
         version = newest.versions[name].partition("==")[2]
         lines = [f"breaks: {test}" for test in sorted(fixed)]
-        show(f"CAUSE: {name} {version}", [*lines, checker.newest_working(name, version, fixed)])
+        show(f"CAUSE: {name} {version}", [*lines, checker.newest_working(name, version, newest.failures - fixed)])
     unexplained = newest.failures - set().union(*causes.values())
     if unexplained:
-        show("No single library explains these (it may be a combination):", sorted(unexplained))
+        show("No single direct library explains these (it may be an indirect one, or a combination):", sorted(unexplained))
 
 
 def accept(pins: dict[str, str]) -> None:
@@ -247,14 +259,19 @@ def main() -> int:
     parser.add_argument("--accept", action="store_true", help="--full, and save the versions if they pass")
     parser.add_argument("--python", default="3.13", help="Python version to test with (default: 3.13)")
     args = parser.parse_args()
+    if args.accept and not E2E.exists():
+        print(f"--accept needs the end-to-end test, which is not here: {E2E}", file=sys.stderr)
+        return 2
     with tempfile.TemporaryDirectory(prefix="yamelias_updates_", ignore_cleanup_errors=True) as work:
         try:
-            return run(Checker(Path(work), args.python, args.full or args.accept), args.accept)
+            code = run(Checker(Path(work), args.python, args.full or args.accept), args.accept)
         except CheckError as error:
             print(f"\nThe check could not run:\n{error}", file=sys.stderr)
-            return 2
-        finally:
-            print(f"\nDeleting the temporary environments. Logs: {LOGS}", flush=True)
+            code = 2
+    print(f"\nLogs: {LOGS}")
+    if Path(work).exists():
+        print(f"Some temporary files could not be deleted, remove them by hand: {work}", file=sys.stderr)
+    return code
 
 
 if __name__ == "__main__":
