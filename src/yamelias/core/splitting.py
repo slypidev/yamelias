@@ -37,8 +37,17 @@ def drop_rare_classes(
     label_column: str,
     min_class_samples: int = 1,
 ) -> tuple[pd.DataFrame, dict[str, int]]:
-    """Drop classes with fewer than ``min_class_samples`` rows and report what was dropped."""
-    if df.empty or min_class_samples <= 1 or label_column not in df.columns:
+    """Drop rows without a label and classes with fewer than ``min_class_samples`` rows.
+
+    Returns the rest, and the size of every class that was dropped.
+    """
+    if label_column not in df.columns:
+        return df.copy(), {}
+    unlabelled = df[label_column].isna()
+    if unlabelled.any():
+        _LOGGER.warning("Leaving out %d row(s) without a value in '%s'.", unlabelled.sum(), label_column)
+        df = df.loc[~unlabelled].reset_index(drop=True)
+    if df.empty or min_class_samples <= 1:
         return df.copy(), {}
     labels = df[label_column].astype(str)
     counts = labels.value_counts()

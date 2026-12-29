@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import pandas as pd
 
@@ -15,12 +16,13 @@ from yamelias.core.config import (
     ModelSpecConfig,
     RuntimeConfig,
     SearchConfig,
+    TopicModelingConfig,
     VectorizerSpecConfig,
 )
 from yamelias.core.errors import DataError
-from yamelias.core.splitting import split_train_test_leak_free
+from yamelias.core.splitting import drop_rare_classes, split_train_test_leak_free
 from yamelias.preprocessing.transforms import normalized_text_hash
-from yamelias.topic.pipeline import select_best_lda_result
+from yamelias.topic.pipeline import run_topic_modeling, select_best_lda_result
 
 
 def _synthetic_corpus() -> pd.DataFrame:
@@ -244,6 +246,25 @@ class TestTopicAndClassificationInvariants(unittest.TestCase):
             {"num_topics": 3, "coherence": 0.45, "log_perplexity": -6.2},
         ]
         self.assertEqual(select_best_lda_result(candidates)["num_topics"], 3)
+
+        corpus = _synthetic_corpus()
+        config = TopicModelingConfig(engine="nmf", options={"lda_model_rush_topic_range": [2, 3]})
+        with mock.patch("gensim.models.CoherenceModel.get_coherence", side_effect=[float("nan"), 0.4] * 9):
+            summaries = run_topic_modeling(corpus, config, RuntimeConfig(n_jobs=1), use_spacy=False)
+        self.assertEqual({summary.best_num_topics for summary in summaries}, {3})
+
+    def test_rows_without_a_label_never_become_a_class(self) -> None:
+        corpus = _synthetic_corpus()
+        extra = corpus.head(6).assign(label=None, content=[f"unlabelled text number {i}" for i in range(6)])
+        corpus = pd.concat([corpus, extra], ignore_index=True)
+        for minimum in (1, 2, 50):
+            kept, dropped = drop_rare_classes(corpus, label_column="label", min_class_samples=minimum)
+            self.assertFalse(kept["label"].isna().any())
+            self.assertTrue({"None", "nan"}.isdisjoint(dropped))
+        split = split_train_test_leak_free(
+            corpus, title_column=None, content_column="content", label_column="label"
+        )
+        self.assertEqual(sorted(split.label_encoder.classes_), sorted(_synthetic_corpus()["label"].unique()))
 
 
 if __name__ == "__main__":

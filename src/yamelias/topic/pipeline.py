@@ -254,7 +254,7 @@ def check_tokenizer() -> None:
 def select_documents(
     df: pd.DataFrame, config: TopicModelingConfig, random_state: int
 ) -> tuple[pd.DataFrame, dict[str, int]]:
-    """Return the balanced documents to model, and the size of every label that is too small."""
+    """Check the settings against the data. Return the balanced documents to model, and the size of every label that is too small."""
     missing = [name for name in (config.content_column, config.label_column) if name not in df.columns]
     if missing:
         raise DataError(
@@ -262,6 +262,12 @@ def select_documents(
             origin="topic_modeling",
             cause=f"Missing required column(s): {missing}.",
             hint=f"Available columns: {list(df.columns)}. Choose them with content_column and label_column.",
+        )
+    if len(config.options.lda_model_rush_topic_range) < 2:
+        raise StepExecutionError(
+            code="YAM-RUN-002",
+            origin="topic_modeling.options.lda_model_rush_topic_range",
+            cause="lda_model_rush_topic_range must include at least 2 topic counts.",
         )
     return balance_corpus(
         df,
@@ -284,13 +290,6 @@ def run_topic_modeling(
     """Run Gensim LDA or sklearn NMF topic rush per label using configured columns."""
     balanced, dropped_classes = select_documents(df, config, runtime.random_state)
     topic_range = list(config.options.lda_model_rush_topic_range)
-    if len(topic_range) < 2:
-        raise StepExecutionError(
-            code="YAM-RUN-002",
-            origin="topic_modeling.options.lda_model_rush_topic_range",
-            cause="lda_model_rush_topic_range must include at least 2 topic counts.",
-        )
-
     dropped_summaries = [
         _skipped_summary(
             lbl,
@@ -432,7 +431,7 @@ def run_topic_modeling(
                 best_log_perplexity=float(best["log_perplexity"]),
                 best_perplexity=float(best["perplexity"]),
                 trials=trials,
-                top_terms=best_model.print_topics(num_words=8),
+                top_terms=best_model.print_topics(num_topics=-1, num_words=8),
                 pyldavis_html=vis_html,
                 warning_note=" ".join(warning_parts) if warning_parts else None,
             )

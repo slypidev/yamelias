@@ -142,7 +142,7 @@ def parse_options(options: tuple[str, ...], *, fixed: set[str]) -> list[tuple[st
                 cause="Cannot read the option" + (f" '{path}'." if "=" in option else ": it has no '='."),
                 hint="Write --set option=value, where the value is valid YAML.",
             )
-        if not fixed.isdisjoint({path.strip(), path.strip().split(".")[0]}):
+        if any(f"{path.strip()}.".startswith(f"{name}.") for name in fixed):
             raise ConfigError(
                 code="YAM-CFG-012",
                 origin="--set",

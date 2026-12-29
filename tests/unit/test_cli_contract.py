@@ -43,7 +43,7 @@ STEP_COMMANDS = {
 
 def split_words(texts: list[str], *, use_spacy: bool = True) -> list[list[str]]:
     """Stand in for spaCy, whose language model is not installed everywhere."""
-    return [text.split() for text in texts]
+    return [text.split() for text in texts if text.strip()]
 
 
 class ContractCase(unittest.TestCase):
@@ -350,7 +350,9 @@ class TopicCommand(ContractCase):
         self.assertIn("runtime.random_state", offered)
         for option in ("enabled", "title_column", "options.lda_model_rush", "runtime.device"):
             self.assertNotIn(option, offered)
-            self.assertIn(option, self.run_json("--set", f"{option}=1", "--check", code=1)["error"]["cause"])
+            for path in (option, f"{option}.x"):
+                error = self.run_json("--set", f"{path}=1", "--check", code=1)["error"]
+                self.assertIn(f"'{path}' cannot be set", error["cause"])
 
     def test_check_counts_the_documents_of_each_label(self) -> None:
         result = self.run_json("--set", "min_class_samples=2", "--check")
@@ -362,6 +364,56 @@ class TopicCommand(ContractCase):
             error = self.run_json("--set", "min_class_samples=50", *extra, code=1)["error"]
             self.assertEqual(error["code"], "YAM-DAT-010")
             self.assertIn("satire", error["cause"])
+
+    def test_check_and_run_agree_on_the_numbers_of_topics(self) -> None:
+        Path("p.yml").write_text(
+            "topic_modeling: {options: {lda_model_rush: false, lda_model_rush_topic_range: [2]}}", encoding="utf-8"
+        )
+        args = ("--input", "data.csv", "--step-config", "p.yml", "--set", "content_column=content_text")
+        for extra in (("--check",), ("--output-dir", "out")):
+            with self.subTest(case="one number of topics", extra=extra):
+                self.assertEqual(self.json(topic_cli, *args, *extra, code=1)["error"]["code"], "YAM-RUN-002")
+            with self.subTest(case="more topics than documents", extra=extra):
+                many = ("--set", "engine=nmf", "--set", "options.lda_model_rush_topic_range=[20,30]")
+                self.assertEqual(self.run_json(*many, *extra, code=1)["error"]["code"], "YAM-DAT-010")
+
+    def test_labels_of_different_types_are_accepted(self) -> None:
+        rows = [{"content_text": f"some words {i % 3}", "label": label} for label in (1, "fake") for i in range(5)]
+        Path("mixed.json").write_text(json.dumps(rows), encoding="utf-8")
+        args = ("--input", "mixed.json", *TOPIC_OPTIONS, "--set", "engine=nmf")
+        for extra in (("--check",), ("--output-dir", "out")):
+            labels = self.json(topic_cli, *args, *extra)["labels"]
+            self.assertEqual([label["label"] for label in labels], ["1", "fake"])
+
+    def test_rows_without_text_or_label_are_left_out(self) -> None:
+        rows = pd.read_csv("data.csv")
+        extra_rows = pd.DataFrame(
+            [{"content_text": "no label here", "label": None}] * 3 + [{"content_text": " ", "label": "blank"}] * 3
+        )
+        pd.concat([rows, extra_rows]).to_parquet("data.parquet")
+        args = ("--input", "data.parquet", *TOPIC_OPTIONS, "--set", "engine=nmf", "--set", "min_class_samples=2")
+        checked = self.json(topic_cli, *args, "--check")
+        self.assertEqual([label["label"] for label in checked["labels"]], ["fake", "real"])
+        self.assertEqual((checked["too_small"], checked["rows_without_label"]), ({"satire": 1}, 3))
+        labels = self.json(topic_cli, *args, "--output-dir", "out")["labels"]
+        self.assertEqual([label["label"] for label in labels], ["blank", "fake", "real", "satire"])
+        self.assertIn("No usable tokens", labels[0]["skipped"])
+
+    def test_more_than_twenty_topics_are_all_listed(self) -> None:
+        result = self.run_json("--set", "options.lda_model_rush_topic_range=[22,23]", "--output-dir", "out")
+        for label in result["labels"]:
+            numbers = [topic["topic"] for topic in result["topics"] if topic["label"] == label["label"]]
+            self.assertEqual(numbers, list(range(label["best_num_topics"])))
+
+    def test_reads_its_section_of_a_whole_pipeline(self) -> None:
+        text = (
+            "storage: {backend: mysql, password: '${NOT_SET_ANYWHERE}'}\n"
+            "topic_modeling: {engine: nmf, content_column: content_text, min_class_samples: 2}\nruntime: {random_state: 3, device: cpu}\n"
+        )
+        Path("p.yml").write_text(text, encoding="utf-8")
+        result = self.json(topic_cli, "--input", "data.csv", "--step-config", "p.yml", "--output-dir", "out")
+        saved = yaml.safe_load(Path(result["files"]["settings"]).read_text("utf-8"))
+        self.assertEqual((saved["topic_modeling"]["engine"], saved["runtime"]["random_state"]), ("nmf", 3))
 
     def test_check_finds_a_missing_language_model(self) -> None:
         self.tokenizer.side_effect = _tokenize_documents

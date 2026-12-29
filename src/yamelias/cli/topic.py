@@ -102,15 +102,20 @@ def check_input(input_file: str, settings: TopicModelingConfig, runtime: Runtime
     from yamelias.core.io import read_input_file
     from yamelias.topic.pipeline import check_tokenizer, select_documents
 
-    documents, too_small = select_documents(read_input_file(input_file), settings, runtime.random_state)
+    data = read_input_file(input_file)
+    documents, too_small = select_documents(data, settings, runtime.random_state)
     check_tokenizer()
     has_text = documents[settings.content_column].fillna("").astype(str).str.strip().ne("")
-    sizes = documents.loc[has_text, settings.label_column].value_counts().sort_index()
-    if sizes.empty:
-        raise _nothing_to_model(f"no label has enough documents with text. Too small: {too_small or 'none'}.")
+    sizes = documents.loc[has_text, settings.label_column].astype(str).value_counts().sort_index()
+    # NMF cannot find more topics than documents; LDA can.
+    needed = min(settings.options.lda_model_rush_topic_range) if settings.engine == "nmf" else 1
+    if sizes.empty or sizes.max() < needed:
+        found = {**sizes.to_dict(), **too_small}
+        raise _nothing_to_model(f"no label has enough documents with text. Found: {found or 'none'}.")
     return {
         "labels": [{"label": str(label), "documents": int(size)} for label, size in sizes.items()],
-        "too_small": {str(label): int(size) for label, size in too_small.items()},
+        "too_small": too_small,
+        "rows_without_label": int(data[settings.label_column].isna().sum()),
     }
 
 
