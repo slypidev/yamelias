@@ -60,7 +60,7 @@ def topic_cli(
         settings, runtime = SETTINGS.build(step_config, options)
         file = require_input(input_file)
         if output_dir:
-            protect_inputs([file], check_output_dir(output_dir) / RESULT_FILE)
+            protect_inputs([file], [check_output_dir(output_dir, STEP) / RESULT_FILE])
         if check:
             return check_input(file, settings, runtime)
         return find_topics(file, settings, runtime, output_dir)
@@ -96,7 +96,7 @@ def find_topics(
     from yamelias.report.topic import render_topic_report
     from yamelias.topic.pipeline import run_topic_modeling
 
-    folder = require_output_dir(output_dir)
+    folder = require_output_dir(output_dir, STEP)
     summaries = run_topic_modeling(read_input_file(input_file), settings, runtime)
     if all(summary.skipped_reason for summary in summaries):
         reasons = "; ".join(f"{summary.label}: {summary.skipped_reason}" for summary in summaries)

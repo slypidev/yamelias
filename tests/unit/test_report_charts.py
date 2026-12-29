@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 import pandas as pd
+import plotly.graph_objects as go
 from bs4 import BeautifulSoup
 
 from yamelias.report.charts import (
@@ -278,6 +279,14 @@ class TestInteractivePlotlyCharts(unittest.TestCase):
         self.assertEqual(len(fig_cm.layout.updatemenus[0].buttons), 2)
         # The page shows the title: a button that sets one would draw it over the chart.
         self.assertNotIn("title", str(fig_cm.layout.updatemenus[0].buttons))
+
+        with tempfile.TemporaryDirectory() as tmp:  # a figure that only describes one axis
+            rep = ReportEngine("Axes", output_dir=tmp)
+            rep.add_label("A")
+            rep.add_section("A", "B")
+            rep.add_plotly("A", "B", go.Figure(go.Bar(x=["a"], y=[1])).update_layout(xaxis_title="X"))
+            text = rep.render()[0].read_text(encoding="utf-8")
+            self.assertEqual(text.count('"automargin": true'), 2)
 
         # 3. Failure analysis charts & hardest texts ranking
         failures = pd.DataFrame(

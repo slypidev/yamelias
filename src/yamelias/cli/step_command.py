@@ -195,10 +195,19 @@ class StepSettings[S: BaseModel]:
         runtime = read_section(step_config, "runtime", required=False) if step_config else {}
         section["enabled"] = True
         for path, value in parse_options(options, fixed=self._hidden):
+            if path == "runtime":
+                raise ConfigError(
+                    code="YAM-CFG-012",
+                    origin="--set",
+                    cause="'runtime' must be set one option at a time.",
+                    hint=f"Use --set runtime.OPTION=VALUE with: {', '.join(sorted(self.runtime))}. "
+                    "For example: --set runtime.random_state=7",
+                )
             in_runtime = path.startswith("runtime.")
             set_option(runtime if in_runtime else section, path.removeprefix("runtime."), value)
         for name, value in (starter or {}).items():
-            section[name] = section.get(name) or value
+            if section.get(name) in (None, {}):
+                section[name] = value
         return (
             validate_settings(self.model, section, origin=self.step),
             validate_settings(RuntimeConfig, runtime, origin="runtime"),
@@ -218,8 +227,8 @@ def require_input(input_file: str | None) -> str:
     return input_file
 
 
-def check_output_dir(output_dir: str) -> Path:
-    """Return the folder, which may not exist yet, or explain why it cannot be one."""
+def check_output_dir(output_dir: str, step: str) -> Path:
+    """Return the folder, which may not exist yet, or explain why ``step`` cannot use it."""
     folder = Path(output_dir)
     existing = next((path for path in (folder, *folder.parents) if path.exists()), folder)
     if existing.is_file():
@@ -229,10 +238,18 @@ def check_output_dir(output_dir: str) -> Path:
             cause=f"'{existing}' is a file, not a folder.",
             hint="Choose another folder.",
         )
+    saved = folder / SETTINGS_FILE
+    if saved.exists() and not set(read_config_file(str(saved))) <= {step, "runtime"}:
+        raise ConfigError(
+            code="YAM-CFG-012",
+            origin="--output-dir",
+            cause=f"'{saved}' is not from {step}, and it would be replaced.",
+            hint="Use one folder for each step.",
+        )
     return folder
 
 
-def require_output_dir(output_dir: str | None) -> Path:
+def require_output_dir(output_dir: str | None, step: str) -> Path:
     if not output_dir:
         raise ConfigError(
             code="YAM-CFG-012",
@@ -240,14 +257,15 @@ def require_output_dir(output_dir: str | None) -> Path:
             cause="Missing --output-dir.",
             hint="Say where to write the results, or use --check to write nothing.",
         )
-    folder = check_output_dir(output_dir)
+    folder = check_output_dir(output_dir, step)
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
 
-def protect_inputs(inputs: Iterable[str], result: Path) -> None:
-    """Refuse to replace an input file with the result."""
-    if result.resolve() in {Path(file).resolve() for file in inputs}:
+def protect_inputs(inputs: Iterable[str], results: Iterable[Path]) -> None:
+    """Refuse to replace an input file with a result."""
+    files = {Path(file).resolve() for file in inputs}
+    for result in (path for path in results if path.resolve() in files):
         raise ConfigError(
             code="YAM-CFG-012",
             origin="--output-dir",

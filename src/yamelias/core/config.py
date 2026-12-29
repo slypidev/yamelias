@@ -499,6 +499,13 @@ class ClassificationConfig(BaseModel):
         return data
 
     @model_validator(mode="after")
+    def _validate_model_ids(self) -> ClassificationConfig:
+        bad = [name for name in self.models if re.search(r'[\\/:*?"<>|\x00-\x1f]', name)]
+        if bad:
+            raise ValueError(f"Model ID(s) {bad} name a file, so they cannot contain / \\ : * ? \" < > or |.")
+        return self
+
+    @model_validator(mode="after")
     def _validate_ensemble_member_references(self) -> ClassificationConfig:
         if not self.ensembles.enabled or not self.models:
             return self
@@ -529,6 +536,10 @@ class ClassificationConfig(BaseModel):
                     f"Unknown or incompatible model ID(s) in {origin}: {unknown}. "
                     f"Compatible model IDs: {sorted(valid_model_ids)}; slugs: {sorted(valid_slugs)}."
                 )
+            for model_id in valid_model_ids.intersection(members):
+                slugs = {slug for slug in valid_slugs if slug.endswith(f"_{model_id}".replace(" ", "_"))}
+                if slugs and slugs <= set(members):
+                    raise ValueError(f"{origin} names the same model twice: '{model_id}' and {sorted(slugs)}.")
         return self
 
     @model_validator(mode="after")

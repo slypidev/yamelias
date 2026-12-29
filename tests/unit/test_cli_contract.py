@@ -87,7 +87,7 @@ class StepCommandContract(ContractCase):
     def test_runs_without_a_pipeline_and_lists_its_files(self) -> None:
         for step, command, args, _ in self.each_step():
             with mock.patch("yamelias.cli.runner.run_pipeline", side_effect=AssertionError("YAML runner used")):
-                result = self.json(command, *args, "--output-dir", "out")
+                result = self.json(command, *args, "--output-dir", step)
             self.assertEqual((result["step"], result["status"]), (step, "ok"))
             self.assertGreater(len(result["files"]), 1)
             for file in result["files"].values():
@@ -97,10 +97,10 @@ class StepCommandContract(ContractCase):
         from yamelias.core.config import load_and_validate_config
 
         for step, command, args, _ in self.each_step():
-            first = self.json(command, *args, "--output-dir", "one")
+            first = self.json(command, *args, "--output-dir", f"{step}-1")
             settings = first["files"]["settings"]
             again = STEP_COMMANDS[step][3]
-            second = self.json(command, "--step-config", settings, *again, "--output-dir", "two")
+            second = self.json(command, "--step-config", settings, *again, "--output-dir", f"{step}-2")
             self.assertEqual({**first, "seconds": 0, "files": 0}, {**second, "seconds": 0, "files": 0})
             saved = [yaml.safe_load(Path(r["files"]["settings"]).read_text("utf-8")) for r in (first, second)]
             self.assertEqual(saved[0], saved[1])
@@ -144,6 +144,21 @@ class StepCommandContract(ContractCase):
             for extra in ((), ("--check",)):
                 error = self.json(command, *args, "--output-dir", "data.csv/out", *extra, code=1)["error"]
                 self.assertEqual((error["code"], error["origin"]), ("YAM-CFG-012", "--output-dir"))
+
+    def test_settings_of_another_step_are_never_replaced(self) -> None:
+        Path("out").mkdir()
+        for content in ("rag: {}\n", "storage: {}\nclassification: {}\npreprocessing: {}\ntopic_modeling: {}\n"):
+            for _, command, args, _ in self.each_step():
+                Path("out", "settings.yml").write_text(content, encoding="utf-8")
+                for extra in ((), ("--check",)):
+                    error = self.json(command, *args, "--output-dir", "out", *extra, code=1)["error"]
+                    self.assertEqual(error["origin"], "--output-dir")
+                self.assertEqual(Path("out", "settings.yml").read_text("utf-8"), content)
+
+    def test_a_folder_can_be_used_again_by_the_same_step(self) -> None:
+        for step, command, args, _ in self.each_step():
+            for _ in range(2):
+                self.json(command, *args, "--output-dir", step)
 
     def test_a_wrong_flag_is_also_a_json_error(self) -> None:
         for _, command, args, _ in self.each_step():
@@ -520,6 +535,7 @@ class ClassifyCommand(ContractCase):
         self.assertEqual([row["train"] for row in result["labels"]], [9, 9])
         self.assertEqual(sum(row["test"] for row in result["labels"]), 5)
         self.assertEqual(result["too_small"], {"satire": 1})
+        self.assertEqual(result["text_from"], ["content_text"])
         self.assertEqual([model["class"] for model in result["models"]], ["LogisticRegression", "ComplementNB"])
 
     def test_own_models_replace_the_starting_ones(self) -> None:
@@ -536,6 +552,19 @@ class ClassifyCommand(ContractCase):
             ("search.parameters.n_itr=2", "YAM-CFG-013", "n_itr"),
             ("search.parameters.scoring=f1_macor", "YAM-CFG-013", "f1_macor"),
             (model % ("LogisticRegresion", "clf__C"), "YAM-CFG-007", "LogisticRegression"),
+            ("search.parameters.n_iter=0", "YAM-CFG-013", "n_iter"),
+            ("search.parameters.refit=false", "YAM-CFG-013", "refit"),
+            ("search={method: grid, parameters: {scoring: [accuracy, f1_macro]}}", "YAM-CFG-013", "refit"),
+            ("search={method: halving_grid, parameters: {factor: 1}}", "YAM-CFG-013", "factor"),
+            ("search={method: optuna, parameters: {timeout: abc}}", "YAM-CFG-013", "abc"),
+            ("cv={method: group_kfold, parameters: {n_splits: abc}}", "YAM-DAT-005", "abc"),
+            ("models.x={name: X, class: LinearSVC, parameters: {clf__C: []}}", "YAM-CFG-013", "clf__C"),
+            ("models.a/b={name: X, class: LinearSVC}", "YAM-CFG-001", "a/b"),
+            ("models={'../../up': {name: X, class: LinearSVC}}", "YAM-CFG-001", "../../up"),
+            ("models=[]", "YAM-CFG-001", "models"),
+            ("vectorizers=0", "YAM-CFG-001", "vectorizers"),
+            ("runtime={random_state: 7}", "YAM-CFG-012", "runtime.random_state"),
+            ("ensembles={enabled: true, model_ids: [lr, TfidfVectorizer_lr]}", "YAM-CFG-001", "TfidfVectorizer_lr"),
             (model % ("LogisticRegression", "clf__c"), "YAM-CFG-013", "clf__C"),
             ("vectorizers={TfidfVectoriser: {}}", "YAM-CFG-009", "TfidfVectorizer"),
         ):
@@ -558,9 +587,38 @@ class ClassifyCommand(ContractCase):
         for extra in ((), ("--check",)):
             error = self.run_json("--output-dir", "run", *extra, code=1)["error"]
             self.assertIn("pipeline run", error["cause"])
+        Path("run", "manifest.json").rename("run/results.csv")  # the classification folder inside a run
+        self.assertIn("pipeline run", self.run_json("--output-dir", "run", code=1)["error"]["cause"])
         Path("data.csv").rename("results.csv")
-        error = self.json(classify_cli, "--input", "results.csv", *self.BASE, "--output-dir", ".", code=1)["error"]
-        self.assertIn("replace the input", error["cause"])
+        for name in ("results.csv", "manifest.json"):
+            pd.read_csv("results.csv").to_json("manifest.json", orient="records")
+            Path("settings.yml").write_text("classification: {}", encoding="utf-8")
+            error = self.json(classify_cli, "--input", name, *self.BASE, "--output-dir", ".", code=1)["error"]
+            self.assertIn("replace the input", error["cause"])
+
+    def test_several_metrics_can_be_compared(self) -> None:
+        search = "search={method: grid, parameters: {scoring: {f1: f1_macro, acc: accuracy}, refit: f1}}"
+        self.assertEqual(self.run_json("--set", search, *self.ONE_MODEL, "--output-dir", "out")["status"], "ok")
+
+    def test_cleaning_of_several_files_and_with_plugins(self) -> None:
+        dataset = {"file": "a.csv", "config": {"transforms": ["lowercase", "my_plugin"]}}
+        content = {"preprocessing": {"datasets": [dataset, {**dataset, "file": "b.csv"}]}, "plugins": {"enabled": ["my_plugin"]}}
+        Path("s.yml").write_text(yaml.safe_dump(content), encoding="utf-8")
+        args = (*self.ONE_MODEL, "--cleaned-with", "s.yml", "--output-dir", "out")
+        manifest = json.loads(Path(self.run_json(*args)["files"]["manifest"]).read_text("utf-8"))
+        self.assertEqual(manifest["model_metadata"]["preprocessor_plugins"], ["my_plugin"])
+        self.assertEqual(manifest["config"]["plugins"]["enabled"], ["my_plugin"])
+        content["preprocessing"]["datasets"][1] = {"file": "b.csv", "config": {"lowercase": False}}
+        Path("s.yml").write_text(yaml.safe_dump(content), encoding="utf-8")
+        self.assertIn("different ways", self.run_json(*args, "--check", code=1)["error"]["cause"])
+
+    def test_the_report_shows_the_same_table_as_the_results_file(self) -> None:
+        files = self.run_json(*self.ONE_MODEL, "--output-dir", "out")["files"]
+        columns = list(pd.read_csv(files["results"]).columns)
+        report = Path(files["report"]).read_text("utf-8")
+        saved = json.loads(Path(files["report"]).with_suffix(".json").read_text("utf-8"))
+        self.assertIn(json.dumps(columns), json.dumps(saved))
+        self.assertIn("Confusion Matrix \u2014 CountVectorizer_nb", report)
 
     def test_describe_shows_what_is_used_when_not_set(self) -> None:
         result = self.json(classify_cli, "--describe")

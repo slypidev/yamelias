@@ -156,9 +156,7 @@ def _add_confusion_matrices(report: ReportEngine, result: Any) -> None:
         description="Use the dropdown inside the chart to inspect any evaluated vectorizer × model pipeline or ensemble.",
     )
     chart = build_interactive_confusion_matrix_chart(matrices, result.label_classes)
-    report.add_plotly(
-        label, title, chart, height=440 if len(matrices) > 1 else 390, title="Per-Model Confusion Matrix"
-    )
+    report.add_plotly(label, title, chart, height=440 if len(matrices) > 1 else 390)
 
 
 def _add_failures(report: ReportEngine, failures: pd.DataFrame) -> None:

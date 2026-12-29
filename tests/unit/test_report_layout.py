@@ -21,7 +21,7 @@ from yamelias.report.engine import ReportEngine, merge_reports
 
 DETECTOR = Path(__file__).resolve().parents[1] / "layout" / "overlaps.js"
 PLOTLY = Path(plotly.__file__).parent / "package_data" / "plotly.min.js"
-WIDTHS = (390, 800, 1320)  # phone, tablet or half a screen, desktop
+WIDTHS = (390, 1000, 1320)  # phone, the narrowest screens with the index at the side, desktop
 BROWSERS = (
     "google-chrome",
     "chromium",
@@ -46,7 +46,7 @@ async function measure(name, html, width) {
   doc.querySelectorAll(".hidden").forEach(el => el.classList.remove("hidden"));
   if (frame.contentWindow.Plotly) doc.querySelectorAll(".yamelias-plotly").forEach(el => frame.contentWindow.Plotly.Plots.resize(el));
   await wait(150);
-  const charts = doc.querySelectorAll(".yamelias-plotly .main-svg").length > 0;
+  const charts = [...doc.querySelectorAll(".yamelias-plotly")].every(el => el.querySelector(".main-svg"));
   found[`${name} at ${width}px`] = { charts, problems: findOverlaps(doc) };
   frame.remove();
 }
@@ -115,6 +115,7 @@ def sample_charts() -> dict[str, list]:
         for vectorizer in vectorizers
         for i, model in enumerate(models)
     )
+    corners = results.assign(test_f1_macro=[0.999, 0.05] * 6, fit_seconds=[0.1, 0.1, 9.0, 9.0] * 3)
     slugs = [f"{row.vectorizer}_{row.model_id}" for row in results.itertuples()]
     labels = ["real", "fake", "satire", "misleading but partly true"]
     failures = pd.DataFrame(
@@ -189,7 +190,7 @@ def sample_charts() -> dict[str, list]:
             c.build_interactive_confusion_matrix_chart(dict.fromkeys(slugs, matrix), labels)
         ],
         "build_confusion_matrix_chart": [c.build_confusion_matrix_chart(matrix, labels, model_slug=slugs[-1])],
-        "build_efficiency_scatter_chart": [c.build_efficiency_scatter_chart(results)],
+        "build_efficiency_scatter_chart": [c.build_efficiency_scatter_chart(frame) for frame in (results, corners)],
         "build_fails_per_model_chart": [c.build_fails_per_model_chart(failures)],
         "build_failures_per_text_dist_chart": [c.build_failures_per_text_dist_chart(failures)],
         "build_run_comparison_chart": [c.build_run_comparison_chart(comparison, **runs)],
@@ -223,7 +224,8 @@ class ReportLayout(unittest.TestCase):
         report.add_section("A label", "Charts")
         for figure in figures:
             self.assertIsNotNone(figure, name)
-            report.add_plotly("A label", "Charts", figure, title="Caption")
+            report.add_plotly("A label", "Charts", figure)
+        report.add_section("A label", "Another section")
         return report.render()[0].read_text(encoding="utf-8")
 
     def test_the_detector_sees_what_a_reader_would(self) -> None:
@@ -231,6 +233,9 @@ class ReportLayout(unittest.TestCase):
             return f"<!DOCTYPE html><style>body{{margin:0;font:16px Arial}}p{{margin:0}}</style>{body}"
 
         svg = '<svg width="300" height="200" style="font:16px Arial">{}</svg>'
+        clip = '<clipPath id="c"><rect width="30" height="200"/></clipPath>'
+        note = '<text class="annotation-text" x="9" y="50">Best</text>'
+        shorten = "overflow:hidden;white-space:nowrap;text-overflow:ellipsis"
         slanted = "".join(f'<text transform="translate({x},20) rotate(60)">a long label</text>' for x in (40, 70, 100))
         found = inspect_pages(
             self.browser,
@@ -241,15 +246,20 @@ class ReportLayout(unittest.TestCase):
                 "text on text": page('<p>one</p><p style="margin-top:-12px">two</p>'),
                 "chart text": page(svg.format('<text x="9" y="50">title</text><text x="20" y="54">legend</text>')),
                 "cut off": page(svg.format('<text x="280" y="50">too long</text>')),
+                "cut off by a box": page('<p style="width:40px;overflow:hidden;white-space:nowrap">too long to read</p>'),
+                "cut off by a clip": page(svg.format(clip + '<g clip-path="url(#c)"><text x="9" y="50">too long</text></g>')),
+                "point on text": page(svg.format(note + '<g class="scatterlayer"><path class="point" d="M20,40h12v12h-12z"/></g>')),
+                "shortened": page(f'<p style="width:40px;{shorten}">too long to read</p>'),
                 "too wide": page('<div style="width:2000px">x</div>'),
             },
         )
         problems = {name.rpartition(" at ")[0]: " ".join(result["problems"]) for name, result in found.items()}
-        for name in ("clean", "slanted labels", "scrolled away"):
+        for name in ("clean", "slanted labels", "scrolled away", "shortened"):
             self.assertEqual(problems[name], "", name)
-        for name in ("text on text", "chart text"):
+        for name in ("text on text", "chart text", "point on text"):
             self.assertIn("overlap", problems[name], name)
-        self.assertIn("cut off", problems["cut off"])
+        for name in ("cut off", "cut off by a box", "cut off by a clip"):
+            self.assertIn("cut off", problems[name], name)
         self.assertIn("wider", problems["too wide"])
 
     def test_nothing_overlaps_in_any_chart(self) -> None:

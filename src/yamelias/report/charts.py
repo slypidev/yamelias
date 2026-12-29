@@ -544,8 +544,9 @@ def build_efficiency_scatter_chart(results_df: pd.DataFrame) -> go.Figure | None
 
     y_span = max(ys) - min(ys)
     y_pad = max(0.04, y_span * 0.25) if y_span > 0 else 0.06
-    y_min = max(0.0, min(ys) - y_pad)
-    y_max = min(1.06, max(ys) + y_pad)
+    room = min(y_pad, y_span * 0.17)  # for the notes in the corners
+    y_min = min(max(0.0, min(ys) - y_pad), min(ys) - room)
+    y_max = max(min(1.06, max(ys) + y_pad), max(ys) + room)
 
     fig = go.Figure()
     for idx, (_, row) in enumerate(df.iterrows()):

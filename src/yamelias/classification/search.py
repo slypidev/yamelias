@@ -41,7 +41,7 @@ class OptunaSearchRunner:
         param_grid: dict[str, list[Any]],
         *,
         cv: Any,
-        scoring: str = "f1_macro",
+        scoring: str | None = "f1_macro",
         n_trials: int = 10,
         pruner: str = "median",
         random_state: int = 42,
@@ -51,11 +51,11 @@ class OptunaSearchRunner:
         self.estimator = estimator
         self.param_grid = copy.deepcopy(param_grid)
         self.cv = cv
-        self.scoring = scoring
+        self.scoring = scoring or "f1_macro"
         self.n_trials = max(1, int(n_trials))
         self.pruner = pruner
         self.random_state = random_state
-        self.timeout = timeout
+        self.timeout = None if timeout is None else float(timeout)
         self._optuna_module = optuna_module
 
         self.best_estimator_: BaseEstimator | None = None
@@ -174,7 +174,8 @@ def build_halving_searcher(
 
     kwargs = copy.deepcopy(search_kwargs)
     kwargs.setdefault("random_state", random_state)
-    kwargs.setdefault("factor", 2)
+    if float(kwargs.setdefault("factor", 2)) <= 1:
+        raise ValueError("The 'factor' of a halving search must be greater than 1.")
 
     if method == "halving_grid":
         kwargs.pop("n_iter", None)

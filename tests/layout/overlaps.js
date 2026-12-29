@@ -8,18 +8,28 @@ function findOverlaps(doc) {
   const corners = (x, y, w, h) => [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
 
   // SVG text can be rotated: use its real corners, not the upright box around it.
-  function svgCorners(el) {
+  function svgCorners(el, frame = el) {
     const box = el.getBBox();
-    const m = el.getScreenCTM();
+    const m = frame.getScreenCTM();
     return corners(box.x, box.y, box.width, box.height).map(([x, y]) => [m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f]);
   }
 
-  // What scrolls out of a box is not visible, so it cannot cover anything.
-  function visiblePart(rect, el) {
+  const bounds = shape => {
+    const [xs, ys] = [0, 1].map(i => shape.map(c => c[i]));
+    return { left: Math.min(...xs), right: Math.max(...xs), top: Math.min(...ys), bottom: Math.max(...ys) };
+  };
+
+  // What scrolls out of a box is not visible, so it cannot cover anything. What no scrolling can show is cut off.
+  function visiblePart(rect, el, name) {
     let { left, top, right, bottom } = rect;
     for (let p = el; p && p !== doc.body; p = p.parentElement) {
       if (view.getComputedStyle(p).overflow === "visible") continue;
       const r = p.getBoundingClientRect();
+      const style = view.getComputedStyle(p);
+      const hides = (overflow, from, to) => ["hidden", "clip"].includes(overflow) && Math.max(...from) > Math.max(...to) + TOUCH;
+      if (name && style.textOverflow !== "ellipsis" && (hides(style.overflowX, [right], [r.right]) || hides(style.overflowY, [bottom], [r.bottom]))) {
+        problems.add(`cut off: "${name.slice(0, 60)}"`);
+      }
       left = Math.max(left, r.left); right = Math.min(right, r.right);
       top = Math.max(top, r.top); bottom = Math.min(bottom, r.bottom);
     }
@@ -60,7 +70,7 @@ function findOverlaps(doc) {
     const range = doc.createRange();
     range.selectNodeContents(node);
     for (const rect of range.getClientRects()) {
-      const shape = visiblePart(rect, el);
+      const shape = visiblePart(rect, el, node.data.trim());
       if (shape) boxes.push({ el, shape, name: node.data.trim() });
     }
   }
@@ -69,7 +79,10 @@ function findOverlaps(doc) {
     const shape = svgCorners(el);
     const name = el.textContent.trim();
     boxes.push({ el, shape, name });
-    const svg = el.ownerSVGElement.getBoundingClientRect();
+    const clip = el.closest("[clip-path]");
+    const id = clip?.getAttribute("clip-path").match(/#([^"')]+)/)?.[1];
+    const opening = id && doc.getElementById(id)?.querySelector("rect");
+    const svg = opening ? bounds(svgCorners(opening, clip)) : el.ownerSVGElement.getBoundingClientRect();
     if (shape.some(([x, y]) => x < svg.left - TOUCH || x > svg.right + TOUCH || y < svg.top - TOUCH || y > svg.bottom + TOUCH)) {
       problems.add(`cut off: "${name}"`);
     }
@@ -77,6 +90,13 @@ function findOverlaps(doc) {
   for (const el of doc.querySelectorAll(CONTROLS)) {
     const shape = shown(el) && visiblePart(el.getBoundingClientRect(), el.parentElement);
     if (shape) boxes.push({ el, shape, name: el.textContent.trim() || `<${el.tagName.toLowerCase()} ${el.className.baseVal ?? el.className}>` });
+  }
+
+  // A point may touch a line or another point, but not the notes written on the chart.
+  for (const el of doc.querySelectorAll(".scatterlayer .point")) {
+    const { left, top, width, height } = el.getBoundingClientRect();
+    const note = boxes.find(box => box.el.closest(".annotation-text") && depth(box.shape, corners(left, top, width, height)) > TOUCH);
+    if (note) problems.add(`overlap: "${note.name}" and a point`);
   }
 
   for (let i = 0; i < boxes.length; i++) {

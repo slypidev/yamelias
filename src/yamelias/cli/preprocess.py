@@ -57,8 +57,8 @@ def preprocess_cli(
             return {"options": list_options()}
         settings = build_settings(inputs, step_config, options)
         if output_dir:
-            corpus = check_output_dir(output_dir) / f"corpus.{file_format}"
-            protect_inputs([entry.file for entry in settings.datasets], corpus)
+            corpus = check_output_dir(output_dir, STEP) / f"corpus.{file_format}"
+            protect_inputs([entry.file for entry in settings.datasets], [corpus])
         return check_inputs(settings) if check else preprocess(settings, output_dir, file_format)
 
     run_step(STEP, as_json, work)
@@ -125,7 +125,7 @@ def preprocess(settings: PreprocessingConfig, output_dir: str | None, file_forma
     from yamelias.core.storage import StorageAdapter, filter_canonical_columns
     from yamelias.preprocessing.pipeline import run_preprocessing
 
-    folder = require_output_dir(output_dir)
+    folder = require_output_dir(output_dir, STEP)
     corpus, profiles = run_preprocessing(settings)
     corpus_path = folder / f"corpus.{file_format}"
     if file_format == "csv":

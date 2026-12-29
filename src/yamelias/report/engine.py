@@ -247,7 +247,7 @@ class ReportEngine:
 
 def _reserve_room_for_labels(layout: dict[str, Any]) -> None:
     """Grow the margins to fit the labels, and keep those of both axes apart where they meet."""
-    for name in [key for key in layout if key.startswith(("xaxis", "yaxis"))] or ["xaxis", "yaxis"]:
+    for name in {"xaxis", "yaxis", *(key for key in layout if key.startswith(("xaxis", "yaxis")))}:
         axis = layout.setdefault(name, {})
         if axis.get("visible", True):
             axis.update(automargin=True, ticks="outside", ticklen=8, tickcolor="rgba(0,0,0,0)")

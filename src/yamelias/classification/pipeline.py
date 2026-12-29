@@ -64,6 +64,7 @@ from yamelias.core.config import (
     CVConfig,
     ModelSpecConfig,
     RuntimeConfig,
+    SearchConfig,
     VectorizerSpecConfig,
 )
 from yamelias.core.errors import ConfigError, DataError, StepExecutionError
@@ -355,8 +356,8 @@ def plan_classification(
         )
     for spec in specs:
         _check_param_names(spec)
-    groups = _cv_groups(split, config.cv)
     try:
+        groups = _cv_groups(split, config.cv)
         cv_splitter = build_cv_splitter(config.cv, random_state=runtime.random_state)
         next(iter(cv_splitter.split(split.x_train, split.y_train, groups)))
     except (TypeError, ValueError) as exc:
@@ -368,8 +369,10 @@ def plan_classification(
         ) from exc
     try:
         for spec in specs:
-            _build_searcher(spec, config, runtime, cv_splitter)
-        get_scorer(config.search.parameters.get("scoring", "f1_macro"))
+            searcher = _build_searcher(spec, config, runtime, cv_splitter)
+            if isinstance(searcher, BaseEstimator):
+                searcher._validate_params()
+        _check_scoring(config.search)
     except (TypeError, ValueError) as exc:
         raise ConfigError(
             code="YAM-CFG-013", origin="classification.search.parameters", cause=str(exc).splitlines()[0]
@@ -408,7 +411,24 @@ def _split_corpus(df: pd.DataFrame, config: ClassificationConfig, random_state: 
     )
 
 
+def _check_scoring(search: SearchConfig) -> None:
+    """Raise ``ValueError`` when a metric does not exist, or no metric chooses the best model."""
+    scoring, refit = search.parameters.get("scoring"), search.parameters.get("refit", True)
+    several = isinstance(scoring, (dict, list)) and search.method != "optuna"
+    for metric in (scoring.values() if isinstance(scoring, dict) else scoring) if several else [scoring]:
+        get_scorer(metric)
+    if (several and refit not in scoring) or not refit:
+        raise ValueError("'refit' must name the metric that chooses the best model.")
+
+
 def _check_param_names(spec: PipelineSpec) -> None:
+    empty = sorted(name for name, values in spec.param_grid.items() if not values)
+    if empty:
+        raise ConfigError(
+            code="YAM-CFG-013",
+            origin=f"{spec.vectorizer_name} + {spec.model_id}",
+            cause=f"No values to try for: {', '.join(empty)}.",
+        )
     valid = spec.pipeline.get_params()
     unknown = sorted(set(spec.param_grid) - set(valid))
     if unknown:
@@ -477,7 +497,7 @@ def _build_searcher(
             estimator=spec.pipeline,
             param_grid=spec.param_grid,
             cv=cv_splitter,
-            scoring=str(optuna_kwargs.get("scoring", "f1_macro")),
+            scoring=optuna_kwargs.get("scoring"),
             n_trials=int(optuna_kwargs.get("n_trials", optuna_kwargs.get("n_iter", 10))),
             pruner=str(optuna_kwargs.get("pruner", "median")),
             random_state=int(optuna_kwargs.get("random_state", runtime.random_state)),

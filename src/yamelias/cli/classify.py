@@ -22,6 +22,7 @@ from yamelias.cli.step_command import (
 from yamelias.core.config import (
     ClassificationConfig,
     PipelineConfig,
+    PluginsConfig,
     PreprocessingConfig,
     RuntimeConfig,
 )
@@ -85,14 +86,14 @@ def classify_cli(
             return {"options": SETTINGS.describe(), "used_when_not_set": STARTER}
         settings, runtime = SETTINGS.build(step_config, options, starter=STARTER)
         file = require_input(input_file)
-        cleaning = _read_cleaning(cleaned_with) if cleaned_with else {}
+        cleaning, plugins = _read_cleaning(cleaned_with) if cleaned_with else ({}, PluginsConfig())
         if output_dir:
-            folder = check_output_dir(output_dir)
-            protect_inputs([file], folder / RESULT_FILE)
+            folder = check_output_dir(output_dir, STEP)
+            protect_inputs([file], [folder / RESULT_FILE, folder / MANIFEST_FILE])
             _protect_run(folder)
         if check:
             return check_input(file, settings, runtime)
-        return classify(file, settings, runtime, output_dir, cleaning)
+        return classify(file, settings, runtime, output_dir, cleaning, plugins)
 
     run_step(STEP, as_json, work)
 
@@ -110,6 +111,7 @@ def check_input(input_file: str, settings: ClassificationConfig, runtime: Runtim
             {"label": str(name), "train": train[i], "test": test[i]} for i, name in enumerate(names)
         ],
         "too_small": plan.split.dropped_classes,
+        "text_from": [name for name in (settings.title_column, settings.content_column) if name in data],
         "rows_without_label": int(data[settings.label_column].isna().sum()),
         "models": [{"model": spec.slug, "class": settings.models[spec.model_id].class_name} for spec in plan.specs],
     }
@@ -121,25 +123,26 @@ def classify(
     runtime: RuntimeConfig,
     output_dir: str | None,
     cleaning: dict[str, Any],
+    plugins: PluginsConfig,
 ) -> dict[str, Any]:
     from yamelias.classification.pipeline import run_classification
     from yamelias.core.io import read_input_file
     from yamelias.core.manifest import sha256_file, write_manifest
     from yamelias.report.classification import render_classification_report
 
-    folder = require_output_dir(output_dir)
+    folder = require_output_dir(output_dir, STEP)
     result = run_classification(read_input_file(input_file), settings, runtime, output_dir=folder)
     models = result.saved_models()
     manifest = write_manifest(  # yamelias predict needs it: it holds the labels and the SHA-256 of each model
         folder,
-        config=PipelineConfig(classification=settings, runtime=runtime),
+        config=PipelineConfig(classification=settings, runtime=runtime, plugins=plugins),
         input_hash=sha256_file(input_file),
         artifacts={name: info["sha256"] for name, info in models.items()},
         model_metadata={"label_classes": result.label_classes, **cleaning},
     )
     scores = ["cv_best_score", "test_f1_macro", "test_accuracy"]
     rows = result.results_df
-    rows["model"] = (rows["vectorizer"] + "_" + rows["model_id"]).str.replace(" ", "_")
+    rows = rows.assign(model=(rows["vectorizer"] + "_" + rows["model_id"]).str.replace(" ", "_"))
     ensembles = result.ensemble_result.results_df if result.ensemble_result else None
     return {
         "best_model": result.best_model_slug,
@@ -157,24 +160,26 @@ def classify(
     }
 
 
-def _read_cleaning(path: str) -> dict[str, Any]:
+def _read_cleaning(path: str) -> tuple[dict[str, Any], PluginsConfig]:
     from yamelias.preprocessing.registry import cleaning_metadata
 
     cleaned = validate_settings(PreprocessingConfig, read_section(path, "preprocessing"), origin="preprocessing")
-    if len(cleaned.datasets) != 1:
+    plugins = validate_settings(PluginsConfig, read_section(path, "plugins", required=False), origin="plugins")
+    first, *others = [cleaning_metadata(dataset) for dataset in cleaned.datasets] or [None]
+    if first is None or any(other != first for other in others):
         raise ConfigError(
             code="YAM-CFG-012",
             origin="--cleaned-with",
-            cause=f"The file must describe how one dataset was cleaned; it has {len(cleaned.datasets)}.",
+            cause="Its datasets were cleaned in different ways." if first else "It lists no datasets.",
             hint="Use the settings.yml that yamelias-preprocess saved next to the corpus.",
         )
-    return cleaning_metadata(cleaned.datasets[0])
+    return first, plugins
 
 
 def _protect_run(folder: Path) -> None:
-    """Refuse to replace the manifest of a pipeline run: its models could not be verified any more."""
-    manifest, settings = folder / MANIFEST_FILE, folder / SETTINGS_FILE
-    if manifest.exists() and not settings.exists():
+    """Refuse to write among the models of a pipeline run: they could not be verified any more."""
+    found = any((folder / name).exists() for name in (MANIFEST_FILE, RESULT_FILE)) or any(folder.glob("*.joblib"))
+    if found and not (folder / SETTINGS_FILE).exists():
         raise ConfigError(
             code="YAM-CFG-012",
             origin="--output-dir",
