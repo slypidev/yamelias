@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Collection, Sequence
 from difflib import get_close_matches
 from typing import Any, Literal, get_args, get_origin
 
 from pydantic import BaseModel, ValidationError
+from pydantic_core import to_jsonable_python
 
 from yamelias.core.errors import ConfigError
 
@@ -41,23 +43,29 @@ def _type_name(annotation: Any) -> str:
         return " | ".join(map(str, get_args(annotation)))
     if isinstance(annotation, type) and not get_args(annotation):
         return annotation.__name__
-    return str(annotation).replace("typing.", "")
+    return re.sub(r"\b(?:typing|yamelias(?:\.\w+)*)\.(?=\w)", "", str(annotation))
 
 
 def describe_options(
     settings: type[BaseModel], *, skip: Collection[str] = (), prefix: str = ""
 ) -> list[dict[str, Any]]:
-    """List every option with its full name, type and default value."""
+    """List every option with its full name, type and default value.
+
+    ``models.<name>.class`` belongs to a group with a free name, and ``queries[].question`` to a list.
+    """
     options: list[dict[str, Any]] = []
     for name, field in settings.model_fields.items():
         path = f"{prefix}{field.alias or name}"
         if name in skip:
             continue
-        if isinstance(field.annotation, type) and issubclass(field.annotation, BaseModel):
-            options += describe_options(field.annotation, prefix=f"{path}.")
-        else:
+        nested = nested_settings(field.annotation)
+        if nested is not field.annotation:
             default = "(required)" if field.is_required() else field.get_default(call_default_factory=True)
+            default = to_jsonable_python(default, by_alias=True)
             options.append({"option": path, "type": _type_name(field.annotation), "default": default})
+        if nested:
+            inside = {dict: ".<name>", list: "[]"}.get(get_origin(field.annotation), "")
+            options += describe_options(nested, prefix=f"{path}{inside}.")
     return options
 
 

@@ -163,6 +163,36 @@ class PreprocessCommand(ContractCase):
         )
         self.assertEqual(result["sources"], {"new": 6})
 
+    def test_default_cleaning_and_a_repeated_csv_run(self) -> None:
+        rows = [
+            "News,The hospital said that they counted the vaccine records of forty patients today,real",
+            "Noticias,El hospital dijo que hoy han contado los registros de vacunas de cuarenta pacientes,fake",
+        ]
+        Path("mixed.csv").write_text("\n".join(["title,content_text,label", *rows]), encoding="utf-8")
+        _resolve_default_stopwords.cache_clear()
+        self.addCleanup(_resolve_default_stopwords.cache_clear)
+        words = frozenset({"the", "that", "they", "of"})
+        with mock.patch("yamelias.preprocessing.transforms.get_base_english_stopwords", return_value=words):
+            first = self.run_json("--input", "mixed.csv", "--format", "csv", "--output-dir", "one")
+            second = self.run_json(
+                "--step-config", first["files"]["settings"], "--format", "csv", "--output-dir", "two"
+            )
+        texts = [Path(result["files"]["corpus"]).read_text("utf-8") for result in (first, second)]
+        self.assertEqual(texts[0], texts[1])
+        self.assertEqual(first["labels"], {"real": 1})
+        self.assertIn("hospital said counted vaccine records forty patients today", texts[0])
+
+    def test_settings_without_a_file_apply_to_the_input(self) -> None:
+        text = "preprocessing: {datasets: [{config: {lowercase: false, filter_english: false, remove_stopwords: false}}]}"
+        Path("options.yml").write_text(text, encoding="utf-8")
+        result = self.run_json("--step-config", "options.yml", "--input", "data.csv", "--output-dir", "out")
+        self.assertIn("NOW", pd.read_parquet(result["files"]["corpus"])["content"][0])
+        for content in ("datasets: null", "datasets: 3", "datasets: [3]"):
+            with self.subTest(content=content):
+                Path("options.yml").write_text(f"preprocessing: {{{content}}}", encoding="utf-8")
+                error = self.run_json("--step-config", "options.yml", "--input", "data.csv", "--check", code=1)
+                self.assertEqual(error["error"]["code"], "YAM-CFG-001")
+
     def test_check_reports_missing_columns_even_without_preparation(self) -> None:
         for extra in ((), ("--set", "config.prepare_dataset=false")):
             error = self.run_json(

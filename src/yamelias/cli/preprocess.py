@@ -84,6 +84,10 @@ def build_settings(
     inputs: tuple[str, ...], step_config: str | None, options: tuple[str, ...]
 ) -> PreprocessingConfig:
     section = read_section(step_config, STEP) if step_config else {}
+    if inputs and isinstance(section.get("datasets"), list):
+        for dataset in section["datasets"]:
+            if isinstance(dataset, dict):
+                dataset["file"] = inputs[0]  # replaced below, so the settings may leave it out
     validate_settings(PreprocessingConfig, section, origin=STEP)
     datasets = section.get("datasets") or []
     if inputs:

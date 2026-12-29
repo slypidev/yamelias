@@ -1,5 +1,6 @@
 """A misspelled option must stop the run with a clear error, never be ignored."""
 
+import json
 import tempfile
 import typing
 import unittest
@@ -10,8 +11,9 @@ import yaml
 from pydantic import BaseModel
 
 from yamelias.core import config as config_module
-from yamelias.core.config import load_and_validate_config
+from yamelias.core.config import PipelineConfig, load_and_validate_config
 from yamelias.core.errors import ConfigError
+from yamelias.core.options import describe_options
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -62,6 +64,21 @@ class StrictOptions(unittest.TestCase):
 
     def test_sections_starting_with_x_may_hold_shared_values(self) -> None:
         self.assertEqual(load({"x-common": {"anything": 1}}).runtime.random_state, 42)
+
+    def test_options_inside_lists_and_named_groups_are_described(self) -> None:
+        def describe(section: str) -> dict[str, dict]:
+            options = describe_options(PipelineConfig.model_fields[section].annotation)
+            json.dumps(options)  # --json must be able to print them
+            return {item["option"]: item for item in options}
+
+        for section in ("preprocessing", "topic_modeling", "classification", "llm", "rag"):
+            for item in describe(section).values():
+                self.assertNotIn("yamelias.", item["type"])
+        classification = describe("classification")
+        self.assertEqual(classification["models"]["type"], "dict[str, ModelSpecConfig]")
+        self.assertEqual(classification["models.<name>.class"]["default"], "(required)")
+        self.assertIn("evaluation.queries[].question", describe("rag"))
+        self.assertIn("prompt_benchmark.prompts[]", " ".join(describe("llm")))
 
     def test_the_example_pipeline_only_uses_known_options(self) -> None:
         text = (ROOT / "pipeline_example.yml").read_text(encoding="utf-8")
