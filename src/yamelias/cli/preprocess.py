@@ -133,7 +133,7 @@ def protect_inputs(settings: PreprocessingConfig, corpus_path: Path) -> None:
 
 
 def check_inputs(settings: PreprocessingConfig) -> dict[str, Any]:
-    from yamelias.preprocessing.io import read_input_file
+    from yamelias.core.io import read_input_file
     from yamelias.preprocessing.pipeline import check_cleaning, select_rows
 
     for entry in settings.datasets:

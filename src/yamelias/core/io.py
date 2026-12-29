@@ -18,7 +18,7 @@ def read_input_file(data_path: str | Path) -> pd.DataFrame:
             code="YAM-DAT-001",
             origin=str(path),
             cause=f"Input dataset file not found: {path}",
-            hint="Verify the file path in preprocessing.datasets[].file.",
+            hint="Check the file path.",
         )
 
     try:

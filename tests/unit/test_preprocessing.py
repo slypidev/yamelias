@@ -12,8 +12,8 @@ from yamelias.core.config import (
     PreprocessingConfig,
 )
 from yamelias.core.errors import ConfigError, DataError, PluginError
+from yamelias.core.io import read_input_file
 from yamelias.core.plugins import PluginRegistry, PluginSpec
-from yamelias.preprocessing.io import read_input_file
 from yamelias.preprocessing.pipeline import (
     preprocess_dataset,
     profile_dataset,

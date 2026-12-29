@@ -1,6 +1,6 @@
 """Modular, leak-free text preprocessing pipeline and transforms."""
 
-from yamelias.preprocessing.io import read_input_file
+from yamelias.core.io import read_input_file
 from yamelias.preprocessing.pipeline import preprocess_dataset, profile_dataset, run_preprocessing
 from yamelias.preprocessing.transforms import clean_text_pipeline, normalized_text_hash
 

@@ -28,7 +28,7 @@ def _execute_topic_stage(
     *,
     use_spacy_topic: bool,
 ) -> dict[str, Any]:
-    from yamelias.report.charts import build_topic_trials_chart
+    from yamelias.report.topic import render_topic_report
     from yamelias.topic.pipeline import run_topic_modeling
 
     topic_dir = run_dir / "topic_modeling"
@@ -40,64 +40,7 @@ def _execute_topic_stage(
         use_spacy=use_spacy_topic,
         render_pyldavis=True,
     )
-    rep = ReportEngine(title="Topic Modeling Report", output_dir=topic_dir)
-    if not topic_summaries:
-        rep.add_label("Diagnostics", hide_label_badge=True)
-        rep.add_section("Diagnostics", "Topic Modeling Status")
-        rep.add_text(
-            "Diagnostics",
-            "Topic Modeling Status",
-            "No documents were available for topic modeling after preprocessing/balancing.",
-        )
-    for item in topic_summaries:
-        rep.add_label(item.label, hide_label_badge=False)
-        engine_label = item.engine.upper()
-        if item.skipped_reason:
-            rep.add_section(item.label, f"{engine_label} Skipped (Diagnostic)")
-            rep.add_text(item.label, f"{engine_label} Skipped (Diagnostic)", item.skipped_reason)
-            continue
-        section_title = f"Best {engine_label} Summary"
-        rep.add_section(item.label, section_title)
-        if item.warning_note:
-            rep.add_text(item.label, section_title, f"Warning: {item.warning_note}")
-        if item.engine == "nmf" and item.reconstruction_error is not None:
-            rep.add_text(
-                item.label,
-                section_title,
-                f"Best K={item.best_num_topics} | Coherence={item.best_coherence:.4f} | "
-                f"Reconstruction Error={item.reconstruction_error:.4f}",
-            )
-            rep.add_table(
-                item.label,
-                section_title,
-                columns=["topic_id", "top_terms"],
-                rows=[{"topic_id": tid, "top_terms": terms} for tid, terms in item.top_terms],
-            )
-        else:
-            rep.add_text(
-                item.label,
-                section_title,
-                f"Best K={item.best_num_topics} | Coherence={item.best_coherence:.4f} | "
-                f"Log-Perplexity={item.best_log_perplexity:.4f} (Perplexity={item.best_perplexity:.2f})",
-            )
-        if item.trials:
-            rep.add_plotly(
-                item.label,
-                section_title,
-                build_topic_trials_chart(item.trials, label=item.label, engine=item.engine),
-                height=360,
-                title=f"Topic sweep - {item.label}",
-            )
-        if item.pyldavis_html:
-            rep.add_html(
-                item.label,
-                section_title,
-                item.pyldavis_html,
-                use_iframe=True,
-                title=f"pyLDAvis - {item.label}",
-            )
-    html_p, _ = rep.render()
-    return {"report": str(html_p)}
+    return {"report": str(render_topic_report(topic_summaries, topic_dir))}
 
 
 def _execute_classification_stage(

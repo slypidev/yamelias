@@ -12,7 +12,7 @@ import pandas as pd
 
 from yamelias.core.config import DatasetEntryConfig, PreprocessingConfig
 from yamelias.core.errors import DataError
-from yamelias.preprocessing.io import read_input_file
+from yamelias.core.io import read_input_file
 from yamelias.preprocessing.language import detect_language_code
 from yamelias.preprocessing.transforms import (
     clean_text_pipeline,

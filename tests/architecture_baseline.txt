@@ -1,6 +1,5 @@
 # Known exceptions to the architecture rules (AGENTS.md, rules 1, 5 and 6). This list only shrinks.
 
-import classification/predict.py -> yamelias.preprocessing.io
 import classification/predict.py -> yamelias.preprocessing.registry
 import classification/predict.py -> yamelias.preprocessing.transforms
 import cli/steps.py -> yamelias.cli.runner

@@ -24,8 +24,8 @@ from pydantic import ValidationError
 
 from yamelias.core.config import DatasetCleaningConfig, PluginsConfig
 from yamelias.core.errors import ConfigError, DataError, PluginError, StepExecutionError
+from yamelias.core.io import read_input_file
 from yamelias.core.plugins import PluginRegistry
-from yamelias.preprocessing.io import read_input_file
 from yamelias.preprocessing.registry import list_builtin_transforms
 from yamelias.preprocessing.transforms import clean_text_pipeline
 
