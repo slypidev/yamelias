@@ -48,6 +48,7 @@ preprocessing = [
 topic = [
     "gensim>=4.4",
     "pyLDAvis>=3.4",
+    "scikit-learn>=1.6,<1.10", # pyLDAvis 3.4 cannot draw the topic chart with 1.10
     "spacy>=3.8",
     "spacymoji>=3.1",
 ]

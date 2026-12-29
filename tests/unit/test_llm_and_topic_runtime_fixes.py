@@ -56,6 +56,24 @@ class TestTopicChartUsesOneProcess(unittest.TestCase):
         self.assertEqual(summaries[0].pyldavis_html, "<div>topics</div>")
 
 
+class TestTopicChartIsReallyBuilt(unittest.TestCase):
+    def test_the_installed_libraries_can_draw_it(self):
+        # Without this test, a library update that breaks the chart only leaves a warning in the report.
+        words = ["vaccine", "trial", "hospital", "market", "bank", "profit", "match", "goal", "coach"]
+        docs = pd.DataFrame(
+            [
+                {"content": " ".join(words[(i + j) % 9] for j in range(4)), "label": "real"}
+                for i in range(18)
+            ]
+        )
+        config = TopicModelingConfig(
+            enabled=True, elements=50, options=TopicOptionsConfig(lda_model_rush_topic_range=[3, 4])
+        )
+        summary = run_topic_modeling(docs, config, RuntimeConfig(n_jobs=1), use_spacy=False)[0]
+        self.assertIsNone(summary.warning_note)
+        self.assertIn("LDAvis", summary.pyldavis_html or "")
+
+
 class TestHubKernelsAreOffByDefault(unittest.TestCase):
     def test_default_is_off_and_the_user_choice_wins(self):
         with mock.patch.dict(os.environ):
