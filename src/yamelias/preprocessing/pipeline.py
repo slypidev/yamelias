@@ -168,6 +168,17 @@ def _clean_series_values(
     ]
 
 
+def check_cleaning(entry: DatasetEntryConfig) -> None:
+    """Clean one sentence, so that a missing word list or library is found before a long run."""
+    _clean_series_values(
+        ["This is a short English sentence that is only used to test the cleaning options."],
+        entry.config,
+        extra_stopwords=entry.variables.stopwords,
+        detect_language=True,
+        plugin_registry=None,
+    )
+
+
 def select_rows(
     df: pd.DataFrame, entry: DatasetEntryConfig, *, plugin_registry: object | None = None
 ) -> pd.DataFrame:

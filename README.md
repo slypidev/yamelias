@@ -336,7 +336,7 @@ yamelias-preprocess --input posts.csv --output-dir out \
 yamelias-preprocess --step-config out/settings.yml --input new.csv --output-dir out2
 ```
 
-It writes `corpus.parquet` (or `--format csv`) and `settings.yml`, which holds the exact options used and can be pasted into a pipeline. Set `config.generate_report=true` for an HTML report. Add `--json` to get one JSON document on standard output, also for errors; the exit code is 0 when it worked and 1 when it failed. Plugin transforms still need a pipeline.
+It writes `corpus.parquet` (or `--format csv`) and `settings.yml`, which holds the exact options used and can be pasted into a pipeline (`--format` is not part of it). Set `config.generate_report=true` for an HTML report. Add `--json` to get one JSON document on standard output, also for errors; the exit code is 0 when it worked and 1 when it failed. Plugin transforms still need a pipeline.
 
 ---
 

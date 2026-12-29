@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from functools import lru_cache
 
 from yamelias.core.config import DatasetCleaningConfig
+from yamelias.core.errors import DataError
 from yamelias.preprocessing.language import is_english_text
 
 _URL_RE = re.compile(
@@ -101,15 +102,30 @@ def fix_contractions_text(text: str) -> str:
         return text
 
 
-@lru_cache(maxsize=1)
-def get_base_english_stopwords() -> frozenset[str]:
-    """Lazily load NLTK English stopwords without downloading at module import time."""
+def _has_stopwords() -> bool:
     import nltk
 
     try:
         nltk.data.find("corpora/stopwords")
     except LookupError:
+        return False
+    return True
+
+
+@lru_cache(maxsize=1)
+def get_base_english_stopwords() -> frozenset[str]:
+    """Lazily load NLTK English stopwords without downloading at module import time."""
+    import nltk
+
+    if not _has_stopwords():
         nltk.download("stopwords", quiet=True)
+        if not _has_stopwords():
+            raise DataError(
+                code="YAM-DAT-009",
+                origin="stopwords",
+                cause="The English stopword list is not installed and could not be downloaded.",
+                hint="Go online and run: python -m nltk.downloader stopwords. Or set remove_stopwords to false.",
+            )
     from nltk.corpus import stopwords
 
     return frozenset(stopwords.words("english"))

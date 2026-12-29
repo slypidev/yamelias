@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import copy
+from pathlib import Path
 from typing import Any
 
 import click
 
 from yamelias.cli.step_command import (
+    StepCommand,
+    check_output_dir,
     parse_options,
     read_section,
     require_output_dir,
@@ -24,10 +27,10 @@ STEP = "preprocessing"
 PER_FILE = set(DatasetEntryConfig.model_fields) - {"file"}
 
 
-@click.command("yamelias-preprocess")
+@click.command("yamelias-preprocess", cls=StepCommand, step=STEP)
 @click.argument("unexpected", nargs=-1, metavar="")
 @click.option("--input", "inputs", multiple=True, type=click.Path(), help="CSV, Excel, JSON or Parquet file. Repeatable.")
-@click.option("--format", "file_format", type=click.Choice(["parquet", "csv"]), default="parquet", show_default=True, help="Format of the cleaned file.")
+@click.option("--format", "file_format", type=click.Choice(["parquet", "csv"]), default="parquet", show_default=True, help="Format of the cleaned file. Not part of the saved settings.")
 @step_options
 def preprocess_cli(
     unexpected: tuple[str, ...],
@@ -62,6 +65,8 @@ def preprocess_cli(
         if describe:
             return {"options": list_options()}
         settings = build_settings(inputs, step_config, options)
+        if output_dir:
+            protect_inputs(settings, check_output_dir(output_dir) / f"corpus.{file_format}")
         return check_inputs(settings) if check else preprocess(settings, output_dir, file_format)
 
     run_step(STEP, as_json, work)
@@ -101,15 +106,34 @@ def build_settings(
         )
     section |= {"enabled": True, "datasets": datasets}
     for path, value in parse_options(options):
+        if path.split(".")[0] in {"enabled", "datasets"}:
+            raise ConfigError(
+                code="YAM-CFG-012",
+                origin="--set",
+                cause=f"'{path}' cannot be set here: this command always runs, on the files of --input.",
+                hint="Use --describe to list the options.",
+            )
         for target in datasets if path.split(".")[0] in PER_FILE else [section]:
             set_option(target, path, copy.deepcopy(value))
     return validate_settings(PreprocessingConfig, section, origin=STEP)
 
 
+def protect_inputs(settings: PreprocessingConfig, corpus_path: Path) -> None:
+    if corpus_path.resolve() in {Path(entry.file).resolve() for entry in settings.datasets}:
+        raise ConfigError(
+            code="YAM-CFG-012",
+            origin="--output-dir",
+            cause=f"The result would replace the input file '{corpus_path}'.",
+            hint="Choose another folder.",
+        )
+
+
 def check_inputs(settings: PreprocessingConfig) -> dict[str, Any]:
     from yamelias.preprocessing.io import read_input_file
-    from yamelias.preprocessing.pipeline import select_rows
+    from yamelias.preprocessing.pipeline import check_cleaning, select_rows
 
+    for entry in settings.datasets:
+        check_cleaning(entry)
     return {
         "datasets": [
             {"file": entry.file, "rows_to_clean": len(select_rows(read_input_file(entry.file), entry))}

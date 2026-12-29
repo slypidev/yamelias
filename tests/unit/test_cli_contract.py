@@ -15,6 +15,8 @@ import yaml
 from click.testing import CliRunner
 
 from yamelias.cli.preprocess import preprocess_cli
+from yamelias.cli.step_command import _as_text
+from yamelias.preprocessing.transforms import _resolve_default_stopwords, get_base_english_stopwords
 
 # Step -> its command, the flags for a small run on ``data.csv``, and one valid option.
 STEP_COMMANDS = {
@@ -104,6 +106,25 @@ class StepCommandContract(ContractCase):
         for _, command, args, _ in self.each_step():
             self.assertIn("--output-dir", self.json(command, *args, code=1)["error"]["cause"])
 
+    def test_check_and_run_reject_an_output_folder_that_is_a_file(self) -> None:
+        for _, command, args, _ in self.each_step():
+            for extra in ((), ("--check",)):
+                error = self.json(command, *args, "--output-dir", "data.csv/out", *extra, code=1)["error"]
+                self.assertEqual((error["code"], error["origin"]), ("YAM-CFG-012", "--output-dir"))
+
+    def test_a_wrong_flag_is_also_a_json_error(self) -> None:
+        for _, command, args, _ in self.each_step():
+            self.assertIn("--inptu", self.json(command, *args, "--inptu", "x", code=1)["error"]["cause"])
+
+    def test_an_unreadable_option_is_not_repeated(self) -> None:
+        for _, command, args, option in self.each_step():
+            for bad in (f"{option}=[sk-SECRET", "sk-SECRET"):
+                output = self.invoke(command, *args, "--set", bad, "--check", "--json", code=1).output
+                self.assertNotIn("SECRET", output)
+
+    def test_results_can_list_plain_values(self) -> None:
+        self.assertEqual(_as_text({"files": ["a", {"b": 1}]}), "files:\n  a\n  b=1")
+
 
 class PreprocessCommand(ContractCase):
     QUICK = ("--set", "config.filter_english=false", "--set", "config.remove_stopwords=false")
@@ -156,6 +177,49 @@ class PreprocessCommand(ContractCase):
         )
         self.assertIn("Preprocessing Report", Path(result["files"]["report"]).read_text("utf-8"))
 
+    def test_files_with_the_same_name_keep_their_own_report_section(self) -> None:
+        for folder, text in (("d1", "alpha words"), ("d2", "omega words")):
+            Path(folder).mkdir()
+            Path(folder, "posts.csv").write_text(f"title,content_text,label\nT,{text},real\n", encoding="utf-8")
+        result = self.run_json(
+            "--input", "d1/posts.csv", "--input", "d2/posts.csv", *self.QUICK,
+            "--set", "config.generate_report=true", "--output-dir", "out",
+        )  # fmt: skip
+        report = Path(result["files"]["report"]).read_text("utf-8")
+        self.assertIn("alpha words", report)
+        self.assertIn("omega words", report)
+
+    def test_the_input_is_never_overwritten(self) -> None:
+        Path("data.csv").rename("corpus.csv")
+        before = Path("corpus.csv").read_bytes()
+        for extra in ((), ("--check",)):
+            error = self.run_json(
+                "--input", "corpus.csv", *self.QUICK, "--format", "csv", "--output-dir", ".", *extra, code=1
+            )["error"]
+            self.assertEqual(error["origin"], "--output-dir")
+        self.assertEqual(Path("corpus.csv").read_bytes(), before)
+
+    def test_check_finds_missing_stopwords(self) -> None:
+        get_base_english_stopwords.cache_clear()
+        _resolve_default_stopwords.cache_clear()
+        with mock.patch("nltk.data.find", side_effect=LookupError), mock.patch("nltk.download"):
+            error = self.run_json("--input", "data.csv", "--set", "config.filter_english=false", "--check", code=1)
+        self.assertEqual(error["error"]["code"], "YAM-DAT-009")
+        self.assertIn("remove_stopwords", error["error"]["hint"])
+
+    def test_unreadable_files_are_explained(self) -> None:
+        Path("latin.csv").write_bytes("title,content_text,label\nT,a\u00f1o,real\n".encode("cp1252"))
+        Path("empty.csv").touch()
+        Path("bad.json").write_text("{", encoding="utf-8")
+        Path("bad.xlsx").write_text("not a workbook", encoding="utf-8")
+        Path("bad.parquet").write_text("not parquet", encoding="utf-8")
+        Path("folder.csv").mkdir()
+        for name in ("latin.csv", "empty.csv", "bad.json", "bad.xlsx", "bad.parquet", "folder.csv"):
+            with self.subTest(file=name):
+                error = self.run_json("--input", name, "--check", code=1)["error"]
+                self.assertEqual((error["code"], error["origin"]), ("YAM-DAT-001", name))
+        self.assertIn("UTF-8", self.run_json("--input", "latin.csv", "--check", code=1)["error"]["hint"])
+
     def test_wrong_usage_is_explained(self) -> None:
         for args, expected in (
             (["--check"], "--input"),
@@ -163,6 +227,8 @@ class PreprocessCommand(ContractCase):
             (["--input", "data.csv", "--check", "--set", "nonsense"], "option=value"),
             (["--input", "data.csv", "--check", "--set", "config.lowercase.x=1"], "config.lowercase"),
             (["--check", "--step-config", "missing.yml"], "missing.yml"),
+            (["--input", "data.csv", "--check", "--set", "enabled=false"], "enabled"),
+            (["--input", "data.csv", "--check", "--set", "datasets=[]"], "--input"),
         ):
             with self.subTest(args=args):
                 error = self.run_json(*args, code=1)["error"]

@@ -9,16 +9,33 @@ import traceback
 from collections.abc import Callable
 from contextlib import redirect_stdout
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import click
 import yaml
 from pydantic import BaseModel
 
 from yamelias.core.config import expand_env_vars, read_config_file
-from yamelias.core.errors import ConfigError, YameliasError
+from yamelias.core.errors import ConfigError, StepExecutionError, YameliasError
 
 SETTINGS_FILE = "settings.yml"
+
+
+class StepCommand(click.Command):
+    """A command whose wrong flags are reported like any other error, also as JSON."""
+
+    def __init__(self, *args: Any, step: str, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.step = step
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        as_json = "--json" in args
+        try:
+            return super().parse_args(ctx, args)
+        except click.UsageError as exc:
+            hint = f"Use {self.name} --help to list the flags."
+            error = ConfigError(code="YAM-CFG-012", cause=exc.format_message(), hint=hint)
+        _fail(self.step, as_json, error)
 
 
 def step_options(command: Callable[..., None]) -> Callable[..., None]:
@@ -26,10 +43,10 @@ def step_options(command: Callable[..., None]) -> Callable[..., None]:
     for option in (
         click.option("--json", "as_json", is_flag=True, help="Print the result as JSON (messages go to stderr)."),
         click.option("--describe", is_flag=True, help="List every option of --set, with its type and default."),
-        click.option("--check", is_flag=True, help="Look for problems without running or writing anything."),
+        click.option("--check", is_flag=True, help="Look for problems without running the step or writing results."),
         click.option("--set", "options", multiple=True, metavar="OPTION=VALUE", help="Change one option. Repeatable."),
         click.option("--step-config", type=click.Path(), help=f"YAML with this step's section: a saved {SETTINGS_FILE} or a pipeline."),
-        click.option("--output-dir", type=click.Path(), help="Folder for the results. An earlier result there is replaced."),
+        click.option("--output-dir", type=click.Path(), help="Folder for the results. Files with the same name are replaced."),
     ):  # fmt: skip
         command = option(command)
     return command
@@ -42,22 +59,22 @@ def run_step(step: str, as_json: bool, work: Callable[[], dict[str, Any]]) -> No
         with redirect_stdout(sys.stderr):  # standard output is only for the result
             result = work()
     except YameliasError as exc:
-        _fail(step, as_json, exc.to_dict(), str(exc))
+        _fail(step, as_json, exc)
     except Exception as exc:
         traceback.print_exc()
-        message = f"{type(exc).__name__}: {exc}"
-        _fail(step, as_json, {"code": "YAM-RUN-000", "stage": step, "cause": message}, message)
+        cause = f"{type(exc).__name__}: {exc}"
+        _fail(step, as_json, StepExecutionError(code="YAM-RUN-000", stage=step, cause=cause))
     else:
         seconds = round(time.perf_counter() - started, 2)
         result = {"step": step, "status": "ok", "seconds": seconds, **result}
         click.echo(json.dumps(result) if as_json else _as_text(result))
 
 
-def _fail(step: str, as_json: bool, error: dict[str, Any], message: str) -> None:
+def _fail(step: str, as_json: bool, error: YameliasError) -> NoReturn:
     if as_json:
-        click.echo(json.dumps({"step": step, "status": "error", "error": error}))
+        click.echo(json.dumps({"step": step, "status": "error", "error": error.to_dict()}))
     else:
-        click.echo(message, err=True)
+        click.echo(str(error), err=True)
     sys.exit(1)
 
 
@@ -67,10 +84,14 @@ def _as_text(result: dict[str, Any]) -> str:
         if isinstance(value, dict):
             lines += [f"{key}:", *(f"  {name}: {item}" for name, item in value.items())]
         elif isinstance(value, list):
-            lines += [f"{key}:", *("  " + "  ".join(f"{k}={v}" for k, v in item.items()) for item in value)]
+            lines += [f"{key}:", *(f"  {_as_row(item)}" for item in value)]
         else:
             lines.append(f"{key}: {value}")
     return "\n".join(lines)
+
+
+def _as_row(item: Any) -> str:
+    return "  ".join(f"{k}={v}" for k, v in item.items()) if isinstance(item, dict) else str(item)
 
 
 def read_section(path: str, section: str) -> dict[str, Any]:
@@ -99,7 +120,7 @@ def parse_options(options: tuple[str, ...]) -> list[tuple[str, Any]]:
             raise ConfigError(
                 code="YAM-CFG-012",
                 origin="--set",
-                cause=f"Cannot read '{option}'.",
+                cause="Cannot read the option" + (f" '{path}'." if "=" in option else ": it has no '='."),
                 hint="Write --set option=value, where the value is valid YAML.",
             )
     return parsed
@@ -119,6 +140,20 @@ def set_option(settings: dict[str, Any], path: str, value: Any) -> None:
     settings[last] = value
 
 
+def check_output_dir(output_dir: str) -> Path:
+    """Return the folder, which may not exist yet, or explain why it cannot be one."""
+    folder = Path(output_dir)
+    existing = next((path for path in (folder, *folder.parents) if path.exists()), folder)
+    if existing.is_file():
+        raise ConfigError(
+            code="YAM-CFG-012",
+            origin="--output-dir",
+            cause=f"'{existing}' is a file, not a folder.",
+            hint="Choose another folder.",
+        )
+    return folder
+
+
 def require_output_dir(output_dir: str | None) -> Path:
     if not output_dir:
         raise ConfigError(
@@ -127,7 +162,7 @@ def require_output_dir(output_dir: str | None) -> Path:
             cause="Missing --output-dir.",
             hint="Say where to write the results, or use --check to write nothing.",
         )
-    folder = Path(output_dir)
+    folder = check_output_dir(output_dir)
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +21,12 @@ POS_TAGS = "POS Tag Distribution"
 def render_preprocessing_report(profiles: list[dict[str, Any]], output_dir: str | Path) -> Path:
     """Write one HTML report covering every profiled dataset."""
     report = ReportEngine(title="Preprocessing Report", output_dir=output_dir)
+    names: Counter[str] = Counter()
     for profile in profiles:
         source, before, after = profile["source"], profile["before"] or {}, profile["after"] or {}
+        names[source] += 1
+        if names[source] > 1:  # a repeated name would replace the earlier section
+            source = f"{source} ({names[source]})"
         report.add_label(source, hide_label_badge=False)
         _add_cleaning(report, source, before, after)
         _add_characters(report, source, before, after)
