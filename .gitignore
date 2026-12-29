@@ -52,3 +52,9 @@ htmlcov/
 odd/
 .atl/
 
+
+# Personal pipelines and local end-to-end tests (pipeline_example.yml is the shared template)
+/pipeline.yml
+/pipeline_1.yml
+/pipeline_example_filled.yml
+/tests/e2e/
