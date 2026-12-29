@@ -135,6 +135,7 @@ preprocessing:
         remove_stopwords: true
         keep_negations: true         # Preserves 'not', 'no', 'nor' during stopword removal
         filter_english: true
+        language_detector: fasttext   # fasttext (fast, offline) | langdetect | langid
         preserve_emojis: true
         clean_n: true
         clean_t: true

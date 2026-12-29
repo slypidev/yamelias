@@ -9,6 +9,7 @@ from yamelias.core.config import DatasetCleaningConfig
 from yamelias.core.errors import ConfigError, PluginError
 from yamelias.core.plugins import PluginRegistry
 from yamelias.preprocessing import transforms as tx
+from yamelias.preprocessing.language import is_english_text
 
 TransformFn = Callable[[str, "TransformContext"], str]
 
@@ -36,7 +37,7 @@ def _t_replace_newlines_tabs(text: str, ctx: TransformContext) -> str:
 def _t_filter_english_lang(text: str, ctx: TransformContext) -> str:
     if not ctx.detect_language:
         return text
-    return text if tx.is_english_text(tx.strip_mentions(text)) else ""
+    return text if is_english_text(tx.strip_mentions(text), backend=ctx.config.language_detector) else ""
 
 
 def _t_normalize_apostrophes(text: str, ctx: TransformContext) -> str:

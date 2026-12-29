@@ -30,10 +30,9 @@ from yamelias.core.config import (
     SearchConfig,
     VectorizerSpecConfig,
 )
+from yamelias.preprocessing.language import detect_language_code, is_english_text
 from yamelias.preprocessing.pipeline import preprocess_dataset
 from yamelias.preprocessing.transforms import (
-    detect_language_code,
-    is_english_text,
     normalize_characters,
     remove_stopwords_text,
 )
@@ -125,8 +124,7 @@ class TestPerformanceAndBenchmarkPhase2(unittest.TestCase):
         self.assertNotIn("story", cleaned.split())
         self.assertNotIn("this", cleaned.split())
 
-        # Language detection works on both default 'langdetect' and opt-in fast 'langid'
-        self.assertEqual(DatasetCleaningConfig().language_detector, "langdetect")
+        # Language detection works on the opt-in backends too (the default is tested in test_language_filter.py)
         self.assertTrue(is_english_text("Breaking: new study shows masks reduce transmission", backend="langdetect"))
         self.assertTrue(is_english_text("Clinical vaccine trial published in medical journal today.", backend="langid"))
         self.assertEqual(detect_language_code("El gobierno anunció nuevas medidas económicas hoy.", backend="langid"), "es")

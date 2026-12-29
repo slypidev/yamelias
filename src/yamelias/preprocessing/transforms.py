@@ -8,6 +8,7 @@ from functools import lru_cache
 from typing import Iterable
 
 from yamelias.core.config import DatasetCleaningConfig
+from yamelias.preprocessing.language import is_english_text
 
 _URL_RE = re.compile(
     r"(?:https?://\S+|www\.\S+|pic\.twitter\.com/\S+|t\.co/\S+)",
@@ -89,68 +90,6 @@ def normalize_characters(text: str, *, preserve_emojis: bool = True) -> str:
         return "".join(parts)
 
     return _NON_ASCII_ALLOWED_RE.sub(_replace_span, text)
-
-
-@lru_cache(maxsize=1)
-def _get_langdetect_fn():
-    try:
-        from langdetect import DetectorFactory, detect
-
-        DetectorFactory.seed = 0
-        return detect
-    except Exception:
-        return None
-
-
-@lru_cache(maxsize=1)
-def _get_langid_identifier():
-    try:
-        from langid.langid import LanguageIdentifier, model
-
-        return LanguageIdentifier.from_modelstring(model, norm_probs=True)
-    except Exception:
-        return None
-
-
-def detect_language_code(text: str, *, backend: str = "langdetect") -> str | None:
-    """Detect ISO language code using configured backend ('langdetect' default or fast 'langid')."""
-    if backend == "langid":
-        ident = _get_langid_identifier()
-        if ident is not None:
-            try:
-                lang, _prob = ident.classify(text)
-                return str(lang)
-            except Exception:
-                pass
-    detect_fn = _get_langdetect_fn()
-    if detect_fn is not None:
-        try:
-            return str(detect_fn(text))
-        except Exception:
-            return None
-    if backend != "langid":
-        ident = _get_langid_identifier()
-        if ident is not None:
-            try:
-                lang, _prob = ident.classify(text)
-                return str(lang)
-            except Exception:
-                pass
-    return None
-
-
-def is_english_text(text: str, *, backend: str = "langdetect") -> bool:
-    """Detect whether cleaned text is English (short/numeric strings default to True)."""
-    letter_count = 0
-    for ch in text:
-        if ch.isalpha():
-            letter_count += 1
-            if letter_count >= 4:
-                break
-    if letter_count < 4:
-        return True
-    lang = detect_language_code(text, backend=backend)
-    return True if lang is None else lang == "en"
 
 
 def fix_contractions_text(text: str) -> str:

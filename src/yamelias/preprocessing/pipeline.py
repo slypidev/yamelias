@@ -13,9 +13,9 @@ import pandas as pd
 from yamelias.core.config import DatasetEntryConfig, PreprocessingConfig
 from yamelias.core.errors import DataError
 from yamelias.preprocessing.io import read_input_file
+from yamelias.preprocessing.language import detect_language_code
 from yamelias.preprocessing.transforms import (
     clean_text_pipeline,
-    detect_language_code,
     extract_hashtags,
     extract_mentions,
     normalized_text_hash,
@@ -266,7 +266,7 @@ def _sample_pos_distribution(texts: list[str], *, limit: int = 150) -> dict[str,
         return {}
 
 
-def _sample_languages(texts: list[str], *, limit: int = 150) -> dict[str, int]:
+def _sample_languages(texts: list[str], *, backend: str, limit: int = 150) -> dict[str, int]:
     if not texts:
         return {}
     counts: Counter[str] = Counter()
@@ -274,7 +274,7 @@ def _sample_languages(texts: list[str], *, limit: int = 150) -> dict[str, int]:
         cleaned = text.strip()
         if len(cleaned) < 12:
             continue
-        code = detect_language_code(cleaned)
+        code = detect_language_code(cleaned, backend=backend)
         counts[code or "unknown"] += 1
     return dict(counts.most_common(12))
 
@@ -287,6 +287,7 @@ def profile_dataset(
     max_rows: int = 2000,
     random_state: int = 42,
     detect_language: bool = False,
+    language_detector: str = "fasttext",
     compute_pos: bool = False,
 ) -> dict[str, Any]:
     """Thermal-safe dataset profiler (sampled, list-accumulated, pandas-3 safe)."""
@@ -353,7 +354,7 @@ def profile_dataset(
         "word_counts": word_counts_list,
         "unique_emojis": sorted(emoji_set)[:30],
         "special_chars": sorted(special_set)[:30],
-        "languages": _sample_languages(text_list) if detect_language else {},
+        "languages": _sample_languages(text_list, backend=language_detector) if detect_language else {},
         "pos_distribution": _sample_pos_distribution(text_list) if compute_pos else {},
         "sample_rows": sample_rows,
         "column_info": column_info,
@@ -383,6 +384,7 @@ def run_preprocessing(
                 max_rows=entry.config.report_max_rows,
                 random_state=random_state,
                 detect_language=detect_language,
+                language_detector=entry.config.language_detector,
                 compute_pos=False,
             )
 
