@@ -69,11 +69,7 @@ from yamelias.core.config import (
 )
 from yamelias.core.errors import ConfigError, DataError, StepExecutionError
 from yamelias.core.manifest import sha256_file
-from yamelias.core.splitting import (
-    SplitBundle,
-    split_train_test_leak_free,
-    split_train_test_temporal,
-)
+from yamelias.core.splitting import SplitBundle, split_corpus
 
 
 class DenseTransformer(BaseEstimator, TransformerMixin):
@@ -337,7 +333,7 @@ def plan_classification(
     df: pd.DataFrame, config: ClassificationConfig, runtime: RuntimeConfig, *, memory: Any = None
 ) -> ClassificationPlan:
     """Split the data and prepare every model, or explain why they do not fit together. Trains nothing."""
-    split = _split_corpus(df, config, runtime.random_state)
+    split = split_corpus(df, config, runtime.random_state)
     hw = detect_hardware(runtime.device, probe_gpu=(runtime.device != "cpu"))
     specs = build_search_pipelines(
         models=config.models,
@@ -378,37 +374,6 @@ def plan_classification(
             code="YAM-CFG-013", origin="classification.search.parameters", cause=str(exc).splitlines()[0]
         ) from exc
     return ClassificationPlan(split, specs, cv_splitter, groups)
-
-
-def _split_corpus(df: pd.DataFrame, config: ClassificationConfig, random_state: int) -> SplitBundle:
-    if config.split.strategy == "temporal":
-        return split_train_test_temporal(
-            df,
-            title_column=config.title_column,
-            content_column=config.content_column,
-            label_column=config.label_column,
-            date_column=config.split.date_column,
-            cutoff_date=config.split.cutoff_date,
-            test_size=config.test_size,
-            missing_date_policy=config.split.missing_date_policy,
-            random_state=random_state,
-            balance_scope=config.balance_scope,
-            balance_strategy=config.balance_strategy,
-            min_class_samples=config.min_class_samples,
-            max_elements=config.elements,
-        )
-    return split_train_test_leak_free(
-        df,
-        title_column=config.title_column,
-        content_column=config.content_column,
-        label_column=config.label_column,
-        test_size=config.test_size,
-        random_state=random_state,
-        balance_scope=config.balance_scope,
-        balance_strategy=config.balance_strategy,
-        min_class_samples=config.min_class_samples,
-        max_elements=config.elements,
-    )
 
 
 def _check_scoring(search: SearchConfig) -> None:

@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import click
 
 from yamelias.cli.step_command import (
-    SETTINGS_FILE,
     StepCommand,
     StepSettings,
     check_output_dir,
+    describe_split,
     protect_inputs,
+    protect_run,
     read_section,
     require_input,
     require_output_dir,
@@ -90,7 +90,7 @@ def classify_cli(
         if output_dir:
             folder = check_output_dir(output_dir, STEP)
             protect_inputs([file], [folder / RESULT_FILE, folder / MANIFEST_FILE])
-            _protect_run(folder)
+            protect_run(folder, (RESULT_FILE, MANIFEST_FILE, "*.joblib"))
         if check:
             return check_input(file, settings, runtime)
         return classify(file, settings, runtime, output_dir, cleaning, plugins)
@@ -104,12 +104,8 @@ def check_input(input_file: str, settings: ClassificationConfig, runtime: Runtim
 
     data = read_input_file(input_file)
     plan = plan_classification(data, settings, runtime)
-    names = plan.split.label_encoder.classes_
-    train, test = ([int((part == i).sum()) for i in range(len(names))] for part in (plan.split.y_train, plan.split.y_test))
     return {
-        "labels": [
-            {"label": str(name), "train": train[i], "test": test[i]} for i, name in enumerate(names)
-        ],
+        "labels": describe_split(plan.split),
         "too_small": plan.split.dropped_classes,
         "text_from": [name for name in (settings.title_column, settings.content_column) if name in data],
         "rows_without_label": int(data[settings.label_column].isna().sum()),
@@ -174,15 +170,3 @@ def _read_cleaning(path: str) -> tuple[dict[str, Any], PluginsConfig]:
             hint="Use the settings.yml that yamelias-preprocess saved next to the corpus.",
         )
     return first, plugins
-
-
-def _protect_run(folder: Path) -> None:
-    """Refuse to write among the models of a pipeline run: they could not be verified any more."""
-    found = any((folder / name).exists() for name in (MANIFEST_FILE, RESULT_FILE)) or any(folder.glob("*.joblib"))
-    if found and not (folder / SETTINGS_FILE).exists():
-        raise ConfigError(
-            code="YAM-CFG-012",
-            origin="--output-dir",
-            cause=f"'{folder}' holds the results of a pipeline run.",
-            hint="Choose another folder.",
-        )

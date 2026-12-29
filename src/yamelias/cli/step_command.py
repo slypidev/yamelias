@@ -274,6 +274,26 @@ def protect_inputs(inputs: Iterable[str], results: Iterable[Path]) -> None:
         )
 
 
+def protect_run(folder: Path, results: Iterable[str]) -> None:
+    """Refuse to write among the results of a pipeline run, which were not made by this command."""
+    if (folder / SETTINGS_FILE).exists() or not any(any(folder.glob(name)) for name in results):
+        return
+    raise ConfigError(
+        code="YAM-CFG-012",
+        origin="--output-dir",
+        cause=f"'{folder}' holds the results of a pipeline run.",
+        hint="Choose another folder.",
+    )
+
+
+def describe_split(split: Any) -> list[dict[str, Any]]:
+    """Count the training and test rows of each label in a ``SplitBundle``."""
+    return [
+        {"label": str(name), "train": int((split.y_train == i).sum()), "test": int((split.y_test == i).sum())}
+        for i, name in enumerate(split.label_encoder.classes_)
+    ]
+
+
 def save_settings(folder: Path, sections: dict[str, dict[str, Any]]) -> Path:
     """Save the exact settings used: valid for --step-config, and as a pipeline."""
     path = folder / SETTINGS_FILE

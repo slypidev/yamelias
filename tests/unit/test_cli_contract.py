@@ -16,11 +16,13 @@ import yaml
 from click.testing import CliRunner
 
 from yamelias.cli.classify import classify_cli
+from yamelias.cli.llm import llm_cli
 from yamelias.cli.main import cli
 from yamelias.cli.preprocess import preprocess_cli
 from yamelias.cli.step_command import _as_text, json_text, run_step
 from yamelias.cli.topic import topic_cli
 from yamelias.core.nlp import get_spacy_nlp
+from yamelias.llm.pipeline import _check_model, _save_adapter
 from yamelias.preprocessing.transforms import _resolve_default_stopwords, get_base_english_stopwords
 from yamelias.topic.pipeline import _tokenize_documents
 
@@ -48,12 +50,25 @@ STEP_COMMANDS = {
         "content_column",
         ["--input", "data.csv"],
     ),
+    "llm": (
+        llm_cli,
+        ["--input", "data.csv", "--set", "content_column=content_text", "--set", "runtime.device=cpu"],
+        "content_column",
+        ["--input", "data.csv"],
+    ),
 }
 
 
 def split_words(texts: list[str], *, use_spacy: bool = True) -> list[list[str]]:
     """Stand in for spaCy, whose language model is not installed everywhere."""
     return [text.split() for text in texts if text.strip()]
+
+
+def fake_training(split, config, runtime, *, device, adapter_dir, hf_token) -> dict:
+    """Stand in for training a real model: always answers the first label."""
+    if config.save_adapter:
+        _save_adapter(mock.Mock(save_pretrained=lambda folder: (folder / "config.json").write_text("{}")), mock.Mock(), adapter_dir)
+    return {"y_test_pred": [0] * len(split.y_test), "y_train_pred": [0] * len(split.y_train), "epoch_history": [{"epoch": 1.0, "train_loss": 0.5}]}
 
 
 class ContractCase(unittest.TestCase):
@@ -65,6 +80,10 @@ class ContractCase(unittest.TestCase):
         patch = mock.patch("yamelias.topic.pipeline._tokenize_documents", side_effect=split_words)
         self.tokenizer = patch.start()
         self.addCleanup(patch.stop)
+        for name, stand_in in (("_check_model", None), ("_run_hf_encoder_backend", fake_training)):
+            patch = mock.patch(f"yamelias.llm.pipeline.{name}", side_effect=stand_in)
+            setattr(self, name, patch.start())
+            self.addCleanup(patch.stop)
         data = {"title": ["A title"] * 12, "content_text": texts, "label": ["real", "fake"] * 6}
         pd.DataFrame(data).to_csv("data.csv", index=False)
 
@@ -626,6 +645,89 @@ class ClassifyCommand(ContractCase):
         offered = {item["option"] for item in result["options"]}
         self.assertLessEqual({"models.<name>.class", "runtime.device", "ensembles.enabled"}, offered)
         self.assertFalse({"enabled", "runtime.benchmark", "runtime.experiments_dir"} & offered)
+
+
+class LLMCommand(ContractCase):
+    BASE = ("--set", "content_column=content_text", "--set", "runtime.device=cpu")
+
+    def run_json(self, *args: str, code: int = 0) -> dict:
+        return self.json(llm_cli, "--input", "data.csv", *self.BASE, *args, code=code)
+
+    def opening_the_model_fails(self, message: str):
+        """Really check the model, with a stand-in for transformers: it may not be installed."""
+        self._check_model.side_effect = _check_model
+        transformers = mock.Mock()
+        transformers.AutoConfig.from_pretrained.side_effect = OSError(message)
+        return mock.patch("yamelias.llm.pipeline._require_llm_deps", return_value={"transformers": transformers})
+
+    def test_trains_with_the_same_rows_as_the_yaml(self) -> None:
+        from yamelias.cli.runner import run_pipeline
+
+        result = self.run_json("--set", "runtime.random_state=7", "--output-dir", "out")
+        pipeline = yaml.safe_load(Path(result["files"]["settings"]).read_text("utf-8"))
+        pd.read_csv("data.csv").to_parquet("corpus.parquet")
+        pipeline["storage"] = {"backend": "parquet", "path": "corpus.parquet"}
+        Path("p.yml").write_text(yaml.safe_dump(pipeline), encoding="utf-8")
+        run = run_pipeline("p.yml", only_stage="llm")
+        self.assertEqual({name: run["llm_metrics"][name] for name in result["scores"]}, result["scores"])
+        ours, theirs = (call.args for call in self._run_hf_encoder_backend.call_args_list)
+        self.assertEqual(ours[0].x_train.tolist(), theirs[0].x_train.tolist())
+        self.assertEqual(ours[1:], theirs[1:])
+
+    def test_check_shows_the_work_ahead(self) -> None:
+        result = self.run_json("--set", "epochs=3", "--set", "batch_size=4", "--check")
+        self.assertEqual((result["train_rows"], result["test_rows"], result["training_steps"]), (9, 3, 9))
+        self.assertEqual([row["label"] for row in result["labels"]], ["fake", "real"])
+        self.assertEqual(result["text_from"], ["title", "content_text"])
+        self._run_hf_encoder_backend.assert_not_called()
+
+    def test_learning_to_answer_needs_no_labels(self) -> None:
+        pd.DataFrame({"q": [f"question {i}" for i in range(10)], "a": ["answer"] * 10}).to_csv("qa.csv", index=False)
+        args = ("--input", "qa.csv", "--set", "task=instruction_sft", "--set", "mode=causal_lora", "--set", "content_column=q")
+        result = self.json(llm_cli, *args, "--set", "target_column=a", "--check")
+        self.assertEqual((result["train_rows"], result["test_rows"]), (8, 2))
+        self.assertEqual(self.json(llm_cli, *args, "--check", code=1)["error"]["code"], "YAM-DAT-003")
+
+    def test_check_and_run_find_the_same_problems(self) -> None:
+        with self.opening_the_model_fails("nope is not a local folder\nmore"):
+            for option, code, expected in (
+                ("base_model=nope", "YAM-CFG-014", "nope"),
+                ("mode=causal_qlora", "YAM-RUN-010", "GPU"),
+                ("hf_token_env=NOT_SET_ANYWHERE", "YAM-CFG-002", "NOT_SET_ANYWHERE"),
+                ("min_class_samples=50", "YAM-DAT-005", "2 distinct classes"),
+                ("task=instruction_sft", "YAM-CFG-001", "causal"),
+            ):
+                for extra in (("--check",), ("--output-dir", "out")):
+                    with self.subTest(option=option, extra=extra):
+                        error = self.run_json("--set", option, *extra, code=1)["error"]
+                        self.assertEqual(error["code"], code, error)
+                        self.assertIn(expected, str(error))
+        self._run_hf_encoder_backend.assert_not_called()
+
+    def test_an_adapter_can_be_the_base_model(self) -> None:
+        with self.opening_the_model_fails("x does not appear to have a file named config.json. Checkout 'y'"):
+            self.assertEqual(self.run_json("--check")["status"], "ok")
+
+    def test_an_old_adapter_is_not_reported_as_new(self) -> None:
+        first = self.run_json("--output-dir", "out")["files"]
+        self.assertIn("adapter_config.json", first)
+        Path("out/adapter/adapter_model.safetensors").touch()  # of another kind of training
+        self.assertNotIn("adapter_adapter_model.safetensors", self.run_json("--output-dir", "out")["files"])
+        files = self.run_json("--set", "save_adapter=false", "--output-dir", "out")["files"]
+        self.assertFalse([name for name in files if name.startswith("adapter")])
+
+    def test_nothing_that_is_needed_is_overwritten(self) -> None:
+        self.run_json("--output-dir", "out")
+        error = self.run_json("--set", "base_model=out/adapter", "--output-dir", "out", code=1)["error"]
+        self.assertIn("adapter", error["cause"])
+        Path("run").mkdir()
+        Path("run", "llm_metrics.csv").touch()
+        self.assertIn("pipeline run", self.run_json("--output-dir", "run", code=1)["error"]["cause"])
+
+    def test_options_without_effect_are_not_offered(self) -> None:
+        offered = {item["option"] for item in self.json(llm_cli, "--describe")["options"]}
+        self.assertLessEqual({"lora.r", "prompt_benchmark.prompts[].prompt", "runtime.device"}, offered)
+        self.assertFalse({"enabled", "runtime.n_jobs", "runtime.cache_pipelines"} & offered)
 
 
 if __name__ == "__main__":

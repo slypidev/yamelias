@@ -37,11 +37,7 @@ from yamelias.core.config import LLMConfig, RuntimeConfig
 from yamelias.core.errors import ConfigError, DataError, StepExecutionError
 from yamelias.core.hf import disable_hub_kernels_by_default
 from yamelias.core.manifest import sha256_file
-from yamelias.core.splitting import (
-    SplitBundle,
-    split_train_test_leak_free,
-    split_train_test_temporal,
-)
+from yamelias.core.splitting import SplitBundle, split_corpus
 from yamelias.llm.benchmark import (
     BenchmarkGenerateFn,
     PromptBenchmarkSummary,
@@ -58,6 +54,14 @@ from yamelias.llm.formatting import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+MODEL_FILES = {
+    "adapter_config.json",
+    "adapter_model.safetensors",
+    "adapter_model.bin",
+    "config.json",
+    "model.safetensors",
+    "pytorch_model.bin",
+}
 
 
 @dataclass
@@ -374,9 +378,7 @@ def _run_hf_encoder_backend(
         shutil.rmtree(train_tmp, ignore_errors=True)
 
     if config.save_adapter:
-        adapter_dir.mkdir(parents=True, exist_ok=True)
-        model.save_pretrained(adapter_dir)
-        tokenizer.save_pretrained(adapter_dir)
+        _save_adapter(model, tokenizer, adapter_dir)
 
     peak_vram = peak_cuda_vram_mb() if device == "cuda" else None
     del trainer, model
@@ -409,14 +411,6 @@ def _run_hf_causal_backend(
     adapter_dir: Path,
     hf_token: str | None,
 ) -> dict[str, Any]:
-    if config.mode == "causal_qlora" and device != "cuda":
-        raise StepExecutionError(
-            code="YAM-RUN-010",
-            origin="llm.mode",
-            cause="mode='causal_qlora' requires a CUDA-enabled GPU with bitsandbytes.",
-            hint="Run on a GPU (e.g., Colab T4 or local CUDA) or use mode='encoder_classification' / 'causal_lora'.",
-        )
-
     mods = _require_llm_deps(config.mode, require_peft=True)
     torch = mods["torch"]
     transformers = mods["transformers"]
@@ -617,9 +611,7 @@ def _run_hf_causal_backend(
     y_train_pred, _, _, _, _ = _predict_causal(split.x_train.tolist()[:train_eval_cap])
 
     if config.save_adapter:
-        adapter_dir.mkdir(parents=True, exist_ok=True)
-        model.save_pretrained(adapter_dir)
-        tokenizer.save_pretrained(adapter_dir)
+        _save_adapter(model, tokenizer, adapter_dir)
 
     # Capture peak training/eval VRAM BEFORE prompt benchmark (and never reset CUDA peak stats).
     stage_peak_vram = peak_cuda_vram_mb() if device == "cuda" else None
@@ -733,14 +725,6 @@ def _run_hf_instruction_sft_backend(
     adapter_dir: Path,
     hf_token: str | None,
 ) -> dict[str, Any]:
-    if config.mode == "causal_qlora" and device != "cuda":
-        raise StepExecutionError(
-            code="YAM-RUN-010",
-            origin="llm.mode",
-            cause="mode='causal_qlora' requires a CUDA-enabled GPU with bitsandbytes.",
-            hint="Run on a GPU (e.g., Colab T4/L4/A100) or use mode='causal_lora'.",
-        )
-
     mods = _require_llm_deps(config.mode, require_peft=True)
     torch = mods["torch"]
     transformers = mods["transformers"]
@@ -888,9 +872,7 @@ def _run_hf_instruction_sft_backend(
     mean_eval_loss = round(sum(eval_losses) / len(eval_losses), 6) if eval_losses else None
 
     if config.save_adapter:
-        adapter_dir.mkdir(parents=True, exist_ok=True)
-        model.save_pretrained(adapter_dir)
-        tokenizer.save_pretrained(adapter_dir)
+        _save_adapter(model, tokenizer, adapter_dir)
 
     # Capture peak training/eval VRAM BEFORE prompt benchmark (and never reset CUDA peak stats).
     stage_peak_vram = peak_cuda_vram_mb() if device == "cuda" else None
@@ -937,6 +919,90 @@ def _run_hf_instruction_sft_backend(
     }
 
 
+@dataclass(frozen=True)
+class LLMPlan:
+    """Everything that is decided before the model is loaded."""
+
+    device: str
+    hf_token: str | None = field(default=None, repr=False)
+    split: SplitBundle | None = None  # classification
+    train_pairs: list[tuple[str, str]] = field(default_factory=list)  # instruction_sft
+    eval_pairs: list[tuple[str, str]] = field(default_factory=list)
+
+
+def plan_llm(
+    df: pd.DataFrame, config: LLMConfig, runtime: RuntimeConfig, *, check_libraries: bool = True
+) -> LLMPlan:
+    """Choose the device and split the data, or explain why the model cannot be trained. Trains nothing."""
+    hw = detect_hardware(runtime.device, probe_gpu=(runtime.device != "cpu"))
+    device = resolve_backend_device(runtime.device, backend="torch", hardware=hw)
+    hf_token: str | None = None
+    if config.hf_token_env:
+        hf_token = os.environ.get(config.hf_token_env, "").strip()
+        if not hf_token:
+            raise ConfigError(
+                code="YAM-CFG-002",
+                origin="llm.hf_token_env",
+                cause=f"Required HF token environment variable '{config.hf_token_env}' is not set.",
+                hint=f"Export '{config.hf_token_env}' before running the LLM stage (or omit llm.hf_token_env for ungated models).",
+            )
+    if config.task == "instruction_sft":
+        train_pairs, eval_pairs = _split_instruction_sft_pairs(df, config, runtime)
+        plan = LLMPlan(device, hf_token, train_pairs=train_pairs, eval_pairs=eval_pairs)
+    else:
+        plan = LLMPlan(device, hf_token, split=split_corpus(df, config, runtime.random_state))
+    if check_libraries:
+        _check_model(config, device, hf_token)
+    return plan
+
+
+def _check_model(config: LLMConfig, device: str, hf_token: str | None) -> None:
+    """Check the libraries and that the base model exists, reading only its small settings file."""
+    if config.mode == "causal_qlora" and device != "cuda":
+        raise StepExecutionError(
+            code="YAM-RUN-010",
+            origin="llm.mode",
+            cause="mode='causal_qlora' requires a CUDA-enabled GPU with bitsandbytes.",
+            hint="Run on a GPU (e.g., Colab T4/L4/A100) or use mode='causal_lora'.",
+        )
+    needs_peft = config.lora.enabled or config.mode != "encoder_classification"
+    transformers = _require_llm_deps(config.mode, require_peft=needs_peft)["transformers"]
+    try:
+        transformers.AutoConfig.from_pretrained(config.base_model, token=hf_token)
+    except (OSError, ValueError) as exc:
+        if "does not appear to have a file named config.json" in str(exc):
+            return  # an adapter: transformers finds its base model when it loads it
+        raise ConfigError(
+            code="YAM-CFG-014",
+            origin="llm.base_model",
+            cause=f"Cannot open the model '{config.base_model}': {str(exc).strip().splitlines()[0]}",
+            hint="Use the ID of a Hugging Face model or a local folder. "
+            "Private and gated models also need hf_token_env.",
+        ) from exc
+
+
+def _collect_artifacts(
+    folder: Path, adapter_dir: Path | None, prompt_benchmark: PromptBenchmarkSummary | None
+) -> dict[str, dict[str, str]]:
+    """List the files of a run with their SHA-256."""
+    files = {"meta": folder / "llm_meta.json", "metrics": folder / "llm_metrics.csv"}
+    if adapter_dir is not None:
+        files |= {f"adapter_{path.name}": path for path in sorted(adapter_dir.iterdir()) if path.name in MODEL_FILES}
+    artifacts = {name: {"path": str(path), "sha256": sha256_file(path)} for name, path in files.items()}
+    if prompt_benchmark is not None:
+        artifacts |= {f"prompt_benchmark_{name}": info for name, info in prompt_benchmark.artifacts.items()}
+    return artifacts
+
+
+def _save_adapter(model: Any, tokenizer: Any, adapter_dir: Path) -> None:
+    """Save the trained weights. Those of an earlier run could be of another kind, so they go first."""
+    adapter_dir.mkdir(parents=True, exist_ok=True)
+    for name in MODEL_FILES:
+        (adapter_dir / name).unlink(missing_ok=True)
+    model.save_pretrained(adapter_dir)
+    tokenizer.save_pretrained(adapter_dir)
+
+
 def run_llm_finetuning(
     df: pd.DataFrame,
     config: LLMConfig,
@@ -951,21 +1017,11 @@ def run_llm_finetuning(
     out_path.mkdir(parents=True, exist_ok=True)
     adapter_dir = out_path / "adapter"
 
-    hw = detect_hardware(runtime.device, probe_gpu=(runtime.device != "cpu"))
-    torch_device = resolve_backend_device(runtime.device, backend="torch", hardware=hw)
-    hf_token: str | None = None
-    if config.hf_token_env:
-        hf_token = os.environ.get(config.hf_token_env, "").strip()
-        if not hf_token:
-            raise ConfigError(
-                code="YAM-CFG-002",
-                origin="llm.hf_token_env",
-                cause=f"Required HF token environment variable '{config.hf_token_env}' is not set.",
-                hint=f"Export '{config.hf_token_env}' before running the LLM stage (or omit llm.hf_token_env for ungated models).",
-            )
+    plan = plan_llm(df, config, runtime, check_libraries=backend_fn is None)
+    torch_device, hf_token = plan.device, plan.hf_token
 
     if config.task == "instruction_sft":
-        train_pairs, eval_pairs = _split_instruction_sft_pairs(df, config, runtime)
+        train_pairs, eval_pairs = plan.train_pairs, plan.eval_pairs
         if backend_fn is not None:
             raw_out = backend_fn(
                 train_pairs=train_pairs,
@@ -1059,30 +1115,8 @@ def run_llm_finetuning(
         meta_path = out_path / "llm_meta.json"
         meta_path.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
 
-        artifacts: dict[str, dict[str, str]] = {
-            "meta": {"path": str(meta_path), "sha256": sha256_file(meta_path)},
-            "metrics": {
-                "path": str(out_path / "llm_metrics.csv"),
-                "sha256": sha256_file(out_path / "llm_metrics.csv"),
-            },
-        }
-        if adapter_dir.is_dir():
-            for file_p in sorted(adapter_dir.iterdir()):
-                if file_p.is_file() and file_p.name in {
-                    "adapter_config.json",
-                    "adapter_model.safetensors",
-                    "adapter_model.bin",
-                    "config.json",
-                    "model.safetensors",
-                    "pytorch_model.bin",
-                }:
-                    artifacts[f"adapter_{file_p.name}"] = {
-                        "path": str(file_p),
-                        "sha256": sha256_file(file_p),
-                    }
-        if prompt_bench is not None:
-            for k, v in prompt_bench.artifacts.items():
-                artifacts[f"prompt_benchmark_{k}"] = v
+        saved = config.save_adapter and adapter_dir.is_dir()
+        artifacts = _collect_artifacts(out_path, adapter_dir if saved else None, prompt_bench)
 
         hardware_stats = {
             "device_used": torch_device,
@@ -1100,41 +1134,13 @@ def run_llm_finetuning(
             metrics=metrics,
             epoch_history=list(raw_out.get("epoch_history", [])),
             artifacts=artifacts,
-            adapter_dir=adapter_dir if adapter_dir.is_dir() else None,
+            adapter_dir=adapter_dir if saved else None,
             hardware_stats=hardware_stats,
             prompt_benchmark=prompt_bench,
         )
 
-    if config.split.strategy == "temporal":
-        split = split_train_test_temporal(
-            df,
-            title_column=config.title_column,
-            content_column=config.content_column,
-            label_column=config.label_column,
-            date_column=config.split.date_column,
-            cutoff_date=config.split.cutoff_date,
-            test_size=config.test_size,
-            missing_date_policy=config.split.missing_date_policy,
-            random_state=runtime.random_state,
-            balance_scope=config.balance_scope,
-            balance_strategy=config.balance_strategy,
-            min_class_samples=config.min_class_samples,
-            max_elements=config.elements,
-        )
-    else:
-        split = split_train_test_leak_free(
-            df,
-            title_column=config.title_column,
-            content_column=config.content_column,
-            label_column=config.label_column,
-            test_size=config.test_size,
-            random_state=runtime.random_state,
-            balance_scope=config.balance_scope,
-            balance_strategy=config.balance_strategy,
-            min_class_samples=config.min_class_samples,
-            max_elements=config.elements,
-        )
-
+    split = plan.split
+    assert split is not None
     if backend_fn is not None:
         raw_out = backend_fn(
             split=split,
@@ -1319,30 +1325,8 @@ def run_llm_finetuning(
     meta_path = out_path / "llm_meta.json"
     meta_path.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
 
-    artifacts: dict[str, dict[str, str]] = {
-        "meta": {"path": str(meta_path), "sha256": sha256_file(meta_path)},
-        "metrics": {
-            "path": str(out_path / "llm_metrics.csv"),
-            "sha256": sha256_file(out_path / "llm_metrics.csv"),
-        },
-    }
-    if adapter_dir.is_dir():
-        for file_p in sorted(adapter_dir.iterdir()):
-            if file_p.is_file() and file_p.name in {
-                "adapter_config.json",
-                "adapter_model.safetensors",
-                "adapter_model.bin",
-                "config.json",
-                "model.safetensors",
-                "pytorch_model.bin",
-            }:
-                artifacts[f"adapter_{file_p.name}"] = {
-                    "path": str(file_p),
-                    "sha256": sha256_file(file_p),
-                }
-    if prompt_bench_cls is not None:
-        for k, v in prompt_bench_cls.artifacts.items():
-            artifacts[f"prompt_benchmark_{k}"] = v
+    saved = config.save_adapter and adapter_dir.is_dir()
+    artifacts = _collect_artifacts(out_path, adapter_dir if saved else None, prompt_bench_cls)
 
     hardware_stats = {
         "device_used": torch_device,
@@ -1365,7 +1349,7 @@ def run_llm_finetuning(
         label_classes=label_classes,
         failures_df=pd.DataFrame(failure_rows),
         artifacts=artifacts,
-        adapter_dir=adapter_dir if adapter_dir.is_dir() else None,
+        adapter_dir=adapter_dir if saved else None,
         dropped_classes=split.dropped_classes,
         hardware_stats=hardware_stats,
         prompt_benchmark=prompt_bench_cls,

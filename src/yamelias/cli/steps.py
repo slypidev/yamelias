@@ -7,6 +7,7 @@ import sys
 import click
 
 from yamelias.cli.classify import classify_cli
+from yamelias.cli.llm import llm_cli
 from yamelias.cli.preprocess import preprocess_cli
 from yamelias.cli.runner import StageName, run_pipeline
 from yamelias.cli.topic import topic_cli
@@ -25,13 +26,6 @@ def _run_single_stage(config_path: str, stage: StageName) -> None:
         f"[{stage}] Completed {result['run_id']} ({result['corpus_rows']} corpus rows). "
         f"Manifest: {result['manifest']}"
     )
-
-
-@click.command("yamelias-llm")
-@click.argument("config_path", type=click.Path(exists=False))
-def llm_cli(config_path: str) -> None:
-    """Run ONLY the LLM fine-tuning stage for CONFIG_PATH."""
-    _run_single_stage(config_path, "llm")
 
 
 @click.command("yamelias-rag")

@@ -9,6 +9,7 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
+from yamelias.core.config import ClassificationConfig, LLMConfig
 from yamelias.core.errors import ConfigError, DataError
 from yamelias.preprocessing.transforms import normalized_text_hash
 
@@ -490,4 +491,36 @@ def split_train_test_temporal(
         train_dates=train_dates,
         test_dates=test_dates,
         dropped_classes=dropped_classes,
+    )
+
+
+def split_corpus(df: pd.DataFrame, config: ClassificationConfig | LLMConfig, random_state: int) -> SplitBundle:
+    """Split the rows into training and test as the settings of a step say."""
+    if config.split.strategy == "temporal":
+        return split_train_test_temporal(
+            df,
+            title_column=config.title_column,
+            content_column=config.content_column,
+            label_column=config.label_column,
+            date_column=config.split.date_column,
+            cutoff_date=config.split.cutoff_date,
+            test_size=config.test_size,
+            missing_date_policy=config.split.missing_date_policy,
+            random_state=random_state,
+            balance_scope=config.balance_scope,
+            balance_strategy=config.balance_strategy,
+            min_class_samples=config.min_class_samples,
+            max_elements=config.elements,
+        )
+    return split_train_test_leak_free(
+        df,
+        title_column=config.title_column,
+        content_column=config.content_column,
+        label_column=config.label_column,
+        test_size=config.test_size,
+        random_state=random_state,
+        balance_scope=config.balance_scope,
+        balance_strategy=config.balance_strategy,
+        min_class_samples=config.min_class_samples,
+        max_elements=config.elements,
     )
