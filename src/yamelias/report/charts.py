@@ -100,8 +100,8 @@ def _base_layout(*, title: str, height: int = 400) -> dict[str, Any]:
             "orientation": "h",
             "yanchor": "bottom",
             "y": 1.02,
-            "xanchor": "right",
-            "x": 1.0,
+            "xanchor": "left",
+            "x": 0.0,
         },
     }
 
@@ -736,7 +736,7 @@ def build_run_comparison_chart(
         )
     )
     fig.update_layout(
-        **_base_layout(title="Side-by-Side Test F1 Comparison (Run A vs Run B)", height=400),
+        **_base_layout(title="Side-by-Side Test F1 Comparison (Run A vs Run B)", height=460),
         barmode="group",
         xaxis_title="Pipeline (Vectorizer · Model)",
         yaxis_title="Test F1 Macro",

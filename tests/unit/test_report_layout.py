@@ -266,8 +266,12 @@ class ReportLayout(unittest.TestCase):
         samples = sample_charts()
         builders = {name for name, _ in inspect.getmembers(charts, inspect.isfunction) if name.startswith("build_")}
         self.assertEqual(set(samples), builders, "Every chart needs an example in sample_charts().")
-        found = inspect_pages(self.browser, {name: self.chart_page(name, figs) for name, figs in samples.items()})
-        self.assertEqual(len(found), len(samples) * len(WIDTHS))
+        pages = {name: self.chart_page(name, figures) for name, figures in samples.items()}
+        for name, figures in samples.items():  # other systems have wider letters
+            wider = [figure.update_layout(font_size=13) for figure in figures]
+            pages[f"{name} with wider letters"] = self.chart_page(name, wider)
+        found = inspect_pages(self.browser, pages)
+        self.assertEqual(len(found), len(pages) * len(WIDTHS))
         for name, result in found.items():
             with self.subTest(chart=name):
                 self.assertTrue(result["charts"], "The chart was not drawn.")

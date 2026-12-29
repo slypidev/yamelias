@@ -555,7 +555,9 @@
       width: 100%;
       min-width: 640px; /* on a phone, scroll sideways instead of squeezing the labels */
       min-height: 300px;
+      margin-top: 28px; /* a row for the toolbar: a long legend takes all the space above the chart */
     }
+    .yamelias-plotly .modebar-container { top: -28px !important; }
     .plotly-fallback {
       margin: 0.5rem;
       color: var(--muted);
