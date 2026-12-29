@@ -23,8 +23,13 @@ from yamelias.cli.step_command import (
 from yamelias.core.config import LLMConfig, RuntimeConfig
 
 STEP = "llm"
-SETTINGS = StepSettings(STEP, LLMConfig, runtime=frozenset({"random_state", "device"}))
-RESULT_FILES = ("llm_metrics.csv", "llm_meta.json")
+SETTINGS = StepSettings(
+    STEP,
+    LLMConfig,
+    runtime=frozenset({"random_state", "device"}),
+    no_effect=frozenset({"qlora.load_in_4bit"}),  # false is always refused
+)
+RESULTS = ("llm_metrics.csv", "llm_meta.json", "adapter", "prompt_benchmark")
 # Speeds and times change in every run: they are in llm_metrics.csv and in the report.
 QUALITY = (
     "test_f1_macro", "test_accuracy", "f1_gap", "unparsed_predictions", "eval_loss", "eval_perplexity",
@@ -64,8 +69,8 @@ def llm_cli(
         file = require_input(input_file)
         if output_dir:
             folder = check_output_dir(output_dir, STEP)
-            protect_run(folder, RESULT_FILES)
-            protect_inputs([file, settings.base_model], [folder / name for name in (*RESULT_FILES, "adapter")])
+            protect_run(folder, ("manifest.json", *RESULTS))
+            protect_inputs([file, settings.base_model], [folder / name for name in RESULTS])
         if check:
             return check_input(file, settings, runtime)
         return fine_tune(file, settings, runtime, output_dir)

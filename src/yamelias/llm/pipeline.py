@@ -62,6 +62,19 @@ MODEL_FILES = {
     "model.safetensors",
     "pytorch_model.bin",
 }
+# Everything a saved model or tokenizer can consist of, big models in several parts included.
+SAVED_FILES = (
+    *MODEL_FILES,
+    "model*.safetensors*",
+    "pytorch_model*.bin*",
+    "generation_config.json",
+    "tokenizer*",
+    "vocab.*",
+    "merges.txt",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "chat_template.jinja",
+)
 
 
 @dataclass
@@ -715,6 +728,45 @@ def _split_instruction_sft_pairs(
     return pairs[:-n_eval], pairs[-n_eval:]
 
 
+def _encode_sft_pairs(
+    items: list[tuple[str, str]], tokenizer: Any, config: LLMConfig
+) -> tuple[list[dict[str, list[int]]], int]:
+    """Turn (prompt, answer) pairs into tokens. A pair whose answer does not fit in max_length is left out."""
+    eos_id = tokenizer.eos_token_id
+    sys_prompt = config.prompt_benchmark.system_prompt
+    rows: list[dict[str, list[int]]] = []
+    tok_count = 0
+    for user_p, target_r in items:
+        target_ids = tokenizer.encode(target_r, add_special_tokens=False)
+        if eos_id is not None:
+            target_ids = target_ids + [int(eos_id)]
+        reserve = min(len(target_ids), max(16, config.max_length // 2))
+        trimmed_p = truncate_instruction_prompt(
+            user_p,
+            tokenizer,
+            max_length=config.max_length,
+            system_prompt=sys_prompt,
+            reserve_tokens=reserve,
+        )
+        prompt_str, _ = format_instruction_sft_example(
+            trimmed_p, target_r, system_prompt=sys_prompt
+        )
+        prompt_ids = tokenizer.encode(prompt_str, add_special_tokens=True)
+        input_ids = (prompt_ids + target_ids)[: config.max_length]
+        labels_ids = ([-100] * len(prompt_ids) + target_ids)[: config.max_length]
+        if not any(lbl != -100 for lbl in labels_ids):
+            continue
+        tok_count += len(input_ids)
+        rows.append(
+            {
+                "input_ids": input_ids,
+                "attention_mask": [1] * len(input_ids),
+                "labels": labels_ids,
+            }
+        )
+    return rows, tok_count
+
+
 def _run_hf_instruction_sft_backend(
     train_pairs: list[tuple[str, str]],
     eval_pairs: list[tuple[str, str]],
@@ -758,53 +810,10 @@ def _run_hf_instruction_sft_backend(
     model = _apply_lora_adapter(model, config, peft_mod=peft_mod, task_type_name="CAUSAL_LM")
     trainable_params, total_params, trainable_pct = _count_trainable_params(model)
 
-    eos_id = tokenizer.eos_token_id
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
-    sys_prompt = config.prompt_benchmark.system_prompt
 
-    def _encode_pairs(items: list[tuple[str, str]]) -> tuple[list[dict[str, list[int]]], int]:
-        rows: list[dict[str, list[int]]] = []
-        tok_count = 0
-        for user_p, target_r in items:
-            target_ids = tokenizer.encode(target_r, add_special_tokens=False)
-            if eos_id is not None:
-                target_ids = target_ids + [int(eos_id)]
-            reserve = min(len(target_ids), max(16, config.max_length // 2))
-            trimmed_p = truncate_instruction_prompt(
-                user_p,
-                tokenizer,
-                max_length=config.max_length,
-                system_prompt=sys_prompt,
-                reserve_tokens=reserve,
-            )
-            prompt_str, _ = format_instruction_sft_example(
-                trimmed_p, target_r, system_prompt=sys_prompt
-            )
-            prompt_ids = tokenizer.encode(prompt_str, add_special_tokens=True)
-            input_ids = (prompt_ids + target_ids)[: config.max_length]
-            labels_ids = ([-100] * len(prompt_ids) + target_ids)[: config.max_length]
-            if not any(lbl != -100 for lbl in labels_ids):
-                continue
-            tok_count += len(input_ids)
-            rows.append(
-                {
-                    "input_ids": input_ids,
-                    "attention_mask": [1] * len(input_ids),
-                    "labels": labels_ids,
-                }
-            )
-        return rows, tok_count
-
-    train_rows, train_subword_tokens = _encode_pairs(train_pairs)
-    eval_rows, eval_subword_tokens = _encode_pairs(eval_pairs)
-    if not train_rows:
-        raise DataError(
-            code="YAM-DAT-006",
-            origin="llm.instruction_sft",
-            cause="Zero trainable instruction SFT examples remained within llm.max_length.",
-            hint="Increase llm.max_length or shorten system_prompt / input prompts.",
-        )
-
+    train_rows, train_subword_tokens = _encode_sft_pairs(train_pairs, tokenizer, config)
+    eval_rows, eval_subword_tokens = _encode_sft_pairs(eval_pairs, tokenizer, config)
     class _InstrDataset(torch.utils.data.Dataset):
         def __init__(self, items: list[dict[str, list[int]]]) -> None:
             self._items = items
@@ -952,13 +961,13 @@ def plan_llm(
     else:
         plan = LLMPlan(device, hf_token, split=split_corpus(df, config, runtime.random_state))
     if check_libraries:
-        _check_model(config, device, hf_token)
+        _check_model(plan, config)
     return plan
 
 
-def _check_model(config: LLMConfig, device: str, hf_token: str | None) -> None:
-    """Check the libraries and that the base model exists, reading only its small settings file."""
-    if config.mode == "causal_qlora" and device != "cuda":
+def _check_model(plan: LLMPlan, config: LLMConfig) -> None:
+    """Check the libraries and the base model, reading only its small settings and tokenizer files."""
+    if config.mode == "causal_qlora" and plan.device != "cuda":
         raise StepExecutionError(
             code="YAM-RUN-010",
             origin="llm.mode",
@@ -968,17 +977,45 @@ def _check_model(config: LLMConfig, device: str, hf_token: str | None) -> None:
     needs_peft = config.lora.enabled or config.mode != "encoder_classification"
     transformers = _require_llm_deps(config.mode, require_peft=needs_peft)["transformers"]
     try:
-        transformers.AutoConfig.from_pretrained(config.base_model, token=hf_token)
+        adapter = transformers.utils.find_adapter_config_file(config.base_model, token=plan.hf_token)
+        if adapter:
+            original = json.loads(Path(adapter).read_text(encoding="utf-8")).get("base_model_name_or_path")
+            raise ConfigError(
+                code="YAM-CFG-014",
+                origin="llm.base_model",
+                cause=f"'{config.base_model}' is an adapter: training would start again and lose what it learned.",
+                hint=f"Use the model it was made from: {original}.",
+            )
+        model_config = transformers.AutoConfig.from_pretrained(config.base_model, token=plan.hf_token)
+        if plan.train_pairs:
+            tokenizer = transformers.AutoTokenizer.from_pretrained(config.base_model, token=plan.hf_token)
     except (OSError, ValueError) as exc:
-        if "does not appear to have a file named config.json" in str(exc):
-            return  # an adapter: transformers finds its base model when it loads it
+        reason = (str(exc).strip() or type(exc).__name__).splitlines()[0]
         raise ConfigError(
             code="YAM-CFG-014",
             origin="llm.base_model",
-            cause=f"Cannot open the model '{config.base_model}': {str(exc).strip().splitlines()[0]}",
+            cause=f"Cannot open the model '{config.base_model}': {reason}",
             hint="Use the ID of a Hugging Face model or a local folder. "
             "Private and gated models also need hf_token_env.",
         ) from exc
+    encoder = config.mode == "encoder_classification"
+    kind = "SEQUENCE_CLASSIFICATION" if encoder else "CAUSAL_LM"
+    if type(model_config) not in getattr(transformers, f"MODEL_FOR_{kind}_MAPPING"):
+        raise ConfigError(
+            code="YAM-CFG-014",
+            origin="llm.base_model",
+            cause=f"The model '{config.base_model}' ({model_config.model_type}) cannot be trained with mode='{config.mode}'.",
+            hint="Use a model that classifies text, such as distilbert-base-uncased."
+            if encoder
+            else "Use a model that writes text, such as Qwen/Qwen2.5-0.5B-Instruct.",
+        )
+    if plan.train_pairs and not any(_encode_sft_pairs([pair], tokenizer, config)[0] for pair in plan.train_pairs):
+        raise DataError(
+            code="YAM-DAT-006",
+            origin="llm.instruction_sft",
+            cause="Zero trainable instruction SFT examples remained within llm.max_length.",
+            hint="Increase llm.max_length or shorten system_prompt / input prompts.",
+        )
 
 
 def _collect_artifacts(
@@ -987,7 +1024,7 @@ def _collect_artifacts(
     """List the files of a run with their SHA-256."""
     files = {"meta": folder / "llm_meta.json", "metrics": folder / "llm_metrics.csv"}
     if adapter_dir is not None:
-        files |= {f"adapter_{path.name}": path for path in sorted(adapter_dir.iterdir()) if path.name in MODEL_FILES}
+        files |= {f"adapter_{path.name}": path for path in sorted(adapter_dir.iterdir()) if path.is_file() and path.name in MODEL_FILES}
     artifacts = {name: {"path": str(path), "sha256": sha256_file(path)} for name, path in files.items()}
     if prompt_benchmark is not None:
         artifacts |= {f"prompt_benchmark_{name}": info for name, info in prompt_benchmark.artifacts.items()}
@@ -995,10 +1032,10 @@ def _collect_artifacts(
 
 
 def _save_adapter(model: Any, tokenizer: Any, adapter_dir: Path) -> None:
-    """Save the trained weights. Those of an earlier run could be of another kind, so they go first."""
+    """Save the trained model. The files of an earlier one go first: they could be of another kind."""
     adapter_dir.mkdir(parents=True, exist_ok=True)
-    for name in MODEL_FILES:
-        (adapter_dir / name).unlink(missing_ok=True)
+    for path in {path for name in SAVED_FILES for path in adapter_dir.glob(name) if path.is_file()}:
+        path.unlink()
     model.save_pretrained(adapter_dir)
     tokenizer.save_pretrained(adapter_dir)
 

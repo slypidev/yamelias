@@ -5,8 +5,11 @@ A step joins STEP_COMMANDS when it gets a CLI of its own.
 
 import contextlib
 import json
+import os
+import shutil
 import tempfile
 import unittest
+from importlib.util import find_spec
 from pathlib import Path
 from unittest import mock
 
@@ -657,6 +660,7 @@ class LLMCommand(ContractCase):
         """Really check the model, with a stand-in for transformers: it may not be installed."""
         self._check_model.side_effect = _check_model
         transformers = mock.Mock()
+        transformers.utils.find_adapter_config_file.return_value = None
         transformers.AutoConfig.from_pretrained.side_effect = OSError(message)
         return mock.patch("yamelias.llm.pipeline._require_llm_deps", return_value={"transformers": transformers})
 
@@ -704,15 +708,55 @@ class LLMCommand(ContractCase):
                         self.assertIn(expected, str(error))
         self._run_hf_encoder_backend.assert_not_called()
 
-    def test_an_adapter_can_be_the_base_model(self) -> None:
-        with self.opening_the_model_fails("x does not appear to have a file named config.json. Checkout 'y'"):
-            self.assertEqual(self.run_json("--check")["status"], "ok")
+    @unittest.skipUnless(find_spec("transformers") and find_spec("peft"), "Needs yamelias[llm]")
+    def test_the_model_must_fit_the_work(self) -> None:
+        """With the real library and tiny local models: what it accepts changes between versions."""
+        from tokenizers import Tokenizer, models, pre_tokenizers
+        from transformers import DistilBertConfig, OPTConfig, PreTrainedTokenizerFast
+
+        self._check_model.side_effect = _check_model
+        words = Tokenizer(models.WordLevel({"[UNK]": 0, "[EOS]": 1}, unk_token="[UNK]"))
+        words.pre_tokenizer = pre_tokenizers.Whitespace()
+        OPTConfig().save_pretrained("opt")
+        PreTrainedTokenizerFast(tokenizer_object=words, eos_token="[EOS]").save_pretrained("opt")
+        DistilBertConfig().save_pretrained("distilbert")
+        Path("empty").mkdir()
+        Path("adapter").mkdir()
+        Path("adapter/adapter_config.json").write_text('{"base_model_name_or_path": "opt", "peft_type": "LORA"}')
+        causal, encoder = "mode=causal_lora", "mode=encoder_classification"
+        for model, mode, problem in (
+            ("opt", causal, None),
+            ("distilbert", encoder, None),
+            ("adapter", causal, "start again"),  # it would silently lose what it learned
+            ("distilbert", causal, "cannot be trained"),
+            ("empty", encoder, "empty"),
+        ):
+            with self.subTest(model=model, mode=mode), mock.patch.dict(os.environ, HF_HUB_OFFLINE="1"):
+                result = self.run_json("--set", f"base_model={model}", "--set", mode, "--check", code=int(bool(problem)))
+                if problem:
+                    self.assertEqual(result["error"]["code"], "YAM-CFG-014", result)
+                    self.assertIn(problem, result["error"]["cause"])
+        answers = ("base_model=opt", causal, "task=instruction_sft", "target_column=label")
+        options = [part for option in answers for part in ("--set", option)]
+        self.run_json(*options, "--check")
+        long_prompt = f"prompt_benchmark.system_prompt={'word ' * 40}"
+        error = self.run_json(*options, "--set", "max_length=16", "--set", long_prompt, "--check", code=1)["error"]
+        self.assertEqual(error["code"], "YAM-DAT-006")
+
+    def test_a_problem_without_a_message_is_still_explained(self) -> None:
+        with self.opening_the_model_fails(""):
+            self.assertIn("OSError", self.run_json("--check", code=1)["error"]["cause"])
 
     def test_an_old_adapter_is_not_reported_as_new(self) -> None:
         first = self.run_json("--output-dir", "out")["files"]
         self.assertIn("adapter_config.json", first)
-        Path("out/adapter/adapter_model.safetensors").touch()  # of another kind of training
+        old = ("adapter_model.safetensors", "model-00001-of-00002.safetensors", "chat_template.jinja", "vocab.txt")
+        for name in (*old, "my_notes.txt"):
+            Path("out/adapter", name).touch()
+        Path("out/adapter/config.bin").mkdir()
         self.assertNotIn("adapter_adapter_model.safetensors", self.run_json("--output-dir", "out")["files"])
+        self.assertEqual([name for name in old if Path("out/adapter", name).exists()], [])
+        self.assertTrue(Path("out/adapter/my_notes.txt").exists())
         files = self.run_json("--set", "save_adapter=false", "--output-dir", "out")["files"]
         self.assertFalse([name for name in files if name.startswith("adapter")])
 
@@ -720,14 +764,25 @@ class LLMCommand(ContractCase):
         self.run_json("--output-dir", "out")
         error = self.run_json("--set", "base_model=out/adapter", "--output-dir", "out", code=1)["error"]
         self.assertIn("adapter", error["cause"])
-        Path("run").mkdir()
-        Path("run", "llm_metrics.csv").touch()
-        self.assertIn("pipeline run", self.run_json("--output-dir", "run", code=1)["error"]["cause"])
+        for file in ("llm_metrics.csv", "manifest.json", "adapter/adapter_model.safetensors", "prompt_benchmark/x.csv"):
+            folder = Path(file.replace("/", "_"))
+            Path(folder, file).parent.mkdir(parents=True)
+            Path(folder, file).touch()
+            for extra in ((), ("--check",)):
+                with self.subTest(file=file, extra=extra):
+                    error = self.run_json("--output-dir", str(folder), *extra, code=1)["error"]
+                    self.assertIn("not made by this command", error["cause"])
+        for file in ("out/adapter/config.json", "out/prompt_benchmark/results.csv"):
+            Path(file).parent.mkdir(exist_ok=True)
+            shutil.copy("data.csv", file)
+            with self.subTest(input=file):
+                error = self.json(llm_cli, "--input", file, *self.BASE, "--output-dir", "out", code=1)["error"]
+                self.assertEqual(error["origin"], "--output-dir")
 
     def test_options_without_effect_are_not_offered(self) -> None:
         offered = {item["option"] for item in self.json(llm_cli, "--describe")["options"]}
         self.assertLessEqual({"lora.r", "prompt_benchmark.prompts[].prompt", "runtime.device"}, offered)
-        self.assertFalse({"enabled", "runtime.n_jobs", "runtime.cache_pipelines"} & offered)
+        self.assertFalse({"enabled", "runtime.n_jobs", "runtime.cache_pipelines", "qlora.load_in_4bit"} & offered)
 
 
 if __name__ == "__main__":

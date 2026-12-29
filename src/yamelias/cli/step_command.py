@@ -263,25 +263,26 @@ def require_output_dir(output_dir: str | None, step: str) -> Path:
 
 
 def protect_inputs(inputs: Iterable[str], results: Iterable[Path]) -> None:
-    """Refuse to replace an input file with a result."""
-    files = {Path(file).resolve() for file in inputs}
+    """Refuse to replace an input with a result, or with a file inside a result folder."""
+    resolved = [Path(file).resolve() for file in inputs]
+    files = {path for file in resolved for path in (file, *file.parents)}
     for result in (path for path in results if path.resolve() in files):
         raise ConfigError(
             code="YAM-CFG-012",
             origin="--output-dir",
-            cause=f"The result would replace the input file '{result}'.",
+            cause=f"The result would replace the input '{result}'.",
             hint="Choose another folder.",
         )
 
 
 def protect_run(folder: Path, results: Iterable[str]) -> None:
-    """Refuse to write among the results of a pipeline run, which were not made by this command."""
+    """Refuse to write among results that were not made by this command, such as those of a pipeline run."""
     if (folder / SETTINGS_FILE).exists() or not any(any(folder.glob(name)) for name in results):
         return
     raise ConfigError(
         code="YAM-CFG-012",
         origin="--output-dir",
-        cause=f"'{folder}' holds the results of a pipeline run.",
+        cause=f"'{folder}' holds results that were not made by this command, such as a pipeline run.",
         hint="Choose another folder.",
     )
 
