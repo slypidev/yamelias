@@ -8,11 +8,36 @@ from typing import Any
 
 import numpy as np
 from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.feature_extraction import text as sklearn_text
 
 from yamelias.core.errors import StepExecutionError
 from yamelias.core.hf import disable_hub_kernels_by_default
+from yamelias.core.words import split_tokens
 
 _LOGGER = logging.getLogger(__name__)
+# It cuts the words of Hindi or Thai.
+_DEFAULT_TOKEN_PATTERN = sklearn_text.TfidfVectorizer().token_pattern
+
+
+class _AnyScript:
+    """Split words in any script, unless the user chooses a ``tokenizer`` or a ``token_pattern``."""
+
+    def build_tokenizer(self) -> Callable[[str], list[str]]:
+        if self.tokenizer is None and self.token_pattern == _DEFAULT_TOKEN_PATTERN:
+            return split_tokens
+        return super().build_tokenizer()
+
+
+class TfidfVectorizer(_AnyScript, sklearn_text.TfidfVectorizer):
+    pass
+
+
+class CountVectorizer(_AnyScript, sklearn_text.CountVectorizer):
+    pass
+
+
+class HashingVectorizer(_AnyScript, sklearn_text.HashingVectorizer):
+    pass
 
 
 class SentenceTransformerVectorizer(BaseEstimator, TransformerMixin):

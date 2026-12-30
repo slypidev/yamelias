@@ -22,9 +22,9 @@ from yamelias.core.benchmark import (
 from yamelias.core.config import RAGGeneratorConfig
 from yamelias.core.errors import ConfigError, StepExecutionError
 from yamelias.core.hf import disable_hub_kernels_by_default, load_tokenizer
+from yamelias.core.words import split_sentences
 from yamelias.rag.store import RetrievedChunk, tokenize_for_retrieval
 
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 _CITATION_RE = re.compile(r"\[(\d+)\]")
 
 DeviceMode = Literal["auto", "cpu", "cuda"]
@@ -111,7 +111,7 @@ def _generate_extractive(
     scored_sentences: list[tuple[float, int, str]] = []
 
     for rank_idx, hit in enumerate(chunks, start=1):
-        sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(hit.chunk.text) if len(s.strip()) >= 12]
+        sentences = [s for s in split_sentences(hit.chunk.text) if len(s) >= 12]
         if not sentences:
             sentences = [hit.chunk.text.strip()]
         for sent in sentences:

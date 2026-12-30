@@ -31,6 +31,7 @@ from yamelias.core.config import (
 from yamelias.core.errors import ConfigError, DataError, StepExecutionError
 from yamelias.core.hf import disable_hub_kernels_by_default
 from yamelias.core.manifest import sha256_file
+from yamelias.core.words import split_words
 from yamelias.llm.formatting import format_instruction_prompt, truncate_instruction_prompt
 from yamelias.report.engine import ReportEngine
 
@@ -44,7 +45,6 @@ BenchmarkGenerateFn = Callable[[str, VariantName, LLMBenchmarkPrompt, LLMPromptB
 _FENCED_PY_RE = re.compile(r"```(?:python|py)\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _FENCED_ANY_RE = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
 _UNCLOSED_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*)$", re.DOTALL | re.IGNORECASE)
-_TOKEN_RE = re.compile(r"[^\W\d_]{2,}|[0-9]+", re.UNICODE)
 
 
 @dataclass(frozen=True)
@@ -141,8 +141,8 @@ def verify_python_ast(text: str) -> tuple[bool, str | None, set[str]]:
 def _token_f1(prediction: str, reference: str | None) -> float | None:
     if not reference or not reference.strip():
         return None
-    pred_toks = Counter(_TOKEN_RE.findall(str(prediction).lower()))
-    ref_toks = Counter(_TOKEN_RE.findall(str(reference).lower()))
+    pred_toks = Counter(split_words(prediction, min_digits=1))
+    ref_toks = Counter(split_words(reference, min_digits=1))
     if not pred_toks or not ref_toks:
         return 0.0
     overlap = sum((pred_toks & ref_toks).values())

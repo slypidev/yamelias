@@ -23,7 +23,6 @@ from sklearn.ensemble import (
     GradientBoostingClassifier,
     RandomForestClassifier,
 )
-from sklearn.feature_extraction.text import CountVectorizer, HashingVectorizer, TfidfVectorizer
 from sklearn.linear_model import LogisticRegression, RidgeClassifier, SGDClassifier
 from sklearn.metrics import (
     accuracy_score,
@@ -57,7 +56,12 @@ from yamelias.classification.ensemble import (
     run_ensemble_tournament,
 )
 from yamelias.classification.search import OptunaSearchRunner, build_halving_searcher
-from yamelias.classification.vectorizers import SentenceTransformerVectorizer
+from yamelias.classification.vectorizers import (
+    CountVectorizer,
+    HashingVectorizer,
+    SentenceTransformerVectorizer,
+    TfidfVectorizer,
+)
 from yamelias.core.benchmark import detect_hardware, resolve_backend_device
 from yamelias.core.config import (
     ClassificationConfig,

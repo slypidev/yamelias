@@ -4,24 +4,28 @@ from __future__ import annotations
 
 import base64
 import html
+import logging
 import re
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import ModuleType
 from typing import TYPE_CHECKING
 
 import pandas as pd
 
 from yamelias.core.config import WordcloudConfig
-from yamelias.core.errors import DataError, StepExecutionError
+from yamelias.core.errors import ConfigError, DataError, StepExecutionError
 from yamelias.core.manifest import sha256_file
+from yamelias.core.words import split_words
 from yamelias.report.engine import ReportEngine
 
 if TYPE_CHECKING:
     from PIL.Image import Image
 
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
-_TOKEN_RE = re.compile(r"[^\W\d_]{2,}", re.UNICODE)
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -48,14 +52,54 @@ def _safe_slug(raw: str) -> str:
 def _compute_frequencies(texts: list[str]) -> Counter[str]:
     counts: Counter[str] = Counter()
     for text in texts:
-        for tok in _TOKEN_RE.findall(str(text).lower()):
-            counts[tok] += 1
+        counts.update(split_words(text))
     return counts
 
 
-def _draw(frequencies: Counter[str], config: WordcloudConfig, random_state: int) -> Image:
+def _check_font(clouds: list[WordCounts], config: WordcloudConfig) -> None:
+    """Explain a font that cannot be read, and warn about words that will not look right."""
+    from PIL import features
+
+    shown = "".join(word for cloud in clouds for word, _ in cloud.frequencies.most_common(config.max_words))
+    letters = _font_letters(config.font_path)
+    missing = sorted({letter for letter in shown if ord(letter) not in letters})
+    if missing:
+        _LOGGER.warning(
+            "The font of the word clouds does not have %d of their letters, such as '%s': they are drawn as boxes. "
+            "Choose a font file of that language with font_path.",
+            len(missing),
+            "".join(missing[:5]),
+        )
+    needs_joining = any(
+        unicodedata.bidirectional(sign) in ("R", "AL") or unicodedata.category(sign) in ("Mn", "Mc") for sign in shown
+    )
+    if needs_joining and not features.check("raqm"):
+        _LOGGER.warning(
+            "Some words need their letters joined or written from right to left, as in Arabic, Hebrew or Hindi. "
+            "The Pillow library installed here cannot do it (it has no 'raqm'), so they look wrong in the images. "
+            "The counts and the list of top words are right."
+        )
+
+
+def _font_letters(font_path: str | None) -> set[int]:
+    from fontTools.ttLib import TTFont, TTLibError
+
+    file = font_path or _wordcloud_library().FONT_PATH
     try:
-        from wordcloud import WordCloud
+        with open(file, "rb") as stream, TTFont(stream, fontNumber=0, lazy=True) as font:
+            return set(font.getBestCmap() or ())
+    except (OSError, TTLibError) as exc:
+        raise ConfigError(
+            code="YAM-CFG-013",
+            origin="wordclouds.font_path",
+            cause=f"Cannot read the font '{file}': {exc}",
+            hint="Give the path of a .ttf, .otf or .ttc file on this computer.",
+        ) from exc
+
+
+def _wordcloud_library() -> ModuleType:
+    try:
+        from wordcloud import wordcloud
     except ImportError as exc:
         raise StepExecutionError(
             code="YAM-RUN-007",
@@ -63,9 +107,14 @@ def _draw(frequencies: Counter[str], config: WordcloudConfig, random_state: int)
             cause="Optional dependency 'wordcloud' is not installed.",
             hint="Install wordcloud support with: pip install wordcloud",
         ) from exc
+    return wordcloud
 
+
+def _draw(frequencies: Counter[str], config: WordcloudConfig, random_state: int) -> Image:
+    library = _wordcloud_library()
     try:
-        wc = WordCloud(
+        wc = library.WordCloud(
+            font_path=config.font_path,
             width=config.width,
             height=config.height,
             max_words=config.max_words,
@@ -119,6 +168,7 @@ def count_words(df: pd.DataFrame, config: WordcloudConfig) -> list[WordCounts]:
 
 def check_drawing(clouds: list[WordCounts], config: WordcloudConfig, *, random_state: int = 42) -> None:
     """Draw one cloud without saving it, to find wrong colors or a missing library."""
+    _check_font(clouds, config)
     for cloud in clouds[:1]:
         _draw(cloud.frequencies, config, random_state)
 
@@ -132,6 +182,8 @@ def generate_wordclouds(
 ) -> list[WordcloudArtifact]:
     """Generate corpus-wide and/or per-label wordcloud PNGs under ``output_dir``."""
     clouds = count_words(df, config)
+    if clouds:
+        _check_font(clouds, config)
     out_root = Path(output_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     artifacts: list[WordcloudArtifact] = []

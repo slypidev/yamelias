@@ -594,6 +594,7 @@ class WordcloudConfig(BaseModel):
     height: int = Field(default=400, ge=100, le=1600)
     background_color: str = "white"
     colormap: str = "viridis"
+    font_path: str | None = Field(default=None, min_length=1)
 
 
 _COLAB_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")

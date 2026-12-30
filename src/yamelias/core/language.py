@@ -103,10 +103,18 @@ def normalize_words(words: tuple[str, ...], language: str = DEFAULT_LANGUAGE) ->
 
 
 @lru_cache(maxsize=1)
-def word_characters() -> str:
-    """The inside of a regex ``[...]`` for letters in any script. ``\\w`` leaves out the vowel signs of Hindi or Thai."""
+def combining_marks() -> str:
+    """Return the signs that are written on a letter, such as the vowels of Hindi, Thai or Arabic.
+
+    The two signs that choose how an emoji looks are left out, because they are not part of words.
+    """
     marks = (chr(code) for code in range(sys.maxunicode + 1) if unicodedata.category(chr(code)) in ("Mn", "Mc"))
-    return r"\w" + "".join(marks)
+    return "".join(mark for mark in marks if mark not in "\ufe0e\ufe0f")
+
+
+def word_characters() -> str:
+    """The inside of a regex ``[...]`` for letters in any script. ``\\w`` leaves out the marks."""
+    return r"\w" + combining_marks()
 
 
 @lru_cache(maxsize=16)

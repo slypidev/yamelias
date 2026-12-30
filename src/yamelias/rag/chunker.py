@@ -10,8 +10,8 @@ import pandas as pd
 
 from yamelias.core.config import RAGChunkingConfig, RAGConfig
 from yamelias.core.errors import DataError
+from yamelias.core.words import split_sentences
 
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _WHITESPACE_RE = re.compile(r"\s+")
 
 
@@ -78,7 +78,7 @@ def _chunk_by_characters(text: str, size: int, overlap: int) -> list[str]:
 
 
 def _chunk_by_sentences(text: str, size: int, overlap: int) -> list[str]:
-    raw_sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(text) if s.strip()]
+    raw_sentences = split_sentences(text)
     if not raw_sentences:
         return [text]
 

@@ -1,0 +1,66 @@
+"""How a text is split into words and sentences. Every step that counts or looks up words uses this module.
+
+It works for any script that separates its words with spaces, and gives the same words as always for English.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from functools import lru_cache
+
+from yamelias.core.language import combining_marks
+
+# Bump it when split_words changes: what was saved with other words must be built again.
+WORDS_VERSION = 2
+
+# Full stops of Hindi, Arabic, Urdu, Armenian and Amharic, besides the usual ones.
+_SENTENCE_END_RE = re.compile(r"(?<=[.!?।॥؟۔։።])\s+|\n+")
+_ASCII_TOKENS_RE = re.compile(r"\w\w+")
+
+
+def _one_form(text: str) -> str:
+    """Write each word in one single way: accents inside their letter, and without the invisible joiners."""
+    return unicodedata.normalize("NFC", text).replace("\u200c", "").replace("\u200d", "")
+
+
+def _marks() -> str:
+    # The first part only makes it fast: the marks start at U+0300, and most characters come before.
+    return rf"(?![\x00-\u02ff])[{combining_marks()}]+"
+
+
+@lru_cache(maxsize=4)
+def _words_pattern(min_digits: int) -> re.Pattern[str]:
+    letter = r"[^\W\d_]"
+    number = rf"|[0-9]{{{min_digits},}}" if min_digits else ""
+    return re.compile(rf"{letter}(?:{letter}+|{_marks()})+{number}")
+
+
+@lru_cache(maxsize=4)
+def _ascii_words_pattern(min_digits: int) -> re.Pattern[str]:
+    return re.compile(r"[a-z]{2,}" + (rf"|[0-9]{{{min_digits},}}" if min_digits else ""))
+
+
+def split_words(text: object, *, min_digits: int = 0) -> list[str]:
+    """Return the words of two or more letters, in lowercase.
+
+    ``min_digits`` also returns the numbers with that many digits. By default they are left out.
+    """
+    lowered = str(text).lower()
+    if lowered.isascii():
+        return _ascii_words_pattern(min_digits).findall(lowered)
+    return _words_pattern(min_digits).findall(_one_form(lowered))
+
+
+@lru_cache(maxsize=1)
+def _tokens_pattern() -> re.Pattern[str]:
+    return re.compile(rf"\w(?:\w+|{_marks()})+")
+
+
+def split_tokens(text: str) -> list[str]:
+    r"""Split like scikit-learn's ``\w\w+``, where digits and ``_`` are part of a word, but in any script."""
+    return _ASCII_TOKENS_RE.findall(text) if text.isascii() else _tokens_pattern().findall(_one_form(text))
+
+
+def split_sentences(text: str) -> list[str]:
+    return [sentence for part in _SENTENCE_END_RE.split(text) if (sentence := part.strip())]

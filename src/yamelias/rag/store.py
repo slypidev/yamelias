@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
-import re
 import shutil
 import time
 from collections import Counter
@@ -27,9 +27,10 @@ from yamelias.core.config import (
 from yamelias.core.errors import DataError, StepExecutionError
 from yamelias.core.hf import disable_hub_kernels_by_default
 from yamelias.core.manifest import sha256_file
+from yamelias.core.words import WORDS_VERSION, split_words
 from yamelias.rag.chunker import RAGChunk
 
-_TOKEN_RE = re.compile(r"[^\W\d_]{2,}|[0-9]{2,}", re.UNICODE)
+_LOGGER = logging.getLogger(__name__)
 
 DeviceMode = Literal["auto", "cpu", "cuda"]
 EmbedFn = Callable[[list[str]], np.ndarray]
@@ -37,8 +38,8 @@ RerankFn = Callable[[str, list[str]], list[float]]
 
 
 def tokenize_for_retrieval(text: str) -> list[str]:
-    """Unicode-aware alphanumeric tokenizer shared across TF-IDF and BM25."""
-    return _TOKEN_RE.findall(str(text).lower())
+    """Return the words and numbers that TF-IDF and BM25 look up."""
+    return split_words(text, min_digits=2)
 
 
 @dataclass(frozen=True)
@@ -134,10 +135,16 @@ class TfidfChunkEmbedder:
             "vocabulary": self.vocabulary,
             "idf": [float(v) for v in self.idf.tolist()],
             "max_features": int(self.max_features),
+            "words_version": WORDS_VERSION,
         }
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> TfidfChunkEmbedder:
+        if payload.get("words_version") != WORDS_VERSION:
+            _LOGGER.warning(
+                "This RAG index was made by another version of yamelias, which split some words differently. "
+                "Build it again if its texts are not in English: searches may miss words."
+            )
         vocab = {str(k): int(v) for k, v in payload["vocabulary"].items()}
         idf = np.asarray(payload["idf"], dtype=np.float32)
         return cls(vocabulary=vocab, idf=idf, max_features=int(payload.get("max_features", 20000)))
