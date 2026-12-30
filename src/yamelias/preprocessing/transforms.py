@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import unicodedata
 from collections.abc import Collection, Iterable
@@ -10,13 +11,14 @@ from functools import lru_cache
 from typing import Any
 
 from yamelias.core.config import DatasetCleaningConfig
-from yamelias.core.errors import ConfigError
+from yamelias.core.errors import ConfigError, StepExecutionError
 from yamelias.core.language import (
     DEFAULT_LANGUAGE,
     Language,
     expand_contractions,
     expand_english_contractions,
     get_language,
+    load_english_contractions,
     load_stopwords,
     lowercase,
     normalize_words,
@@ -24,6 +26,8 @@ from yamelias.core.language import (
     word_characters,
 )
 from yamelias.preprocessing.language import can_detect, matches_language
+
+_LOGGER = logging.getLogger(__name__)
 
 _URL_RE = re.compile(
     r"(?:https?://\S+|www\.\S+|pic\.twitter\.com/\S+|t\.co/\S+)",
@@ -40,6 +44,7 @@ _TRANSFORMS_OF_OPTION = {
     "filter_language": {"filter_language", "filter_english_language"},
     "fix_contractions": {"fix_contractions"},
     "remove_stopwords": {"remove_stopwords"},
+    "lowercase": {"lowercase"},
 }
 
 
@@ -159,13 +164,34 @@ def normalize_characters(text: str, *, preserve_emojis: bool = True, language: s
     return _NON_ASCII_ALLOWED_RE.sub(_replace_span, text)
 
 
+@lru_cache(maxsize=1)
+def _warn_contractions_kept(problem: str) -> None:
+    """Tell it only once, and not for every text."""
+    _LOGGER.warning("English contractions such as don't are kept as they are. %s", problem)
+
+
+def expands_english(config: DatasetCleaningConfig) -> bool:
+    """Tell whether English contractions are expanded. Raises when that was asked for and the library is missing."""
+    choice = chosen(config, "fix_contractions")
+    if choice is not True and not (choice == "auto" and get_language(config.language).contractions):
+        return False
+    try:
+        load_english_contractions()
+    except StepExecutionError as exc:
+        if choice is True:
+            raise
+        _warn_contractions_kept(f"{exc.cause} {exc.hint}")
+        return False
+    return True
+
+
 def fix_contractions_text(text: str, config: DatasetCleaningConfig) -> str:
     choice = chosen(config, "fix_contractions")
     if isinstance(choice, dict):
+        if chosen(config, "lowercase"):  # the user's own words may have capitals
+            choice = {short: lowercase(long, config.language) for short, long in choice.items()}
         return expand_contractions(text, choice, config.language)
-    if choice is True or (choice == "auto" and get_language(config.language).contractions):
-        return expand_english_contractions(text)
-    return text
+    return expand_english_contractions(text) if expands_english(config) else text
 
 
 def negations_to_keep(config: DatasetCleaningConfig) -> frozenset[str]:
@@ -312,8 +338,6 @@ def clean_text_pipeline(
 
     # 6. Contractions.
     value = fix_contractions_text(value, config)
-    if config.lowercase and isinstance(config.fix_contractions, dict):
-        value = lowercase(value, config.language)  # the user's own words may have capitals
 
     # 7. Stopwords (additive custom list + optional negation preservation).
     if config.remove_stopwords is not False:

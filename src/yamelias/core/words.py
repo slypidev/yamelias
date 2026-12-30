@@ -67,6 +67,9 @@ def split_tokens(text: str) -> list[str]:
 
 def has_word(text: str, word: str) -> bool:
     """Say whether ``word`` is in the text, whatever its capitals, and not as a part of a longer word."""
+    text, word = _one_form(text), _one_form(word)
+    if not word.strip():
+        return False
     pattern = re.compile(rf"(?<!\w){re.escape(word)}(?!\w)", re.IGNORECASE)
     start = 0
     while start <= len(text) and (match := pattern.search(text, start)):

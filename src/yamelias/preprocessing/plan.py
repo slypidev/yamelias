@@ -26,15 +26,13 @@ def plan_language(entry: DatasetEntryConfig, *, detect_language: bool = True) ->
     for warning in _warnings(entry, stopwords=bool(stopwords), filters=filters or not detect_language):
         _LOGGER.warning("%s: %s", entry.file, warning)
 
-    contractions = tx.chosen(config, "fix_contractions")
-    if contractions == "auto":
-        contractions = language.contractions
+    own_contractions = isinstance(tx.chosen(config, "fix_contractions"), dict)
     return {
         "code": language.code,
         "name": language.name,
         "stopwords_removed": len(stopwords),
         "negations_kept": sorted(tx.negations_to_keep(config)) if tx.chosen(config, "remove_stopwords") is not False else [],
-        "contractions": "yours" if isinstance(contractions, dict) else "English" if contractions else "none",
+        "contractions": "yours" if own_contractions else "English" if tx.expands_english(config) else "none",
         "other_languages_dropped": filters and has_detector(config.language_detector),
     }
 

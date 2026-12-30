@@ -11,11 +11,18 @@ import pandas as pd
 import yaml
 
 from yamelias.core.config import DatasetEntryConfig, TopicModelingConfig
-from yamelias.core.errors import ConfigError, YameliasError
-from yamelias.core.language import get_language, known_languages, load_stopwords, parse_language
-from yamelias.core.nlp import get_spacy_nlp
+from yamelias.core.errors import ConfigError, StepExecutionError, YameliasError
+from yamelias.core.language import (
+    expand_contractions,
+    get_language,
+    known_languages,
+    load_stopwords,
+    parse_language,
+)
+from yamelias.core.nlp import ensure_nltk_resource, get_spacy_nlp
 from yamelias.core.options import describe_options, validate_settings
 from yamelias.preprocessing import language as detection
+from yamelias.preprocessing import transforms as tx
 from yamelias.preprocessing.pipeline import check_cleaning, preprocess_dataset
 from yamelias.preprocessing.transforms import _stopword_set, clean_text_pipeline
 from yamelias.topic.pipeline import _tokenize_documents
@@ -46,7 +53,7 @@ class LanguageCase(unittest.TestCase):
         patch = mock.patch("yamelias.preprocessing.transforms.load_stopwords", side_effect=fake_stopwords)
         patch.start()
         self.addCleanup(patch.stop)
-        for cache in (_stopword_set, detection._get_detector):
+        for cache in (_stopword_set, detection._get_detector, tx._warn_contractions_kept):
             cache.cache_clear()
             self.addCleanup(cache.cache_clear)
 
@@ -120,6 +127,33 @@ class Cleaning(LanguageCase):
         own = "language: es, remove_stopwords: false, fix_contractions: {eeuu: Estados Unidos}"
         self.assertEqual(self.clean("En EEUU", own), "en estados unidos")
         self.assertEqual(self.clean("En EEUU", f"{own}, lowercase: false"), "En Estados Unidos")
+
+    def test_own_contractions_are_the_same_in_a_list_of_transforms(self) -> None:
+        own = "language: es, filter_language: false, remove_stopwords: false, fix_contractions: {pa: PARA}"
+        for options, expected in (
+            ("lowercase: true", "para casa"),
+            ("transforms: [lowercase, fix_contractions]", "para casa"),
+            ("transforms: [fix_contractions, lowercase]", "para casa"),
+            ("lowercase: false", "PARA Casa"),
+            # Only a list that names lowercase asks for it, whatever its option says.
+            ("transforms: [fix_contractions]", "PARA Casa"),
+            ("transforms: [lowercase, fix_contractions], lowercase: false", "para casa"),
+        ):
+            with self.subTest(options=options):
+                self.assertEqual(self.clean("pa Casa", f"{own}, {options}"), expected)
+
+    def test_own_contractions_with_any_apostrophe(self) -> None:
+        for sign in "'\u2019\u2018\u02bc":
+            for key in ("l'", "l\u2019"):
+                with self.subTest(sign=ascii(sign), key=ascii(key)):
+                    self.assertEqual(expand_contractions(f"L{sign}eau", {key: "le "}, "fr"), "le eau")
+        # The apostrophes of other words stay as they were written.
+        self.assertEqual(expand_contractions("d\u2019or l\u2019eau", {"l'": "le "}, "fr"), "d\u2019or le eau")
+
+    def test_a_text_that_the_contractions_library_cannot_read_is_kept(self) -> None:
+        # The library fails with this letter, because its lowercase is longer.
+        text = "\u0130\u0130\u0130\u0130 can't"
+        self.assertEqual(self.clean(text, "transforms: [fix_contractions]"), text)
 
     def test_scripts_stay_whole(self) -> None:
         for code, text in (("hi", "नमस्ते दुनिया"), ("th", "สวัสดี"), ("ar", "مُحَمَّد"), ("ru", "привет мир")):
@@ -218,6 +252,29 @@ class WhatTheUserIsTold(LanguageCase):
         self.assertEqual(warnings, "")
         self.assertTrue(plan["other_languages_dropped"])
         self.assertEqual((plan["name"], plan["contractions"], plan["stopwords_removed"]), ("English", "English", 2))
+
+    def test_a_missing_contractions_library_is_told(self) -> None:
+        with mock.patch.dict("sys.modules", {"contractions": None}):
+            plan, warnings = self.plan("filter_language: false")
+            self.assertEqual(plan["contractions"], "none")
+            self.assertEqual(warnings.count("'contractions' is not installed"), 1)
+            self.assertIn("pip install", warnings)
+            self.assertEqual(self.clean("they can't", "remove_stopwords: false"), "they can't")
+            # Nothing to tell when it is not needed.
+            tx._warn_contractions_kept.cache_clear()
+            for config in ("fix_contractions: false", "language: es", "fix_contractions: {a: b}"):
+                with self.subTest(config=config):
+                    self.assertNotIn("not installed", self.plan(f"{config}, filter_language: false")[1])
+
+    def test_a_missing_contractions_library_that_was_asked_for_is_an_error(self) -> None:
+        with mock.patch.dict("sys.modules", {"contractions": None}):
+            for asked in ("fix_contractions: true", "transforms: [fix_contractions]"):
+                config = f"filter_language: false, remove_stopwords: false, {asked}"
+                for run in (lambda: check_cleaning(entry(config)), lambda: self.clean("they can't", config)):  # noqa: B023
+                    with self.subTest(asked=asked), self.assertRaises(StepExecutionError) as caught:
+                        run()
+                    self.assertEqual(caught.exception.code, "YAM-RUN-007")
+                    self.assertIn("pip install contractions", caught.exception.hint)
 
     def test_parts_that_do_not_suit_the_language(self) -> None:
         for config, expected in (
@@ -319,6 +376,22 @@ class Settings(unittest.TestCase):
             if language.stopwords:
                 with self.subTest(code=code):
                     self.assertGreater(len(load_stopwords(code)), 10)
+
+    @unittest.skipUnless(installed("nltk"), "nltk not installed")
+    def test_missing_stopwords_fails_after_unsuccessful_download(self) -> None:
+        load_stopwords.cache_clear()
+        self.addCleanup(load_stopwords.cache_clear)
+        loaded_reader = mock.Mock(words=mock.Mock(return_value=["the"]))
+        with (
+            mock.patch("nltk.data.find", side_effect=LookupError),
+            mock.patch("nltk.download", return_value=False),
+            mock.patch("nltk.corpus.stopwords", loaded_reader),
+        ):
+            with self.assertRaises(LookupError):
+                ensure_nltk_resource("corpora/stopwords", "stopwords")
+            with self.assertRaises(YameliasError) as caught:
+                load_stopwords("en")
+        self.assertEqual(caught.exception.code, "YAM-DAT-009")
 
 
 class TopicModel(unittest.TestCase):

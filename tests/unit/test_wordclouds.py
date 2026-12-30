@@ -1,7 +1,10 @@
 import json
+import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import pandas as pd
 import yaml
@@ -92,6 +95,21 @@ class TestWordcloudsFeature(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             artifacts = generate_wordclouds(df, cfg, output_dir=Path(tmp))
             self.assertEqual(artifacts, [])
+
+    def test_missing_fonttools_is_not_told_as_a_damaged_font(self):
+        df = pd.DataFrame({"content": ["some words to draw"]})
+        cfg = WordcloudConfig(enabled=True, per_label=False)
+        missing = {"fontTools": None, "fontTools.ttLib": None}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(sys.modules, missing):
+            with self.assertRaises(StepExecutionError) as err_ctx:
+                generate_wordclouds(df, cfg, output_dir=Path(tmp))
+        self.assertEqual(err_ctx.exception.code, "YAM-RUN-007")
+        self.assertIn("pip install fonttools", err_ctx.exception.hint)
+
+    def test_fonttools_is_a_declared_dependency(self):
+        project = Path(__file__).resolve().parents[2] / "pyproject.toml"
+        declared = tomllib.loads(project.read_text(encoding="utf-8"))["project"]["dependencies"]
+        self.assertTrue(any(name.startswith("fonttools") for name in declared))
 
     def test_run_pipeline_persists_wordcloud_artifacts_and_hashes_in_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:

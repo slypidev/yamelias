@@ -286,6 +286,13 @@ class TopicModelingConfig(BaseModel):
     spacy_model: str = Field(default_factory=lambda: get_language(DEFAULT_LANGUAGE).spacy_model or "")
     options: TopicOptionsConfig = Field(default_factory=TopicOptionsConfig)
 
+    @field_validator("spacy_model")
+    @classmethod
+    def _validate_spacy_model(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("spacy_model cannot be empty. Write the name of a spaCy model, such as en_core_web_sm.")
+        return value
+
 
 class SearchConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")

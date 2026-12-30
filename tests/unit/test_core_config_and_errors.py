@@ -6,12 +6,14 @@ from pathlib import Path
 
 from yamelias.core.config import (
     PipelineConfig,
+    TopicModelingConfig,
     expand_env_vars,
     load_and_validate_config,
     redact_config,
 )
 from yamelias.core.errors import ConfigError, YameliasError
 from yamelias.core.manifest import sha256_file, write_manifest
+from yamelias.core.options import validate_settings
 
 
 class TestCoreErrorsAndConfig(unittest.TestCase):
@@ -96,6 +98,14 @@ storage:
                 self.assertEqual(len(sha256_file(cfg_path)), 64)
         finally:
             os.environ.pop("YAMELIAS_TEST_PW", None)
+
+    def test_empty_spacy_model_is_rejected(self):
+        for name in ("", " ", "\t\n"):
+            with self.subTest(name=name), self.assertRaisesRegex(ConfigError, "cannot be empty") as ctx:
+                validate_settings(TopicModelingConfig, {"spacy_model": name})
+            self.assertIn("spacy_model", ctx.exception.origin)
+        settings = validate_settings(TopicModelingConfig, {"spacy_model": "es_core_news_sm"})
+        self.assertEqual(settings.spacy_model, "es_core_news_sm")
 
     def test_preflight_rejects_broken_sklearn_and_topic_configs(self):
         broken_configs = [

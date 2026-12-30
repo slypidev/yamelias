@@ -10,13 +10,14 @@ from yamelias.core.errors import StepExecutionError
 
 
 def ensure_nltk_resource(resource_path: str, download_name: str) -> None:
-    """Check local NLTK data cache before downloading a resource."""
+    """Check local NLTK data cache before downloading a resource, and verify it is present."""
     import nltk
 
     try:
         nltk.data.find(resource_path)
     except LookupError:
         nltk.download(download_name, quiet=True)
+        nltk.data.find(resource_path)
 
 
 def has_spacy_model(model_name: str) -> bool:

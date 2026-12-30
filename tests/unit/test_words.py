@@ -76,6 +76,24 @@ class Splitting(unittest.TestCase):
                     old = re.search(rf"(?<!\w){re.escape(word)}(?!\w)", text, re.IGNORECASE)
                     self.assertIs(old is not None, found)
 
+    def test_an_empty_word_is_never_found(self) -> None:
+        for word in ("", " ", "\t\n", "\u200d"):
+            for text in (" hello", "", "  ", "a  b"):
+                with self.subTest(word=ascii(word), text=text):
+                    self.assertIs(has_word(text, word), False)
+
+    def test_whole_words_written_in_another_form(self) -> None:
+        for one, other in (("NFC", "NFD"), ("NFD", "NFC")):
+            with self.subTest(text=one, word=other):
+                word = unicodedata.normalize(other, "café")
+                self.assertIs(has_word(unicodedata.normalize(one, "un CAFÉ solo"), word), True)
+                self.assertIs(has_word(unicodedata.normalize(one, "cafés"), word), False)
+                self.assertIs(has_word(unicodedata.normalize(one, "café"), "cafe"), False)
+        self.assertIs(has_word("उन्\u200dहोंने कहा", "उन्होंने"), True)
+        for text, word in (("İstanbul", "istanbul"), ("İstanbul".lower(), "istanbul"), ("istanbul", "İstanbul".lower())):
+            with self.subTest(text=ascii(text), word=ascii(word)):
+                self.assertIs(has_word(text, word), True)
+
     def test_numbers_are_optional(self) -> None:
         for text in ("ab 7 42", "añ 7 42"):
             word = text[:2]

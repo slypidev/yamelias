@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 import sys
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 from importlib.resources import files
@@ -16,7 +16,7 @@ from typing import Any
 
 import yaml
 
-from yamelias.core.errors import DataError
+from yamelias.core.errors import DataError, StepExecutionError
 from yamelias.core.nlp import ensure_nltk_resource
 
 DEFAULT_LANGUAGE = "en"
@@ -82,8 +82,13 @@ def describe_languages() -> list[dict[str, Any]]:
     return [asdict(language) for language in known_languages().values()]
 
 
+_CURLY_APOSTROPHES = "\u2019\u2018\u02bc"
+
+
 def straighten_apostrophes(text: str) -> str:
-    return text.replace("\u2019", "'").replace("\u2018", "'").replace("\u02bc", "'")
+    for sign in _CURLY_APOSTROPHES:
+        text = text.replace(sign, "'")
+    return text
 
 
 def lowercase(text: str, language: str = DEFAULT_LANGUAGE) -> str:
@@ -142,12 +147,25 @@ def load_stopwords(code: str) -> frozenset[str]:
         ) from exc
 
 
-def expand_english_contractions(text: str) -> str:
+def load_english_contractions() -> Callable[[str], str]:
+    """Return the function that expands them, or explain that its library is missing."""
     try:
         import contractions
+    except ImportError as exc:
+        raise StepExecutionError(
+            code="YAM-RUN-007",
+            origin="fix_contractions",
+            cause="Optional dependency 'contractions' is not installed.",
+            hint="Install it with: pip install contractions. Or set fix_contractions to false.",
+        ) from exc
+    return contractions.fix
 
-        return contractions.fix(text)
-    except Exception:
+
+def expand_english_contractions(text: str) -> str:
+    expand = load_english_contractions()
+    try:
+        return expand(text)
+    except IndexError:  # the library cannot read some texts with a Turkish İ, whose lowercase is longer
         return text
 
 
@@ -159,7 +177,8 @@ def _contractions_pattern(keys: tuple[str, ...]) -> re.Pattern[str]:
         # A key such as l' ends in the middle of a word, so only its other side needs a limit.
         start = f"(?<!{letter})" if re.match(letter, key) else ""
         end = f"(?!{letter})" if re.match(letter, key[-1]) else ""
-        return f"{start}{re.escape(key)}{end}"
+        any_apostrophe = re.escape(key).replace("'", f"['{_CURLY_APOSTROPHES}]")
+        return f"{start}{any_apostrophe}{end}"
 
     return re.compile("|".join(map(whole_word, sorted(keys, key=len, reverse=True))), re.IGNORECASE)
 
@@ -170,4 +189,4 @@ def expand_contractions(text: str, replacements: Mapping[str, str], language: st
         return text
     table = {normalize_word(key, language): value for key, value in replacements.items()}
     pattern = _contractions_pattern(tuple(table))
-    return pattern.sub(lambda match: table.get(lowercase(match[0], language), match[0]), unicodedata.normalize("NFC", text))
+    return pattern.sub(lambda match: table.get(normalize_word(match[0], language), match[0]), unicodedata.normalize("NFC", text))

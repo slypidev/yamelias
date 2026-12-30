@@ -84,9 +84,17 @@ def _check_font(clouds: list[WordCounts], config: WordcloudConfig) -> None:
 
 
 def _font_letters(font_path: str | None) -> set[int]:
-    from fontTools.ttLib import TTFont
     from PIL import ImageFont
 
+    try:
+        from fontTools.ttLib import TTFont
+    except ImportError as exc:
+        raise StepExecutionError(
+            code="YAM-RUN-007",
+            origin="wordclouds",
+            cause="The dependency 'fonttools' is not installed.",
+            hint="Install it with: pip install fonttools",
+        ) from exc
     file = font_path or _wordcloud_library().FONT_PATH
     try:
         ImageFont.truetype(file)  # it draws the letters, and it notices more damaged files
