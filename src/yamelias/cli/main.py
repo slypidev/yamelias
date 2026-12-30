@@ -34,6 +34,7 @@ def validate_cmd(config_path: str, check_files: bool) -> None:
             ("classification", cfg.classification.enabled),
             ("llm", cfg.llm.enabled),
             ("rag", cfg.rag.enabled),
+            ("wordclouds", cfg.wordclouds.enabled),
         )
         if flag
     ]
@@ -48,7 +49,7 @@ def validate_cmd(config_path: str, check_files: bool) -> None:
 @click.option(
     "--only",
     "only_stage",
-    type=click.Choice(["preprocessing", "topic_modeling", "classification", "llm", "rag"]),
+    type=click.Choice(["preprocessing", "topic_modeling", "classification", "llm", "rag", "wordclouds"]),
     default=None,
     help="Run only a single pipeline stage.",
 )

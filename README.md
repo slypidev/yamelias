@@ -18,7 +18,7 @@
 </p>
 
 1. **Prepare:** datasets are cleaned, labelled and deduplicated once into a shared corpus.
-2. **Experiment:** each stage enabled in `pipeline.yml` reads that corpus. `yamelias run pipeline.yml --only <stage>` runs any of them except wordclouds on its own. Each of those steps also has [its own command](#using-one-step-on-its-own), which needs no pipeline.
+2. **Experiment:** each stage enabled in `pipeline.yml` reads that corpus. `yamelias run pipeline.yml --only <stage>` runs any of them on its own. Each of those steps also has [its own command](#using-one-step-on-its-own), which needs no pipeline.
 3. **Reuse:** every run gets its own folder with its reports, models and a `manifest.json`, ready for later commands.
 
 ---
@@ -315,6 +315,7 @@ colab:
 | `yamelias-classify --input <file> --output-dir <dir> [--set option=value]` | Train and compare text classifiers without a pipeline ([details](#using-one-step-on-its-own)). |
 | `yamelias-llm --input <file> --output-dir <dir> [--set option=value]` | Fine-tune a language model without a pipeline ([details](#using-one-step-on-its-own)). |
 | `yamelias-rag --input <file> --output-dir <dir> [--set option=value]` | Build and test a searchable index without a pipeline ([details](#using-one-step-on-its-own)). |
+| `yamelias-wordclouds --input <file> --output-dir <dir> [--set option=value]` | Draw the most used words of a file and of each label without a pipeline ([details](#using-one-step-on-its-own)). |
 | `yamelias predict --model <m.joblib> (--text '...' \| --input <file>)` | SHA-256 verified inference with the training's columns, cleaning & plugins (`--text-column`, `--title-column` and `--no-clean` to change it). |
 | `yamelias rag query --index <dir>/index --question '...'` | Retrieve context from a saved index and answer (`--mode dense\|lexical\|hybrid`, `--top-k`, `--json`). |
 | `yamelias llm benchmark --base-model <id> [--adapter <dir>] (--prompt '...' \| --prompts <file>)` | Benchmark a base model, optionally against its LoRA/QLoRA adapter. |
@@ -328,7 +329,7 @@ colab:
 
 ### Using one step on its own
 
-Preprocessing, topic modeling, classification, LLM fine-tuning and RAG work without a pipeline YAML. Word clouds are only made in a pipeline.
+Preprocessing, topic modeling, classification, LLM fine-tuning, RAG and word clouds work without a pipeline YAML.
 
 These commands share these flags: `--set option=value`, `--step-config settings.yml`, `--describe` (every option, with its type and default), `--check` (find problems, write no results) and `--json` (one JSON document on standard output, also for errors, with any `warnings`). The exit code is 0 when it worked and 1 when it failed. Each run saves `settings.yml` with the exact options used, which can be reused or pasted into a pipeline. Use one output folder for each step.
 
@@ -386,6 +387,15 @@ yamelias rag query --index search/index --mode hybrid --question "What did docto
 ```
 
 It writes the `index/` folder, the answers to the test questions in `rag_eval_results.csv` and an HTML report. Add your own questions with `evaluation.queries`; otherwise it tests itself with titles from the file. The default search compares words and needs no extra library. To search by meaning, install `.[rag]` and add `--set embedding.backend=sentence_transformers`. `yamelias rag query` answers with sentences from the texts, whatever `generator` the test used.
+
+**Draw word clouds**
+
+```bash
+yamelias-wordclouds --input out/corpus.parquet --output-dir clouds --check
+yamelias-wordclouds --input out/corpus.parquet --output-dir clouds --set max_words=50
+```
+
+It draws one PNG for the whole file and one for each label (`--set per_label=false` for files without labels), and an HTML report with all of them. It counts every word, so clean the texts first: otherwise words like "the" fill the clouds.
 
 ---
 

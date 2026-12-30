@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -15,9 +16,8 @@ from yamelias.core.config import PipelineConfig, RuntimeConfig, load_and_validat
 from yamelias.core.manifest import sha256_dataframe, sha256_file, write_manifest
 from yamelias.core.plugins import PluginRegistry
 from yamelias.core.storage import StorageAdapter
-from yamelias.report.engine import ReportEngine
 
-StageName = Literal["preprocessing", "topic_modeling", "classification", "llm", "rag"]
+StageName = Literal["preprocessing", "topic_modeling", "classification", "llm", "rag", "wordclouds"]
 
 
 def _execute_topic_stage(
@@ -142,6 +142,29 @@ def _execute_rag_stage(
     }
 
 
+def _execute_wordclouds_stage(
+    corpus_df: pd.DataFrame, cfg: PipelineConfig, run_dir: Path, tracker: RunBenchmarkTracker | None
+) -> dict[str, Any]:
+    from yamelias.report.wordclouds import generate_wordclouds, render_wordclouds_report
+
+    folder = run_dir / "artifacts" / "wordclouds"
+    column = cfg.wordclouds.text_column
+    if tracker is None:
+        tracking: Any = nullcontext()
+    else:
+        tokens = count_corpus_tokens(corpus_df[column].tolist()) if column in corpus_df.columns else 0
+        tracking = tracker.track("wordclouds", docs=len(corpus_df), corpus_tokens=tokens)
+    with tracking:
+        clouds = generate_wordclouds(
+            corpus_df, cfg.wordclouds, output_dir=folder, random_state=cfg.runtime.random_state
+        )
+    return {
+        "reports": [str(render_wordclouds_report(clouds, folder))] if clouds else [],
+        "images": [str(cloud.image_path) for cloud in clouds],
+        "artifacts": {f"wordcloud:{cloud.name}": cloud.sha256 for cloud in clouds},
+    }
+
+
 def run_pipeline(
     config_path: str | Path,
     *,
@@ -175,6 +198,10 @@ def run_pipeline(
     run_cls = cfg.classification.enabled if only_stage is None else (only_stage == "classification")
     run_llm = cfg.llm.enabled if only_stage is None else (only_stage == "llm")
     run_rag = cfg.rag.enabled if only_stage is None else (only_stage == "rag")
+    # The clouds of an enabled section also come with the steps that show the words of the corpus.
+    run_wc = only_stage == "wordclouds" or (
+        cfg.wordclouds.enabled and only_stage in (None, "preprocessing", "topic_modeling")
+    )
 
     summary: dict[str, Any] = {
         "run_id": run_id,
@@ -233,48 +260,17 @@ def run_pipeline(
 
             summary["reports"].append(str(render_preprocessing_report(profiles, prep_dir)))
 
-    if (run_topic or run_cls or run_llm or run_rag or cfg.wordclouds.enabled) and corpus_df is None:
+    if (run_topic or run_cls or run_llm or run_rag or run_wc) and corpus_df is None:
         corpus_df = storage.read()
         summary["corpus_rows"] = len(corpus_df)
 
     input_hash = sha256_dataframe(corpus_df) if corpus_df is not None else None
 
-    if cfg.wordclouds.enabled and corpus_df is not None and only_stage in (None, "preprocessing", "topic_modeling"):
-        from yamelias.report.wordclouds import build_wordcloud_html_widget, generate_wordclouds
-
-        wc_dir = run_dir / "artifacts" / "wordclouds"
-        if tracker is not None:
-            wc_tokens = count_corpus_tokens(corpus_df["content"].tolist()) if "content" in corpus_df.columns else 0
-            with tracker.track("wordclouds", docs=len(corpus_df), corpus_tokens=wc_tokens):
-                wc_artifacts = generate_wordclouds(
-                    corpus_df,
-                    cfg.wordclouds,
-                    output_dir=wc_dir,
-                    random_state=cfg.runtime.random_state,
-                )
-        else:
-            wc_artifacts = generate_wordclouds(
-                corpus_df,
-                cfg.wordclouds,
-                output_dir=wc_dir,
-                random_state=cfg.runtime.random_state,
-            )
-        if wc_artifacts:
-            wc_rep = ReportEngine(title="Wordclouds Report", output_dir=wc_dir)
-            for art in wc_artifacts:
-                artifacts_map[f"wordcloud:{art.name}"] = art.sha256
-                wc_rep.add_label(art.label, hide_label_badge=False)
-                wc_rep.add_section(art.label, "Wordcloud")
-                wc_rep.add_html(
-                    art.label,
-                    "Wordcloud",
-                    build_wordcloud_html_widget(art),
-                    use_iframe=False,
-                    trusted=True,
-                )
-            wc_html, _ = wc_rep.render()
-            summary["reports"].append(str(wc_html))
-            summary["wordclouds"] = [str(art.image_path) for art in wc_artifacts]
+    if run_wc and corpus_df is not None:
+        wc_out = _execute_wordclouds_stage(corpus_df, cfg, run_dir, tracker)
+        summary["reports"].extend(wc_out["reports"])
+        summary["wordclouds"] = wc_out["images"]
+        artifacts_map.update(wc_out["artifacts"])
 
     def _run_topic_tracked(rt: RuntimeConfig) -> dict[str, Any]:
         assert corpus_df is not None

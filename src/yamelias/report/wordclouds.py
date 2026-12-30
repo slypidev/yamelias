@@ -8,15 +8,27 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pandas as pd
 
 from yamelias.core.config import WordcloudConfig
 from yamelias.core.errors import DataError, StepExecutionError
 from yamelias.core.manifest import sha256_file
+from yamelias.report.engine import ReportEngine
+
+if TYPE_CHECKING:
+    from PIL.Image import Image
 
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _TOKEN_RE = re.compile(r"[^\W\d_]{2,}", re.UNICODE)
+
+
+@dataclass(frozen=True)
+class WordCounts:
+    name: str
+    label: str
+    frequencies: Counter[str]
 
 
 @dataclass(frozen=True)
@@ -41,13 +53,7 @@ def _compute_frequencies(texts: list[str]) -> Counter[str]:
     return counts
 
 
-def _render_wordcloud_png(
-    frequencies: Counter[str],
-    *,
-    config: WordcloudConfig,
-    output_file: Path,
-    random_state: int,
-) -> None:
+def _draw(frequencies: Counter[str], config: WordcloudConfig, random_state: int) -> Image:
     try:
         from wordcloud import WordCloud
     except ImportError as exc:
@@ -68,8 +74,7 @@ def _render_wordcloud_png(
             random_state=random_state,
             collocations=False,
         )
-        wc.generate_from_frequencies(dict(frequencies))
-        wc.to_file(str(output_file))
+        return wc.generate_from_frequencies(dict(frequencies)).to_image()
     except Exception as exc:
         raise StepExecutionError(
             code="YAM-RUN-008",
@@ -77,6 +82,45 @@ def _render_wordcloud_png(
             cause=f"Failed to render wordcloud PNG: {exc}",
             hint="Verify wordclouds.colormap and wordclouds.background_color are valid matplotlib/PIL values.",
         ) from exc
+
+
+def count_words(df: pd.DataFrame, config: WordcloudConfig) -> list[WordCounts]:
+    """Count the words of the whole corpus and of each label. Texts without words are left out."""
+    if config.text_column not in df.columns:
+        raise DataError(
+            code="YAM-DAT-003",
+            origin=f"wordclouds.{config.text_column}",
+            cause=f"Text column '{config.text_column}' not found in corpus.",
+            hint=f"Choose it with text_column. Available columns: {list(df.columns)}.",
+        )
+    if config.per_label and config.label_column not in df.columns:
+        raise DataError(
+            code="YAM-DAT-003",
+            origin=f"wordclouds.{config.label_column}",
+            cause=f"Label column '{config.label_column}' not found for per-label wordclouds.",
+            hint=f"Set per_label=false, or choose it with label_column. Available columns: {list(df.columns)}.",
+        )
+
+    groups = [("corpus", "All Corpus", df)] if config.corpus_wide else []
+    used: set[str] = set()
+    for label, group in df.groupby(config.label_column, sort=True) if config.per_label else ():
+        slug = name = _safe_slug(f"label_{label}")
+        number = 2
+        while name in used:
+            name, number = f"{slug}_{number}", number + 1
+        used.add(name)
+        groups.append((name, str(label), group))
+    counted = [
+        WordCounts(name, label, _compute_frequencies(group[config.text_column].dropna().astype(str).tolist()))
+        for name, label, group in groups
+    ]
+    return [cloud for cloud in counted if cloud.frequencies]
+
+
+def check_drawing(clouds: list[WordCounts], config: WordcloudConfig, *, random_state: int = 42) -> None:
+    """Draw one cloud without saving it, to find wrong colors or a missing library."""
+    for cloud in clouds[:1]:
+        _draw(cloud.frequencies, config, random_state)
 
 
 def generate_wordclouds(
@@ -87,74 +131,40 @@ def generate_wordclouds(
     random_state: int = 42,
 ) -> list[WordcloudArtifact]:
     """Generate corpus-wide and/or per-label wordcloud PNGs under ``output_dir``."""
-    if config.text_column not in df.columns:
-        raise DataError(
-            code="YAM-DAT-003",
-            origin=f"wordclouds.{config.text_column}",
-            cause=f"Text column '{config.text_column}' not found in corpus.",
-        )
-
+    clouds = count_words(df, config)
     out_root = Path(output_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     artifacts: list[WordcloudArtifact] = []
-    used_slugs: set[str] = set()
-
-    def _unique_slug(base: str) -> str:
-        slug = _safe_slug(base)
-        candidate = slug
-        idx = 2
-        while candidate in used_slugs:
-            candidate = f"{slug}_{idx}"
-            idx += 1
-        used_slugs.add(candidate)
-        return candidate
-
-    targets: list[tuple[str, str, list[str]]] = []
-    if config.corpus_wide:
-        all_texts = df[config.text_column].dropna().astype(str).tolist()
-        targets.append(("corpus", "All Corpus", all_texts))
-
-    if config.per_label:
-        if config.label_column not in df.columns:
-            raise DataError(
-                code="YAM-DAT-003",
-                origin=f"wordclouds.{config.label_column}",
-                cause=f"Label column '{config.label_column}' not found for per-label wordclouds.",
-            )
-        for label_val, group in df.groupby(config.label_column, sort=True):
-            lbl_str = str(label_val)
-            slug = _unique_slug(f"label_{lbl_str}")
-            texts = group[config.text_column].dropna().astype(str).tolist()
-            targets.append((slug, lbl_str, texts))
-
-    for slug, display_label, texts in targets:
-        freqs = _compute_frequencies(texts)
-        if not freqs:
-            continue
-        out_file = (out_root / f"wordcloud_{slug}.png").resolve()
+    for cloud in clouds:
+        out_file = (out_root / f"wordcloud_{cloud.name}.png").resolve()
         if out_file.parent != out_root:
             raise StepExecutionError(
                 code="YAM-RUN-008",
                 origin="wordclouds",
                 cause=f"Refusing to write wordcloud outside output directory: {out_file}",
             )
-        _render_wordcloud_png(
-            freqs,
-            config=config,
-            output_file=out_file,
-            random_state=random_state,
-        )
+        _draw(cloud.frequencies, config, random_state).save(out_file, optimize=True)
         artifacts.append(
             WordcloudArtifact(
-                name=slug,
-                label=display_label,
+                name=cloud.name,
+                label=cloud.label,
                 image_path=out_file,
                 sha256=sha256_file(out_file),
-                top_terms=freqs.most_common(10),
+                top_terms=cloud.frequencies.most_common(10),
             )
         )
-
     return artifacts
+
+
+def render_wordclouds_report(artifacts: list[WordcloudArtifact], output_dir: str | Path) -> Path:
+    """Write one HTML report with every cloud."""
+    report = ReportEngine(title="Wordclouds Report", output_dir=output_dir)
+    for artifact in artifacts:
+        report.add_label(artifact.label, hide_label_badge=False)
+        report.add_section(artifact.label, "Wordcloud")
+        widget = build_wordcloud_html_widget(artifact)
+        report.add_html(artifact.label, "Wordcloud", widget, use_iframe=False, trusted=True)
+    return report.render()[0]
 
 
 def build_wordcloud_html_widget(artifact: WordcloudArtifact) -> str:

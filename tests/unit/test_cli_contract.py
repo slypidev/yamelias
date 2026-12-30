@@ -26,6 +26,7 @@ from yamelias.cli.preprocess import preprocess_cli
 from yamelias.cli.rag import rag_cli
 from yamelias.cli.step_command import _as_text, json_text, run_step
 from yamelias.cli.topic import topic_cli
+from yamelias.cli.wordclouds import wordclouds_cli
 from yamelias.core.nlp import get_spacy_nlp
 from yamelias.llm.pipeline import _check_model, _save_adapter
 from yamelias.preprocessing.transforms import _resolve_default_stopwords, get_base_english_stopwords
@@ -66,6 +67,12 @@ STEP_COMMANDS = {
         rag_cli,
         ["--input", "data.csv", "--set", "content_column=content_text"],
         "content_column",
+        ["--input", "data.csv"],
+    ),
+    "wordclouds": (
+        wordclouds_cli,
+        ["--input", "data.csv", "--set", "text_column=content_text", "--set", "width=100", "--set", "height=100"],
+        "text_column",
         ["--input", "data.csv"],
     ),
 }
@@ -1057,6 +1064,80 @@ class RAGCommand(ContractCase):
         offered = {item["option"] for item in self.json(rag_cli, "--describe")["options"]}
         self.assertLessEqual({"chunking.chunk_size", "evaluation.queries[].question", "runtime.device"}, offered)
         self.assertFalse({"enabled", "runtime.n_jobs"} & offered)
+
+
+
+class WordcloudsCommand(ContractCase):
+    BASE = ("--input", "data.csv", "--set", "text_column=content_text", "--set", "width=120", "--set", "height=100")
+
+    def run_json(self, *args: str, code: int = 0) -> dict:
+        return self.json(wordclouds_cli, *self.BASE, *args, code=code)
+
+    def test_draws_the_same_as_the_yaml(self) -> None:
+        from yamelias.cli.runner import run_pipeline
+
+        result = self.run_json("--set", "runtime.random_state=7", "--output-dir", "out")
+        self.assertEqual([cloud["label"] for cloud in result["clouds"]], ["All Corpus", "fake", "real"])
+        self.assertIn("Wordclouds Report", Path(result["files"]["report"]).read_text("utf-8"))
+        pipeline = yaml.safe_load(Path(result["files"]["settings"]).read_text("utf-8"))
+        pd.read_csv("data.csv").to_parquet("corpus.parquet")
+        pipeline["storage"] = {"backend": "parquet", "path": "corpus.parquet"}
+        Path("p.yml").write_text(yaml.safe_dump(pipeline), encoding="utf-8")
+        run = run_pipeline("p.yml", only_stage="wordclouds")
+        ours = [Path(result["files"][cloud["name"]]) for cloud in result["clouds"]]
+        self.assertEqual([p.name for p in ours], [Path(p).name for p in run["wordclouds"]])
+        self.assertEqual([p.read_bytes() for p in ours], [Path(p).read_bytes() for p in run["wordclouds"]])
+
+    def test_only_wordclouds_needs_no_other_step(self) -> None:
+        pd.read_csv("data.csv").rename(columns={"content_text": "content"}).to_parquet("corpus.parquet")
+        Path("p.yml").write_text("storage: {backend: parquet, path: corpus.parquet}\n", encoding="utf-8")
+        output = self.invoke(cli, "run", "p.yml", "--only", "wordclouds").stdout
+        images = [p.name for p in Path("experiments").rglob("wordcloud_*.png")]
+        self.assertEqual(sorted(images), ["wordcloud_corpus.png", "wordcloud_label_fake.png", "wordcloud_label_real.png"])
+        self.assertIn("12 corpus rows", output)
+
+    def test_check_shows_the_clouds_ahead(self) -> None:
+        rows = pd.read_csv("data.csv")
+        rows.loc[0, "label"] = None
+        rows.to_csv("data.csv", index=False)
+        result = self.run_json("--check")
+        self.assertEqual(result["rows_without_label"], 1)
+        clouds = {cloud["label"]: cloud for cloud in result["clouds"]}
+        self.assertEqual(list(clouds), ["All Corpus", "fake", "real"])
+        self.assertEqual(clouds["fake"]["top_words"]["visit"], 6)
+        pd.read_csv("data.csv").drop(columns="label").to_csv("data.csv", index=False)
+        result = self.run_json("--set", "per_label=false", "--check")
+        self.assertEqual([cloud["name"] for cloud in result["clouds"]], ["corpus"])
+
+    def test_check_and_run_find_the_same_problems(self) -> None:
+        for option, code, expected in (
+            ("text_column=body", "YAM-DAT-003", "content_text"),
+            ("label_column=topic", "YAM-DAT-003", "per_label=false"),
+            ("colormap=viridisx", "YAM-RUN-008", "viridisx"),
+            ("background_color=whitex", "YAM-RUN-008", "whitex"),
+            ("max_words=1", "YAM-CFG-001", "max_words"),
+            ("runtime.n_jobs=2", "YAM-CFG-012", "runtime.n_jobs"),
+        ):
+            for extra in (("--check",), ("--output-dir", "out")):
+                with self.subTest(option=option, extra=extra):
+                    error = self.run_json("--set", option, *extra, code=1)["error"]
+                    self.assertEqual(error["code"], code, error)
+                    self.assertIn(expected, str(error))
+
+    def test_nothing_to_draw_is_explained(self) -> None:
+        off = ("--set", "per_label=false", "--set", "corpus_wide=false")
+        for extra in (("--check",), ("--output-dir", "out")):
+            self.assertIn("corpus_wide", self.run_json(*off, *extra, code=1)["error"]["hint"])
+        pd.DataFrame({"content_text": ["", "12 3"], "label": ["a", "b"]}).to_csv("data.csv", index=False)
+        for extra in (("--check",), ("--output-dir", "out")):
+            self.assertEqual(self.run_json(*extra, code=1)["error"]["code"], "YAM-DAT-010")
+
+    def test_the_images_of_a_pipeline_are_never_overwritten(self) -> None:
+        Path("out").mkdir()
+        Path("out", "wordcloud_corpus.png").write_bytes(b"mine")
+        for extra in ((), ("--check",)):
+            self.assertEqual(self.run_json("--output-dir", "out", *extra, code=1)["error"]["origin"], "--output-dir")
+        self.assertEqual(Path("out", "wordcloud_corpus.png").read_bytes(), b"mine")
 
 
 if __name__ == "__main__":
