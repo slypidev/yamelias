@@ -1,4 +1,4 @@
-"""Guardrails: which package may import which, and no new giant functions.
+"""Guardrails: which package may import which, where the language libraries are used, and no new giant functions.
 
 Known exceptions are listed in tests/architecture_baseline.txt, which may only shrink.
 """
@@ -23,13 +23,15 @@ ALLOWED = {
     "colab": {"core"},
     "cli": {"core", "report", "colab", *STEPS},
 }
+# What each language needs is decided once, in core/language.py and core/nlp.py, so that every step can use it.
+LANGUAGE_LIBRARIES = {"contractions", "nltk", "spacy"}
 # Step commands must work without the YAML runner: only the main command may use it.
 YAML_ENTRY_POINTS = ("yamelias.cli.runner", "yamelias.cli.main")
 YAML_USER = "cli/main.py"
 
 
 def imported_modules(tree: ast.AST, package: str) -> set[str]:
-    """Return every yamelias module imported anywhere in ``tree``, lazy imports included."""
+    """Return every module imported anywhere in ``tree``, lazy imports included."""
     found = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -45,7 +47,7 @@ def imported_modules(tree: ast.AST, package: str) -> set[str]:
                 found.update(f"{base}.{alias.name}" for alias in node.names)
             else:
                 found.add(base)
-    return {name for name in found if name.startswith("yamelias.")}
+    return found
 
 
 def import_violations(path: str, source: str) -> dict[str, int]:
@@ -55,7 +57,12 @@ def import_violations(path: str, source: str) -> dict[str, int]:
     dotted = ".".join(["yamelias", *path.split("/")[:-1]])
     violations = {}
     for module in imported_modules(ast.parse(source), dotted):
-        target = module.split(".")[1]
+        top, _, inside = module.partition(".")
+        if top in LANGUAGE_LIBRARIES and package != "core":
+            violations[f"import {path} -> {top}"] = 0
+        if top != "yamelias" or not inside:
+            continue
+        target = inside.split(".")[0]
         crosses_layer = target in ALLOWED and target not in allowed
         uses_yaml = path != YAML_USER and any(
             module == entry or module.startswith(f"{entry}.") for entry in YAML_ENTRY_POINTS
@@ -172,6 +179,17 @@ class GuardrailSelfTests(unittest.TestCase):
                     self.assertEqual(len(import_violations(path, source)), 1)
         self.assertEqual(import_violations("cli/main.py", "from .runner import run_pipeline"), {})
         self.assertEqual(import_violations("cli/steps.py", "from .runner_utils import x"), {})
+
+    def test_only_core_may_load_the_language_libraries(self) -> None:
+        for source in (
+            "import spacy",
+            "from nltk.corpus import stopwords",
+            "def f():\n    import contractions",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(len(import_violations("topic/x.py", source)), 1)
+                self.assertEqual(import_violations("core/x.py", source), {})
+        self.assertEqual(import_violations("topic/x.py", "import spacy_like"), {})
 
     def test_the_root_module_may_not_import_packages(self) -> None:
         self.assertEqual(len(import_violations("__init__.py", "from .report import engine")), 1)
