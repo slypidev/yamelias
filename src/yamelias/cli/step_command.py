@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import time
 import traceback
@@ -58,9 +59,25 @@ def step_options(command: Callable[..., None]) -> Callable[..., None]:
     return command
 
 
+class _Warnings(logging.Handler):
+    """Show the warnings of the step on stderr, and keep them for the JSON result."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.seen: dict[str, None] = {}  # in order, without repetitions
+
+    def emit(self, record: logging.LogRecord) -> None:
+        message = record.getMessage()
+        if message not in self.seen:
+            self.seen[message] = None
+            click.echo(f"Warning: {message}", err=True)
+
+
 def run_step(step: str, as_json: bool, work: Callable[[], dict[str, Any]]) -> None:
     """Run ``work`` and print its result. Exit code: 0 it worked, 1 it failed."""
     started = time.perf_counter()
+    logger, warnings = logging.getLogger("yamelias"), _Warnings()
+    logger.addHandler(warnings)
     try:
         with redirect_stdout(sys.stderr):  # standard output is only for the result
             result = work()
@@ -76,10 +93,14 @@ def run_step(step: str, as_json: bool, work: Callable[[], dict[str, Any]]) -> No
     else:
         seconds = round(time.perf_counter() - started, 2)
         result = {"step": step, "status": "ok", "seconds": seconds, **result}
+        if as_json and warnings.seen:
+            result["warnings"] = list(warnings.seen)
         text = json_text(result) if as_json else _as_text(result)
         # Windows consoles and pipes may not support emojis: show their code instead of failing.
         encoding = sys.stdout.encoding or "utf-8"
         click.echo(text.encode(encoding, "backslashreplace").decode(encoding))
+    finally:
+        logger.removeHandler(warnings)
 
 
 def _fail(step: str, as_json: bool, error: YameliasError) -> NoReturn:

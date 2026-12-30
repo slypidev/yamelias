@@ -563,6 +563,20 @@ class ClassifyCommand(ContractCase):
         )
         pd.testing.assert_frame_equal(ours, theirs)
 
+    def test_a_small_label_that_shrinks_the_others_is_told(self) -> None:
+        rows = pd.DataFrame({"content_text": [f"joke pun{i}" for i in range(3)], "label": "satire"})
+        rows = pd.concat([pd.read_csv("data.csv"), rows], ignore_index=True)
+        rows.to_csv("data.csv", index=False)
+        for extra in (("--check",), (*self.ONE_MODEL, "--set", "cv.parameters.n_splits=2", "--output-dir", "out")):
+            [warning] = self.run_json(*extra)["warnings"]
+            for expected in ("'satire'", "min_class_samples", "cap_per_class", "9 of 22"):
+                self.assertIn(expected, warning)
+            for fix in ("min_class_samples=5", "balance_strategy=cap_per_class"):
+                self.assertNotIn("Balancing", str(self.run_json("--set", fix, *extra).get("warnings")))
+        text = self.invoke(classify_cli, "--input", "data.csv", *self.BASE, "--check")
+        self.assertIn("'satire'", text.stderr)
+        self.assertNotIn("'satire'", text.stdout)
+
     def test_new_texts_can_be_classified_with_every_model(self) -> None:
         ensembles = ("--set", "ensembles={enabled: true, k: 2, presets: [top_k], methods: [hard_voting]}")
         Path("manifest.json").write_text("{}", encoding="utf-8")  # of something else, one folder up

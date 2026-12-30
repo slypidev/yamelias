@@ -68,6 +68,23 @@ def drop_rare_classes(
     return kept, rare
 
 
+def _warn_about_small_label(counts: pd.Series, per_class: int, budget: int, label_column: str) -> None:
+    """Say when the smallest label makes the others lose more than half of the rows that they could keep."""
+    kept = per_class * len(counts)
+    if kept * 2 >= int(counts.clip(upper=budget).sum()):
+        return
+    _LOGGER.warning(
+        "Balancing keeps %d row(s) of each label, because '%s' has no more: %d of %d rows are used. "
+        "To use more, raise min_class_samples to leave out small labels, or set balance_strategy to cap_per_class "
+        "(column '%s').",
+        per_class,
+        counts.idxmin(),
+        kept,
+        int(counts.sum()),
+        label_column,
+    )
+
+
 def balance_corpus(
     df: pd.DataFrame,
     *,
@@ -105,6 +122,7 @@ def balance_corpus(
     else:
         # equal_undersample (default)
         per_class = min(int(counts.min()), per_class_budget)
+        _warn_about_small_label(counts, per_class, per_class_budget, label_column)
         parts = [
             group.sample(n=per_class, replace=False, random_state=random_state)
             for _, group in work.groupby(label_column, sort=True)

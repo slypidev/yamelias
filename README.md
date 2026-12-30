@@ -330,7 +330,7 @@ colab:
 
 Preprocessing, topic modeling, classification, LLM fine-tuning and RAG work without a pipeline YAML. Word clouds are only made in a pipeline.
 
-These commands share these flags: `--set option=value`, `--step-config settings.yml`, `--describe` (every option, with its type and default), `--check` (find problems, write no results) and `--json` (one JSON document on standard output, also for errors). The exit code is 0 when it worked and 1 when it failed. Each run saves `settings.yml` with the exact options used, which can be reused or pasted into a pipeline. Use one output folder for each step.
+These commands share these flags: `--set option=value`, `--step-config settings.yml`, `--describe` (every option, with its type and default), `--check` (find problems, write no results) and `--json` (one JSON document on standard output, also for errors, with any `warnings`). The exit code is 0 when it worked and 1 when it failed. Each run saves `settings.yml` with the exact options used, which can be reused or pasted into a pipeline. Use one output folder for each step.
 
 **Clean and label files**
 
