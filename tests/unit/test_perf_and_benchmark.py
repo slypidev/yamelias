@@ -29,11 +29,12 @@ from yamelias.core.config import (
     SearchConfig,
     VectorizerSpecConfig,
 )
-from yamelias.preprocessing.language import detect_language_code, is_english_text
+from yamelias.preprocessing.language import detect_language_code, matches_language
 from yamelias.preprocessing.pipeline import preprocess_dataset
 from yamelias.preprocessing.transforms import (
     normalize_characters,
-    remove_stopwords_text,
+    remove_words,
+    stopwords_to_remove,
 )
 from yamelias.report.charts import build_benchmark_stage_chart
 from yamelias.report.engine import merge_reports
@@ -103,31 +104,27 @@ class TestPerformanceAndBenchmarkPhase2(unittest.TestCase):
         self.assertEqual(normalize_characters("Alert🚀fire!", preserve_emojis=False), "Alert fire ")
 
         # Cached stopword resolution preserves negations when keep_negations=True (offline-safe)
-        from yamelias.preprocessing.transforms import _resolve_default_stopwords
+        from yamelias.preprocessing.transforms import _stopword_set
 
-        _resolve_default_stopwords.cache_clear()
+        _stopword_set.cache_clear()
         try:
             with mock.patch(
-                "yamelias.preprocessing.transforms.get_base_english_stopwords",
+                "yamelias.preprocessing.transforms.load_stopwords",
                 return_value=frozenset({"this", "is", "a", "not"}),
             ):
-                cleaned = remove_stopwords_text(
-                    "this is not a fake story",
-                    extra_stopwords=["story"],
-                    extend_with_extra=True,
-                    keep_negations=True,
-                )
+                words = stopwords_to_remove(DatasetCleaningConfig(custom_stopwords=True), ["story"])
+                cleaned = remove_words("this is not a fake story", words)
         finally:
-            _resolve_default_stopwords.cache_clear()
+            _stopword_set.cache_clear()
         self.assertIn("not", cleaned.split())
         self.assertNotIn("story", cleaned.split())
         self.assertNotIn("this", cleaned.split())
 
         # Language detection works on the opt-in backends too (the default is tested in test_language_filter.py)
-        self.assertTrue(is_english_text("Breaking: new study shows masks reduce transmission", backend="langdetect"))
-        self.assertTrue(is_english_text("Clinical vaccine trial published in medical journal today.", backend="langid"))
+        self.assertTrue(matches_language("Breaking: new study shows masks reduce transmission", "en", backend="langdetect"))
+        self.assertTrue(matches_language("Clinical vaccine trial published in medical journal today.", "en", backend="langid"))
         self.assertEqual(detect_language_code("El gobierno anunció nuevas medidas económicas hoy.", backend="langid"), "es")
-        self.assertTrue(is_english_text("123"))
+        self.assertTrue(matches_language("123", "en"))
 
         # Regression B2: preprocess_dataset with n_jobs=4 on >=1000 rows has no NLTK thread race & keeps order
         large_df = pd.DataFrame(

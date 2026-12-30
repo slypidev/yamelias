@@ -55,14 +55,14 @@ def _comparable(coherence: float) -> float:
     return -math.inf if math.isnan(coherence) else float(coherence)
 
 
-def _tokenize_documents(texts: list[str], *, use_spacy: bool = True) -> list[list[str]]:
+def _tokenize_documents(texts: list[str], model: str, *, use_spacy: bool = True) -> list[list[str]]:
     if not use_spacy:
         return [str(t).split() for t in texts if str(t).strip()]
-    nlp = get_spacy_nlp()
+    nlp = get_spacy_nlp(model)
     tokenized: list[list[str]] = []
     for doc in nlp.pipe(texts, batch_size=64):
         tokens = [
-            tok.text if tok.text.startswith("#") else tok.lemma_
+            tok.text if tok.text.startswith("#") else tok.lemma_ or tok.text  # not every model gives lemmas
             for tok in doc
             if not tok.is_space and tok.text.strip()
         ]
@@ -108,7 +108,7 @@ def _run_nmf_topic_modeling(
     summaries: list[TopicLabelSummary] = []
     for label_val, group in balanced.groupby(config.label_column, sort=True):
         texts = group[config.content_column].dropna().astype(str).tolist()
-        tokenized = _tokenize_documents(texts, use_spacy=use_spacy)
+        tokenized = _tokenize_documents(texts, config.spacy_model, use_spacy=use_spacy)
         if not tokenized:
             reason = f"No usable tokens remained after tokenization ({len(texts)} raw docs)."
             _LOGGER.warning("Skipping NMF for label '%s': %s", label_val, reason)
@@ -246,9 +246,9 @@ def _run_nmf_topic_modeling(
     return summaries
 
 
-def check_tokenizer() -> None:
+def check_tokenizer(model: str) -> None:
     """Split one sentence, so that a missing language model is found before a long run."""
-    _tokenize_documents(["A short sentence."])
+    _tokenize_documents(["A short sentence."], model)
 
 
 def select_documents(
@@ -317,7 +317,7 @@ def run_topic_modeling(
     summaries: list[TopicLabelSummary] = []
     for label_val, group in balanced.groupby(config.label_column, sort=True):
         texts = group[config.content_column].dropna().astype(str).tolist()
-        tokenized = _tokenize_documents(texts, use_spacy=use_spacy)
+        tokenized = _tokenize_documents(texts, config.spacy_model, use_spacy=use_spacy)
         if not tokenized:
             reason = f"No usable tokens remained after tokenization ({len(texts)} raw docs)."
             _LOGGER.warning("Skipping LDA for label '%s': %s", label_val, reason)

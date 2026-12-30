@@ -104,7 +104,7 @@ include = ["yamelias*"]
 
 [tool.setuptools.package-data]
 "yamelias.report" = ["templates/*.j2"]
-"yamelias.core" = ["sql/*.sql"]
+"yamelias.core" = ["sql/*.sql", "languages.yml"]
 
 [tool.pytest.ini_options]
 addopts = "-m 'not heavy'"

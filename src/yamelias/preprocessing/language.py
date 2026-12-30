@@ -1,17 +1,32 @@
-"""Language detection for the English filter, with interchangeable detectors."""
+"""Language detection for the language filter, with interchangeable detectors."""
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from functools import cache
+
+from yamelias.core.language import main_code
 
 _LOGGER = logging.getLogger(__name__)
 
-Detector = Callable[[str], str]
+
+@dataclass(frozen=True)
+class Detector:
+    detect: Callable[[str], str]
+    languages: frozenset[str]  # the ones it can tell apart
+
+    def __call__(self, text: str) -> str:
+        return self.detect(text)
+
 
 # The start of a text is enough to tell its language, and long articles stay fast.
 _FASTTEXT_MAX_CHARS = 500
+
+
+def _codes(languages: Iterable[str]) -> frozenset[str]:
+    return frozenset(map(main_code, languages))
 
 
 def _load_fasttext() -> Detector:
@@ -25,22 +40,24 @@ def _load_fasttext() -> Detector:
         start = text[:_FASTTEXT_MAX_CHARS].encode("utf-8", "ignore").decode("utf-8")
         return str(detector.detect(start)[0]["lang"])
 
-    detect("load the model now, so that a broken one is noticed here")
-    return detect
+    # Asking for every guess lists its languages, and loads the model now so that a broken one is noticed here.
+    guesses = detector.detect("any text", k=500, threshold=-1.0)
+    return Detector(detect, _codes(guess["lang"] for guess in guesses))
 
 
 def _load_langdetect() -> Detector:
-    from langdetect import DetectorFactory, detect
+    from langdetect import DetectorFactory, detect, detector_factory
 
     DetectorFactory.seed = 0
-    return lambda text: str(detect(text))
+    detector_factory.init_factory()
+    return Detector(lambda text: str(detect(text)), _codes(detector_factory._factory.get_lang_list()))
 
 
 def _load_langid() -> Detector:
     from langid.langid import LanguageIdentifier, model
 
     identifier = LanguageIdentifier.from_modelstring(model, norm_probs=True)
-    return lambda text: str(identifier.classify(text)[0])
+    return Detector(lambda text: str(identifier.classify(text)[0]), _codes(identifier.nb_classes))
 
 
 # In order of preference: when the chosen detector does not load, the next one that does is used.
@@ -67,7 +84,7 @@ def _get_detector(backend: str) -> Detector | None:
                 backend,
             )
         return detector
-    _LOGGER.warning("No language detector is available: the English filter keeps every row.")
+    _LOGGER.warning("No language detector is available: the language filter keeps every row.")
     return None
 
 
@@ -82,8 +99,14 @@ def detect_language_code(text: str, *, backend: str = "fasttext") -> str | None:
         return None
 
 
-def is_english_text(text: str, *, backend: str = "fasttext") -> bool:
-    """Detect whether cleaned text is English (short/numeric strings default to True)."""
+def can_detect(code: str, *, backend: str = "fasttext") -> bool:
+    """Tell whether the detector knows a language. Without any detector every row is kept, so nothing is wrong."""
+    detector = _get_detector(backend)
+    return detector is None or code in detector.languages
+
+
+def matches_language(text: str, code: str, *, backend: str = "fasttext") -> bool:
+    """Tell whether a text is in a language. Very short or numeric ones always count as being in it."""
     letter_count = 0
     for ch in text:
         if ch.isalpha():
@@ -93,4 +116,4 @@ def is_english_text(text: str, *, backend: str = "fasttext") -> bool:
     if letter_count < 4:
         return True
     lang = detect_language_code(text, backend=backend)
-    return True if lang is None else lang == "en"
+    return True if lang is None else main_code(lang) == code

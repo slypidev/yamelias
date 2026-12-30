@@ -27,9 +27,10 @@ from yamelias.cli.rag import rag_cli
 from yamelias.cli.step_command import _as_text, json_text, run_step
 from yamelias.cli.topic import topic_cli
 from yamelias.cli.wordclouds import wordclouds_cli
+from yamelias.core.language import load_stopwords
 from yamelias.core.nlp import get_spacy_nlp
 from yamelias.llm.pipeline import _check_model, _save_adapter
-from yamelias.preprocessing.transforms import _resolve_default_stopwords, get_base_english_stopwords
+from yamelias.preprocessing.transforms import _stopword_set
 from yamelias.rag.plan import _find_sentence_model
 from yamelias.topic.pipeline import _tokenize_documents
 
@@ -78,7 +79,7 @@ STEP_COMMANDS = {
 }
 
 
-def split_words(texts: list[str], *, use_spacy: bool = True) -> list[list[str]]:
+def split_words(texts: list[str], model: str, *, use_spacy: bool = True) -> list[list[str]]:
     """Stand in for spaCy, whose language model is not installed everywhere."""
     return [text.split() for text in texts if text.strip()]
 
@@ -288,10 +289,10 @@ class PreprocessCommand(ContractCase):
             "Noticias,El hospital dijo que hoy han contado los registros de vacunas de cuarenta pacientes,fake",
         ]
         Path("mixed.csv").write_text("\n".join(["title,content_text,label", *rows]), encoding="utf-8")
-        _resolve_default_stopwords.cache_clear()
-        self.addCleanup(_resolve_default_stopwords.cache_clear)
+        _stopword_set.cache_clear()
+        self.addCleanup(_stopword_set.cache_clear)
         words = frozenset({"the", "that", "they", "of"})
-        with mock.patch("yamelias.preprocessing.transforms.get_base_english_stopwords", return_value=words):
+        with mock.patch("yamelias.preprocessing.transforms.load_stopwords", return_value=words):
             first = self.run_json("--input", "mixed.csv", "--format", "csv", "--output-dir", "one")
             second = self.run_json(
                 "--step-config", first["files"]["settings"], "--format", "csv", "--output-dir", "two"
@@ -371,8 +372,8 @@ class PreprocessCommand(ContractCase):
         self.assertEqual(Path("corpus.csv").read_bytes(), before)
 
     def test_check_finds_missing_stopwords(self) -> None:
-        get_base_english_stopwords.cache_clear()
-        _resolve_default_stopwords.cache_clear()
+        load_stopwords.cache_clear()
+        _stopword_set.cache_clear()
         with mock.patch("nltk.data.find", side_effect=LookupError), mock.patch("nltk.download"):
             error = self.run_json("--input", "data.csv", "--set", "config.filter_english=false", "--check", code=1)
         self.assertEqual(error["error"]["code"], "YAM-DAT-009")

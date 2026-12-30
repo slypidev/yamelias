@@ -21,6 +21,7 @@ from yamelias.cli.step_command import (
 )
 from yamelias.core.config import DatasetEntryConfig, PreprocessingConfig, StorageConfig
 from yamelias.core.errors import ConfigError
+from yamelias.core.language import describe_languages
 from yamelias.core.options import describe_options, validate_settings
 
 STEP = "preprocessing"
@@ -54,7 +55,7 @@ def preprocess_cli(
 
     def work() -> dict[str, Any]:
         if describe:
-            return {"options": list_options()}
+            return {"options": list_options(), "languages": describe_languages()}
         settings = build_settings(inputs, step_config, options)
         if output_dir:
             corpus = check_output_dir(output_dir, STEP) / f"corpus.{file_format}"
@@ -111,12 +112,15 @@ def check_inputs(settings: PreprocessingConfig) -> dict[str, Any]:
     from yamelias.core.io import read_input_file
     from yamelias.preprocessing.pipeline import check_cleaning, select_rows
 
-    for entry in settings.datasets:
-        check_cleaning(entry)
+    languages = [check_cleaning(entry) for entry in settings.datasets]
     return {
         "datasets": [
-            {"file": entry.file, "rows_to_clean": len(select_rows(read_input_file(entry.file), entry))}
-            for entry in settings.datasets
+            {
+                "file": entry.file,
+                "rows_to_clean": len(select_rows(read_input_file(entry.file), entry)),
+                "language": language,
+            }
+            for entry, language in zip(settings.datasets, languages, strict=True)
         ]
     }
 

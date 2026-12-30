@@ -1,0 +1,69 @@
+# What the cleaning has for each language. To add a language, add its lines here: no code needs to change.
+#
+# stopwords:   name of the list in NLTK (they are named in English)
+# negations:   words that keep_negations saves from the stopword list
+# contractions: true when the 'contractions' library is made for this language
+# ascii_only:  true when only the letters A-Z are kept
+# spaces:      false when words are not separated by spaces, so they cannot be told apart
+# spacy_model: small spaCy model, for the chart of word types and the hint of topic modeling
+
+ar: {name: Arabic, stopwords: arabic}
+az: {name: Azerbaijani, stopwords: azerbaijani}
+be: {name: Belarusian, stopwords: belarusian}
+bn: {name: Bengali, stopwords: bengali}
+ca: {name: Catalan, stopwords: catalan, spacy_model: ca_core_news_sm}
+da: {name: Danish, stopwords: danish, spacy_model: da_core_news_sm}
+de:
+  name: German
+  stopwords: german
+  negations: [nicht, nie, niemals, kein, keine, keinem, keinen, keiner, keines]
+  spacy_model: de_core_news_sm
+el: {name: Greek, stopwords: greek, spacy_model: el_core_news_sm}
+en:
+  name: English
+  stopwords: english
+  negations: ["no", "not", nor, never, neither, cannot, "n't"]
+  contractions: true
+  ascii_only: true
+  spacy_model: en_core_web_sm
+es:
+  name: Spanish
+  stopwords: spanish
+  negations: ["no", ni, nunca, jamás, tampoco]
+  spacy_model: es_core_news_sm
+eu: {name: Basque, stopwords: basque}
+fi: {name: Finnish, stopwords: finnish, spacy_model: fi_core_news_sm}
+fr:
+  name: French
+  stopwords: french
+  negations: [ne, pas, ni, non, jamais]
+  spacy_model: fr_core_news_sm
+he: {name: Hebrew, stopwords: hebrew}
+hu: {name: Hungarian, stopwords: hungarian}
+id: {name: Indonesian, stopwords: indonesian}
+it:
+  name: Italian
+  stopwords: italian
+  negations: [non, né, mai, nemmeno, neppure, neanche]
+  spacy_model: it_core_news_sm
+ja: {name: Japanese, spaces: false, spacy_model: ja_core_news_sm}
+kk: {name: Kazakh, stopwords: kazakh}
+ne: {name: Nepali, stopwords: nepali}
+nl: {name: Dutch, stopwords: dutch, spacy_model: nl_core_news_sm}
+"no": {name: Norwegian, stopwords: norwegian, spacy_model: nb_core_news_sm}
+pt:
+  name: Portuguese
+  stopwords: portuguese
+  negations: [não, nem, nunca, jamais]
+  spacy_model: pt_core_news_sm
+ro: {name: Romanian, stopwords: romanian, spacy_model: ro_core_news_sm}
+ru: {name: Russian, stopwords: russian, spacy_model: ru_core_news_sm}
+sl: {name: Slovene, stopwords: slovene, spacy_model: sl_core_news_sm}
+sq: {name: Albanian, stopwords: albanian}
+sv: {name: Swedish, stopwords: swedish, spacy_model: sv_core_news_sm}
+ta: {name: Tamil, stopwords: tamil}
+tg: {name: Tajik, stopwords: tajik}
+th: {name: Thai, spaces: false}
+tr: {name: Turkish, stopwords: turkish}
+uz: {name: Uzbek, stopwords: uzbek}
+zh: {name: Chinese, stopwords: chinese, spaces: false, spacy_model: zh_core_web_sm}

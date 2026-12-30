@@ -307,7 +307,7 @@ class TestPhase3MLExpansion(unittest.TestCase):
 
             # With plugin_registry, extra_stopwords ('alien', 'hoax') are removed & 'zzz' expands -> 'real'
             with patch(
-                "yamelias.preprocessing.transforms.get_base_english_stopwords",
+                "yamelias.preprocessing.transforms.load_stopwords",
                 return_value=frozenset({"the", "is", "a"}),
             ):
                 preds = predict_texts(
@@ -362,7 +362,7 @@ class TestPhase3MLExpansion(unittest.TestCase):
                     return_value=[_FakeEP()],
                 ),
                 patch(
-                    "yamelias.preprocessing.transforms.get_base_english_stopwords",
+                    "yamelias.preprocessing.transforms.load_stopwords",
                     return_value=frozenset({"the", "is", "a"}),
                 ),
             ):

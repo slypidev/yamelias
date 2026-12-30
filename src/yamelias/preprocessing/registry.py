@@ -8,9 +8,9 @@ from typing import Any
 
 from yamelias.core.config import DatasetCleaningConfig, DatasetEntryConfig
 from yamelias.core.errors import ConfigError, PluginError
+from yamelias.core.language import straighten_apostrophes
 from yamelias.core.plugins import PluginRegistry
 from yamelias.preprocessing import transforms as tx
-from yamelias.preprocessing.language import is_english_text
 
 TransformFn = Callable[[str, "TransformContext"], str]
 
@@ -28,25 +28,25 @@ def _t_strip_urls(text: str, ctx: TransformContext) -> str:
 
 
 def _t_strip_social(text: str, ctx: TransformContext) -> str:
-    return tx.strip_mentions(tx.strip_hashtags(text))
+    return tx.strip_mentions(tx.strip_hashtags(text, language=ctx.config.language))
 
 
 def _t_replace_newlines_tabs(text: str, ctx: TransformContext) -> str:
     return tx.replace_newlines_and_tabs(text, clean_n=ctx.config.clean_n, clean_t=ctx.config.clean_t)
 
 
-def _t_filter_english_lang(text: str, ctx: TransformContext) -> str:
-    if not ctx.detect_language:
+def _t_filter_language(text: str, ctx: TransformContext) -> str:
+    if not ctx.detect_language or not tx.filters_language(ctx.config):
         return text
-    return text if is_english_text(tx.strip_mentions(text), backend=ctx.config.language_detector) else ""
+    return text if tx.is_in_language(text, ctx.config) else ""
 
 
 def _t_normalize_apostrophes(text: str, ctx: TransformContext) -> str:
-    return text.replace("\u2019", "'").replace("\u2018", "'").replace("\u02bc", "'")
+    return straighten_apostrophes(text)
 
 
 def _t_normalize_chars(text: str, ctx: TransformContext) -> str:
-    return tx.normalize_characters(text, preserve_emojis=ctx.config.preserve_emojis)
+    return tx.normalize_characters(text, preserve_emojis=ctx.config.preserve_emojis, language=ctx.config.language)
 
 
 def _t_lowercase(text: str, ctx: TransformContext) -> str:
@@ -54,17 +54,11 @@ def _t_lowercase(text: str, ctx: TransformContext) -> str:
 
 
 def _t_fix_contractions(text: str, ctx: TransformContext) -> str:
-    return tx.fix_contractions_text(text)
+    return tx.fix_contractions_text(text, ctx.config)
 
 
 def _t_remove_stopwords(text: str, ctx: TransformContext) -> str:
-    return tx.remove_stopwords_text(
-        text,
-        base_stopwords=ctx.base_stopwords,
-        extra_stopwords=ctx.extra_stopwords,
-        extend_with_extra=ctx.config.custom_stopwords,
-        keep_negations=ctx.config.keep_negations,
-    )
+    return tx.remove_words(text, tx.stopwords_to_remove(ctx.config, ctx.extra_stopwords, base=ctx.base_stopwords))
 
 
 def _t_collapse_whitespace(text: str, ctx: TransformContext) -> str:
@@ -75,7 +69,8 @@ BUILTIN_TRANSFORMS: dict[str, TransformFn] = {
     "strip_urls_and_emails": _t_strip_urls,
     "strip_hashtags_mentions": _t_strip_social,
     "replace_newlines_and_tabs": _t_replace_newlines_tabs,
-    "filter_english_language": _t_filter_english_lang,
+    "filter_language": _t_filter_language,
+    "filter_english_language": _t_filter_language,  # old name
     "normalize_apostrophes": _t_normalize_apostrophes,
     "normalize_characters": _t_normalize_chars,
     "lowercase": _t_lowercase,

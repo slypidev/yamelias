@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 from collections.abc import Collection, Sequence
 from difflib import get_close_matches
-from typing import Any, Literal, get_args, get_origin
+from types import NoneType, UnionType
+from typing import Any, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel, ValidationError
 from pydantic_core import to_jsonable_python
@@ -38,9 +39,24 @@ def _unknown_option_hint(settings: type[BaseModel], location: Sequence[int | str
     return f"Did you mean '{close[0]}'?" if close else f"Valid options: {', '.join(sorted(valid))}."
 
 
+def _is_choice(annotation: Any) -> bool:
+    return get_origin(annotation) in (Union, UnionType)
+
+
+def _wrong_choice(settings: type[BaseModel], location: Sequence[int | str]) -> tuple[Sequence[int | str], str] | None:
+    """Pydantic reports every type that an option could have had. Return the option and all of them at once."""
+    for end in range(1, len(location)):
+        field = _settings_at(settings, location[: end - 1]).model_fields.get(str(location[end - 1]))
+        if field and _is_choice(field.annotation) and not nested_settings(field.annotation):
+            return location[:end], _type_name(field.annotation)
+    return None
+
+
 def _type_name(annotation: Any) -> str:
     if get_origin(annotation) is Literal:
         return " | ".join(map(str, get_args(annotation)))
+    if _is_choice(annotation):
+        return " | ".join("None" if part is NoneType else _type_name(part) for part in get_args(annotation))
     if isinstance(annotation, type) and not get_args(annotation):
         return annotation.__name__
     return re.sub(r"\b(?:typing|yamelias(?:\.\w+)*)\.(?=\w)", "", str(annotation))
@@ -82,10 +98,13 @@ def settings_error(settings: type[BaseModel], exc: ValidationError, prefix: str 
     """Describe every problem in ``exc`` without showing any value, which could be a secret."""
     problems: list[tuple[str, str, str]] = []
     for error in exc.errors(include_input=False, include_url=False):
-        location = error["loc"]
+        location, choice = _wrong_choice(settings, error["loc"]) or (error["loc"], "")
         origin = ".".join(map(str, filter(None, [prefix, *map(str, location)]))) or "root"
         if error["type"] == "extra_forbidden":
             problems.append((origin, "Unknown option.", _unknown_option_hint(settings, location)))
+        elif choice:
+            if not any(where == origin for where, *_ in problems):
+                problems.append((origin, f"This value is not valid. It can be: {choice}.", ""))
         else:
             problems.append((origin, error["msg"].removeprefix("Value error, "), ""))
     (origin, cause, hint), *others = problems

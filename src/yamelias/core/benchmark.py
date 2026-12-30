@@ -620,7 +620,7 @@ def run_hardware_benchmark_probe(
     ]
     labels = [i % 2 for i in range(n_docs)]
     clean_cfg = DatasetCleaningConfig(
-        filter_english=True,
+        filter_language=True,
         remove_stopwords=True,
         preserve_emojis=True,
         fix_contractions=False,

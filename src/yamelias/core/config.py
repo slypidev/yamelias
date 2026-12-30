@@ -6,12 +6,13 @@ import os
 import re
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
 import yaml
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     SecretStr,
@@ -20,6 +21,7 @@ from pydantic import (
 )
 
 from yamelias.core.errors import ConfigError
+from yamelias.core.language import DEFAULT_LANGUAGE, get_language, parse_language
 from yamelias.core.options import validate_settings
 
 _ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
@@ -124,19 +126,36 @@ class StorageConfig(BaseModel):
         return self
 
 
+def _check_words(value: Any) -> Any:
+    """YAML reads some words, such as no, as true or false, and here they are often the ones that matter."""
+    words = [*value, *value.values()] if isinstance(value, dict) else value if isinstance(value, list) else []
+    if any(isinstance(word, bool) for word in words):
+        raise ValueError("YAML reads no, yes, on and off as true or false: write those words in quotes, as in 'no'.")
+    if isinstance(value, dict) and any(not str(word).strip() for word in value):
+        raise ValueError("The word to replace cannot be empty.")
+    return value
+
+
+LanguageCode = Annotated[str, BeforeValidator(parse_language)]
+# auto: what suits the language. true: always. false: never. Or the words to use instead.
+WordsChoice = Annotated[Literal["auto"] | bool | list[str], BeforeValidator(_check_words)]
+ReplacementsChoice = Annotated[Literal["auto"] | bool | dict[str, str], BeforeValidator(_check_words)]
+
+
 class DatasetCleaningConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     lowercase: bool = True
-    remove_stopwords: bool = True
-    keep_negations: bool = True
-    filter_english: bool = True
+    language: LanguageCode = DEFAULT_LANGUAGE
+    remove_stopwords: WordsChoice = "auto"
+    keep_negations: WordsChoice = "auto"
+    filter_language: Literal["auto"] | bool = "auto"
     language_detector: Literal["fasttext", "langdetect", "langid"] = "fasttext"
     preserve_emojis: bool = True
     clean_n: bool = True
     clean_t: bool = True
     clean_links: bool = True
-    fix_contractions: bool = True
+    fix_contractions: ReplacementsChoice = "auto"
     remove_whitespace: bool = True
     custom_stopwords: bool = False
     separate_hashtags_mentions: bool = True
@@ -145,6 +164,15 @@ class DatasetCleaningConfig(BaseModel):
     report_max_rows: int = Field(default=2000, ge=10)
     prepare_dataset: bool = True
     transforms: list[str] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_old_name(cls, data: Any) -> Any:
+        if not isinstance(data, dict) or "filter_english" not in data:
+            return data
+        if "filter_language" in data:
+            raise ValueError("filter_english is the old name of filter_language: use only filter_language.")
+        return {"filter_language" if key == "filter_english" else key: value for key, value in data.items()}
 
 
 class DatasetVariablesConfig(BaseModel):
@@ -251,6 +279,7 @@ class TopicModelingConfig(BaseModel):
     title_column: str | None = "title"
     content_column: str = "content"
     label_column: str = "label"
+    spacy_model: str = Field(default_factory=lambda: get_language(DEFAULT_LANGUAGE).spacy_model or "")
     options: TopicOptionsConfig = Field(default_factory=TopicOptionsConfig)
 
 

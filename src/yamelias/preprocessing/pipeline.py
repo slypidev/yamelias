@@ -13,7 +13,10 @@ import pandas as pd
 from yamelias.core.config import DatasetEntryConfig, PreprocessingConfig
 from yamelias.core.errors import DataError
 from yamelias.core.io import read_input_file
+from yamelias.core.language import DEFAULT_LANGUAGE, get_language
+from yamelias.core.nlp import get_spacy_nlp, has_spacy_model
 from yamelias.preprocessing.language import detect_language_code
+from yamelias.preprocessing.plan import plan_language
 from yamelias.preprocessing.transforms import (
     clean_text_pipeline,
     extract_hashtags,
@@ -168,15 +171,17 @@ def _clean_series_values(
     ]
 
 
-def check_cleaning(entry: DatasetEntryConfig) -> None:
-    """Clean one sentence, so that a missing word list or library is found before a long run."""
+def check_cleaning(entry: DatasetEntryConfig) -> dict[str, Any]:
+    """Return what the language will use, and clean one sentence, so that problems are found before a long run."""
+    plan = plan_language(entry)
     _clean_series_values(
         ["This is a short English sentence that is only used to test the cleaning options."],
         entry.config,
         extra_stopwords=entry.variables.stopwords,
-        detect_language=True,
+        detect_language=False,  # it is in English, whatever the language of the dataset
         plugin_registry=None,
     )
+    return plan
 
 
 def select_rows(
@@ -206,6 +211,7 @@ def preprocess_dataset(
 ) -> pd.DataFrame:
     """Prepare and clean one dataset into the canonical yamelias corpus schema."""
     work = select_rows(df, entry, plugin_registry=plugin_registry)
+    plan_language(entry, detect_language=detect_language)
     vars_cfg = entry.variables
     clean_cfg = entry.config
 
@@ -220,7 +226,8 @@ def preprocess_dataset(
         titles_raw = work[title_col].fillna("").astype(str) if title_col else [""] * len(work)
         contents_raw = work[content_col].fillna("").astype(str)
         for t_raw, c_raw in zip(titles_raw, contents_raw):
-            hashtags_list.append(_merge_unique_tokens(extract_hashtags(t_raw), extract_hashtags(c_raw)))
+            tags = [extract_hashtags(raw, language=clean_cfg.language) for raw in (t_raw, c_raw)]
+            hashtags_list.append(_merge_unique_tokens(*tags))
             mentions_list.append(_merge_unique_tokens(extract_mentions(t_raw), extract_mentions(c_raw)))
     else:
         hashtags_list = [""] * len(work)
@@ -261,24 +268,23 @@ def preprocess_dataset(
         return out.reset_index(drop=True)
     # Drop rows whose cleaned content became empty.
     non_empty = out["content"].astype(str).str.strip().ne("")
+    if not non_empty.any():
+        _LOGGER.warning("%s: the cleaning left no text in any of its %d rows.", entry.file, len(out))
     return out.loc[non_empty].reset_index(drop=True)
 
 
 _SPECIAL_CHAR_RE = re.compile(r"[^\w\s]", re.UNICODE)
 
 
-def _sample_pos_distribution(texts: list[str], *, limit: int = 150) -> dict[str, int]:
-    """Compute sampled POS tag counts only when spaCy + en_core_web_sm are already installed."""
-    if not texts:
+def _sample_pos_distribution(texts: list[str], *, language: str, limit: int = 150) -> dict[str, int]:
+    """Compute sampled POS tag counts only when spaCy and its model for the language are already installed."""
+    model = get_language(language).spacy_model
+    if not texts or model is None:
         return {}
     try:
-        import spacy
-
-        if not spacy.util.is_package("en_core_web_sm"):
+        if not has_spacy_model(model):
             return {}
-        from yamelias.core.nlp import get_spacy_nlp
-
-        nlp = get_spacy_nlp("en_core_web_sm", with_emoji=False)
+        nlp = get_spacy_nlp(model, with_emoji=False)
         counts: Counter[str] = Counter()
         for doc in nlp.pipe(texts[:limit], batch_size=32, disable=["parser", "ner"]):
             for tok in doc:
@@ -312,6 +318,7 @@ def profile_dataset(
     detect_language: bool = False,
     language_detector: str = "fasttext",
     compute_pos: bool = False,
+    language: str = DEFAULT_LANGUAGE,
 ) -> dict[str, Any]:
     """Thermal-safe dataset profiler (sampled, list-accumulated, pandas-3 safe)."""
     from yamelias.preprocessing.transforms import _is_emoji_char
@@ -378,7 +385,7 @@ def profile_dataset(
         "unique_emojis": sorted(emoji_set)[:30],
         "special_chars": sorted(special_set)[:30],
         "languages": _sample_languages(text_list, backend=language_detector) if detect_language else {},
-        "pos_distribution": _sample_pos_distribution(text_list) if compute_pos else {},
+        "pos_distribution": _sample_pos_distribution(text_list, language=language) if compute_pos else {},
         "sample_rows": sample_rows,
         "column_info": column_info,
     }
@@ -429,6 +436,7 @@ def run_preprocessing(
                 random_state=random_state,
                 detect_language=False,
                 compute_pos=True,
+                language=entry.config.language,
             )
             profiles.append(
                 {

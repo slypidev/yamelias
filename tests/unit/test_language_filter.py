@@ -1,4 +1,4 @@
-"""The English filter: right answers, honours the YAML choice, and never needs the network."""
+"""The language filter: right answers, honours the YAML choice, and never needs the network."""
 
 import importlib.util
 import sys
@@ -33,14 +33,14 @@ class TestLanguageFilter(unittest.TestCase):
                 "First line of an English report\nand its second line",
                 "123",
             ):
-                self.assertTrue(language.is_english_text(text), text)
+                self.assertTrue(language.matches_language(text, "en"), text)
             for text in (
                 "El gobierno anunció nuevas medidas económicas hoy.",
                 "网传影片与新冠病毒疫情无关，此传言为错误讯息。",
                 "Dal 3 maggio 2020 circola una presunta dichiarazione. " * 200,
                 "El gobierno anunció nuevas \ud800 medidas económicas hoy.",  # broken character
             ):
-                self.assertFalse(language.is_english_text(text), text[:40])
+                self.assertFalse(language.matches_language(text, "en"), text[:40])
 
     def test_yaml_choice_reaches_both_cleaning_styles(self):
         rows = pd.DataFrame({"content_text": ["some words to check here"], "label": ["real"]})
@@ -59,7 +59,7 @@ class TestLanguageFilter(unittest.TestCase):
                     self.assertEqual(detect.call_args.kwargs["backend"], choice)
 
     def test_each_choice_runs_its_own_detector(self):
-        fakes = {name: (lambda name=name: lambda _text: name) for name in language.DETECTOR_LOADERS}
+        fakes = {name: (lambda name=name: language.Detector(lambda _text: name, frozenset())) for name in language.DETECTOR_LOADERS}
         with mock.patch.dict(language.DETECTOR_LOADERS, fakes):
             for name in fakes:
                 self.assertEqual(language.detect_language_code("any text", backend=name), name)
@@ -74,8 +74,8 @@ class TestLanguageFilter(unittest.TestCase):
             language._get_detector.cache_clear()
             with self.subTest(name), mock.patch.dict(sys.modules, {"fast_langdetect": module}):
                 with self.assertLogs("yamelias.preprocessing.language", level="WARNING") as logs:
-                    self.assertFalse(language.is_english_text("El gobierno anunció nuevas medidas económicas hoy."))
-                    self.assertFalse(language.is_english_text("Il governo ha annunciato oggi nuove misure."))
+                    self.assertFalse(language.matches_language("El gobierno anunció nuevas medidas económicas hoy.", "en"))
+                    self.assertFalse(language.matches_language("Il governo ha annunciato oggi nuove misure.", "en"))
                 self.assertEqual(sum("instead of 'fasttext'" in line for line in logs.output), 1)
 
     def test_report_uses_the_chosen_detector(self):

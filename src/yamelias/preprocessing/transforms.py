@@ -4,12 +4,25 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Iterable
+import unicodedata
+from collections.abc import Collection, Iterable
 from functools import lru_cache
+from typing import Any
 
 from yamelias.core.config import DatasetCleaningConfig
-from yamelias.core.errors import DataError
-from yamelias.preprocessing.language import is_english_text
+from yamelias.core.errors import ConfigError
+from yamelias.core.language import (
+    DEFAULT_LANGUAGE,
+    Language,
+    expand_contractions,
+    expand_english_contractions,
+    get_language,
+    load_stopwords,
+    normalize_words,
+    straighten_apostrophes,
+    word_characters,
+)
+from yamelias.preprocessing.language import can_detect, matches_language
 
 _URL_RE = re.compile(
     r"(?:https?://\S+|www\.\S+|pic\.twitter\.com/\S+|t\.co/\S+)",
@@ -21,13 +34,35 @@ _MENTION_RE = re.compile(r"@[A-Za-z0-9_]+")
 _WHITESPACE_RE = re.compile(r"\s+")
 _NON_ASCII_ALLOWED_RE = re.compile(r"[^A-Za-z0-9' ]+")
 
-NEGATION_WORDS: frozenset[str] = frozenset(
-    {"no", "not", "nor", "never", "neither", "cannot", "n't"}
-)
+# The transforms that do the work of an option. In a ``transforms`` list, naming one asks for it.
+_TRANSFORMS_OF_OPTION = {
+    "filter_language": {"filter_language", "filter_english_language"},
+    "fix_contractions": {"fix_contractions"},
+    "remove_stopwords": {"remove_stopwords"},
+}
 
 
-def extract_hashtags(text: str) -> list[str]:
-    return _HASHTAG_RE.findall(text)
+def chosen(config: DatasetCleaningConfig, option: str) -> Any:
+    """Return what the settings ask for: ``"auto"``, ``True``, ``False`` or the user's own words."""
+    value = getattr(config, option)
+    if config.transforms is None:
+        return value
+    if _TRANSFORMS_OF_OPTION[option].isdisjoint(config.transforms):
+        return False
+    return value if isinstance(value, (list, dict)) else True
+
+
+@lru_cache(maxsize=1)
+def _any_script_hashtag_re() -> re.Pattern[str]:
+    return re.compile(f"#[{word_characters()}]+")
+
+
+def _hashtag_re(language: str) -> re.Pattern[str]:
+    return _HASHTAG_RE if get_language(language).ascii_only else _any_script_hashtag_re()
+
+
+def extract_hashtags(text: str, *, language: str = DEFAULT_LANGUAGE) -> list[str]:
+    return _hashtag_re(language).findall(_one_accent_form(text, language))
 
 
 def extract_mentions(text: str) -> list[str]:
@@ -43,8 +78,13 @@ def strip_mentions(text: str) -> str:
     return _MENTION_RE.sub(" ", text)
 
 
-def strip_hashtags(text: str) -> str:
-    return _HASHTAG_RE.sub(" ", text)
+def strip_hashtags(text: str, *, language: str = DEFAULT_LANGUAGE) -> str:
+    return _hashtag_re(language).sub(" ", text)
+
+
+def _one_accent_form(text: str, language: str) -> str:
+    """The same accent can be written in two ways that look the same but do not compare as equal."""
+    return text if get_language(language).ascii_only else unicodedata.normalize("NFC", text)
 
 
 def replace_newlines_and_tabs(text: str, *, clean_n: bool = True, clean_t: bool = True) -> str:
@@ -71,8 +111,33 @@ def _is_emoji_char(ch: str) -> bool:
     return bool(_get_emoji_checker()(ch))
 
 
-def normalize_characters(text: str, *, preserve_emojis: bool = True) -> str:
+class _KeepLetters(dict[int, str]):
+    """Table for ``str.translate``: keeps the letters and digits of any script. It fills itself as it is used."""
+
+    def __init__(self, preserve_emojis: bool) -> None:
+        super().__init__()
+        self.preserve_emojis = preserve_emojis
+
+    def __missing__(self, code: int) -> str:
+        ch = chr(code)
+        kind = unicodedata.category(ch)
+        if kind in ("Cf", "Me") or unicodedata.name(ch, "").startswith("VARIATION SELECTOR"):
+            new = ""  # invisible, or drawn around another character
+        elif ch in "' " or kind[0] in "LMN":
+            new = ch
+        else:
+            new = f" {ch} " if self.preserve_emojis and _is_emoji_char(ch) else " "
+        self[code] = new
+        return new
+
+
+_keep_letters = lru_cache(maxsize=2)(_KeepLetters)
+
+
+def normalize_characters(text: str, *, preserve_emojis: bool = True, language: str = DEFAULT_LANGUAGE) -> str:
     """Replace non-alphanumeric punctuation with spaces so words never glue together."""
+    if not get_language(language).ascii_only:
+        return text.translate(_keep_letters(preserve_emojis))
     if not preserve_emojis or text.isascii():
         return _NON_ASCII_ALLOWED_RE.sub(" ", text)
 
@@ -93,80 +158,80 @@ def normalize_characters(text: str, *, preserve_emojis: bool = True) -> str:
     return _NON_ASCII_ALLOWED_RE.sub(_replace_span, text)
 
 
-def fix_contractions_text(text: str) -> str:
-    try:
-        import contractions
-
-        return contractions.fix(text)
-    except Exception:
-        return text
-
-
-def _has_stopwords() -> bool:
-    import nltk
-
-    try:
-        nltk.data.find("corpora/stopwords")
-    except LookupError:
-        return False
-    return True
+def fix_contractions_text(text: str, config: DatasetCleaningConfig) -> str:
+    choice = chosen(config, "fix_contractions")
+    if isinstance(choice, dict):
+        return expand_contractions(text, choice)
+    if choice is True or (choice == "auto" and get_language(config.language).contractions):
+        return expand_english_contractions(text)
+    return text
 
 
-@lru_cache(maxsize=1)
-def get_base_english_stopwords() -> frozenset[str]:
-    """Lazily load NLTK English stopwords without downloading at module import time."""
-    import nltk
+def negations_to_keep(config: DatasetCleaningConfig) -> frozenset[str]:
+    choice = config.keep_negations
+    if choice is False:
+        return frozenset()
+    return _word_set(tuple(choice) if isinstance(choice, list) else get_language(config.language).negations)
 
-    if not _has_stopwords():
-        nltk.download("stopwords", quiet=True)
-        if not _has_stopwords():
-            raise DataError(
-                code="YAM-DAT-009",
-                origin="stopwords",
-                cause="The English stopword list is not installed and could not be downloaded.",
-                hint="Go online and run: python -m nltk.downloader stopwords. Or set remove_stopwords to false.",
-            )
-    from nltk.corpus import stopwords
 
-    return frozenset(stopwords.words("english"))
+_word_set = lru_cache(maxsize=64)(normalize_words)
+
+
+def has_own_stopwords(language: Language) -> bool:
+    """Without spaces between words, a stopword list has nothing to compare with."""
+    return language.stopwords is not None and language.spaces
 
 
 @lru_cache(maxsize=64)
-def _resolve_default_stopwords(
-    extra_tuple: tuple[str, ...],
-    extend_with_extra: bool,
-    keep_negations: bool,
+def _stopword_set(
+    language: str, base: tuple[str, ...] | None, extra: tuple[str, ...], negations: frozenset[str]
 ) -> frozenset[str]:
-    stop_set = set(get_base_english_stopwords())
-    if extend_with_extra and extra_tuple:
-        stop_set.update(w.strip().lower() for w in extra_tuple if str(w).strip())
-    if keep_negations:
-        stop_set -= NEGATION_WORDS
-    return frozenset(stop_set)
+    words = load_stopwords(language) if base is None else normalize_words(base)
+    return (words | normalize_words(extra)) - negations
 
 
-def remove_stopwords_text(
-    text: str,
-    *,
-    base_stopwords: Iterable[str] | None = None,
-    extra_stopwords: Iterable[str] = (),
-    extend_with_extra: bool = False,
-    keep_negations: bool = True,
-) -> str:
-    if base_stopwords is None:
-        extra_key = tuple(str(w) for w in extra_stopwords) if extend_with_extra else ()
-        stop_set: frozenset[str] | set[str] = _resolve_default_stopwords(
-            extra_key,
-            extend_with_extra,
-            keep_negations,
-        )
-    else:
-        stop_set = set(base_stopwords)
-        if extend_with_extra:
-            stop_set.update(w.strip().lower() for w in extra_stopwords if str(w).strip())
-        if keep_negations:
-            stop_set -= NEGATION_WORDS
-    return " ".join(tok for tok in text.split() if tok.lower() not in stop_set)
+def stopwords_to_remove(
+    config: DatasetCleaningConfig, extra: Iterable[str] = (), *, base: Iterable[str] | None = None
+) -> frozenset[str]:
+    """Return ``(the list + the user's extra words) - negations``. ``base`` replaces the list."""
+    choice = chosen(config, "remove_stopwords")
+    if choice is False:
+        return frozenset()
+    if base is None and isinstance(choice, list):
+        base = choice
+    elif base is None and choice == "auto" and not has_own_stopwords(get_language(config.language)):
+        base = ()
+    return _stopword_set(
+        config.language,
+        None if base is None else tuple(base),
+        tuple(map(str, extra)) if config.custom_stopwords else (),
+        negations_to_keep(config),
+    )
+
+
+def remove_words(text: str, words: Collection[str]) -> str:
+    return " ".join(token for token in text.split() if token.lower() not in words)
+
+
+def filters_language(config: DatasetCleaningConfig) -> bool:
+    """Tell whether texts in other languages are dropped, which needs a detector that knows the language."""
+    choice = chosen(config, "filter_language")
+    if choice is False:
+        return False
+    if can_detect(config.language, backend=config.language_detector):
+        return True
+    if choice == "auto":
+        return False
+    raise ConfigError(
+        code="YAM-CFG-001",
+        origin="preprocessing.config.filter_language",
+        cause=f"The language detector does not know {get_language(config.language)}, so it would drop every text.",
+        hint="Use filter_language: auto or false, or try another language_detector.",
+    )
+
+
+def is_in_language(text: str, config: DatasetCleaningConfig) -> bool:
+    return matches_language(strip_mentions(text), config.language, backend=config.language_detector)
 
 
 def collapse_whitespace(text: str) -> str:
@@ -175,7 +240,7 @@ def collapse_whitespace(text: str) -> str:
 
 def normalized_text_hash(title: str | None, content: str | None) -> str:
     """Return deterministic SHA-256 over normalized title + content for deduplication."""
-    joined = collapse_whitespace(f"{title or ''} {content or ''}").lower()
+    joined = unicodedata.normalize("NFC", collapse_whitespace(f"{title or ''} {content or ''}")).lower()
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()
 
 
@@ -191,7 +256,7 @@ def clean_text_pipeline(
     """Apply canonical cleaning order or an explicit YAML transform sequence."""
     if text is None or (isinstance(text, float) and text != text):
         return ""
-    value = str(text)
+    value = _one_accent_form(str(text), config.language)
     if not value.strip():
         return ""
 
@@ -215,39 +280,30 @@ def clean_text_pipeline(
     if config.clean_links:
         value = strip_urls_and_emails(value)
     if config.strip_hashtags_mentions_from_text:
-        value = strip_mentions(strip_hashtags(value))
+        value = strip_mentions(strip_hashtags(value, language=config.language))
 
     # 2. Replace newlines/tabs with spaces.
     value = replace_newlines_and_tabs(value, clean_n=config.clean_n, clean_t=config.clean_t)
 
     # 3. Language check runs on URL-free raw text before punctuation stripping.
-    if config.filter_english and detect_language:
-        lang_probe = strip_mentions(value)
-        if not is_english_text(lang_probe, backend=config.language_detector):
-            return ""
+    if detect_language and filters_language(config) and not is_in_language(value, config):
+        return ""
 
     # 4. Normalize curly apostrophes before character filtering so contractions like "don’t" survive.
-    value = value.replace("\u2019", "'").replace("\u2018", "'").replace("\u02bc", "'")
-    if config.filter_english:
-        value = normalize_characters(value, preserve_emojis=config.preserve_emojis)
+    value = straighten_apostrophes(value)
+    if config.filter_language is not False:
+        value = normalize_characters(value, preserve_emojis=config.preserve_emojis, language=config.language)
 
     # 5. Lowercase.
     if config.lowercase:
         value = value.lower()
 
     # 6. Contractions.
-    if config.fix_contractions:
-        value = fix_contractions_text(value)
+    value = fix_contractions_text(value, config)
 
     # 7. Stopwords (additive custom list + optional negation preservation).
-    if config.remove_stopwords:
-        value = remove_stopwords_text(
-            value,
-            base_stopwords=base_stopwords,
-            extra_stopwords=extra_stopwords,
-            extend_with_extra=config.custom_stopwords,
-            keep_negations=config.keep_negations,
-        )
+    if config.remove_stopwords is not False:
+        value = remove_words(value, stopwords_to_remove(config, extra_stopwords, base=base_stopwords))
 
     # 8. Collapse whitespace LAST.
     if config.remove_whitespace:

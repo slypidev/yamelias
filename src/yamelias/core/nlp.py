@@ -19,13 +19,24 @@ def ensure_nltk_resource(resource_path: str, download_name: str) -> None:
         nltk.download(download_name, quiet=True)
 
 
-@lru_cache(maxsize=2)
-def get_spacy_nlp(model_name: str = "en_core_web_sm", *, with_emoji: bool = True) -> Any:
+def has_spacy_model(model_name: str) -> bool:
+    try:
+        import spacy
+    except ImportError:
+        return False
+    return bool(spacy.util.is_package(model_name))
+
+
+@lru_cache(maxsize=4)
+def get_spacy_nlp(model_name: str, *, with_emoji: bool = True) -> Any:
     """Load a spaCy pipeline once per process and cache it."""
     import spacy
     from spacy.tokenizer import _get_regex_pattern
 
     try:
+        # spaCy would also open a folder with this name: only installed models are accepted.
+        if not has_spacy_model(model_name):
+            raise OSError(f"no installed package is called '{model_name}'")
         nlp = spacy.load(model_name)
     except OSError as exc:
         raise StepExecutionError(
@@ -34,9 +45,9 @@ def get_spacy_nlp(model_name: str = "en_core_web_sm", *, with_emoji: bool = True
             cause=f"The spaCy language model '{model_name}' is not installed.",
             hint=f"Run: python -m spacy download {model_name}",
         ) from exc
-    re_token_match = _get_regex_pattern(nlp.Defaults.token_match)
-    re_token_match = rf"({re_token_match}|#\S+|\w+-\w+)"
-    nlp.tokenizer.token_match = re.compile(re_token_match).match
+    own_pattern = _get_regex_pattern(nlp.Defaults.token_match)  # many languages have none
+    patterns = [*([own_pattern] if own_pattern else []), r"#\S+", r"\w+-\w+"]
+    nlp.tokenizer.token_match = re.compile(f"({'|'.join(patterns)})").match
 
     if with_emoji and "emoji" not in nlp.pipe_names:
         try:

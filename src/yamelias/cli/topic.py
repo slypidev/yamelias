@@ -74,7 +74,7 @@ def check_input(input_file: str, settings: TopicModelingConfig, runtime: Runtime
 
     data = read_input_file(input_file)
     documents, too_small = select_documents(data, settings, runtime.random_state)
-    check_tokenizer()
+    check_tokenizer(settings.spacy_model)
     has_text = documents[settings.content_column].fillna("").astype(str).str.strip().ne("")
     sizes = documents.loc[has_text, settings.label_column].astype(str).value_counts().sort_index()
     # NMF cannot find more topics than documents; LDA can.

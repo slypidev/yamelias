@@ -101,7 +101,7 @@ def _add_characters(report: ReportEngine, source: str, before: dict[str, Any], a
 
 
 def _add_pos_tags(report: ReportEngine, source: str, after: dict[str, Any]) -> None:
-    # Only available when spaCy and en_core_web_sm are installed.
+    # Only available when spaCy and its model for the language are installed.
     distribution = after.get("pos_distribution")
     if not distribution:
         return
