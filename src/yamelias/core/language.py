@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 import sys
 import unicodedata
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 from importlib.resources import files
@@ -27,10 +27,12 @@ _CODE_RE = re.compile(r"[a-z]{2,3}")
 class Language:
     code: str
     name: str
+    other_codes: tuple[str, ...] = ()
     stopwords: str | None = None
     negations: tuple[str, ...] = ()
     contractions: bool = False
     ascii_only: bool = False
+    dotless_i: bool = False
     spaces: bool = True
     spacy_model: str | None = None
 
@@ -42,7 +44,7 @@ class Language:
 def known_languages() -> Mapping[str, Language]:
     data = yaml.safe_load(files("yamelias.core").joinpath("languages.yml").read_text(encoding="utf-8"))
     return {
-        code: Language(code, **{**entry, "negations": tuple(entry.get("negations", ()))})
+        code: Language(code, **{key: tuple(value) if isinstance(value, list) else value for key, value in entry.items()})
         for code, entry in data.items()
     }
 
@@ -52,9 +54,15 @@ def get_language(code: str) -> Language:
     return known_languages().get(code) or Language(code, name=code)
 
 
+@lru_cache(maxsize=1)
+def _main_codes() -> Mapping[str, str]:
+    return {other: language.code for language in known_languages().values() for other in language.other_codes}
+
+
 def main_code(code: str) -> str:
-    """Leave out the region: ``pt-BR`` and ``zh_cn`` are ``pt`` and ``zh``."""
-    return re.split("[-_]", code.strip().lower(), maxsplit=1)[0]
+    """Leave out regions and variants: ``pt-BR``, ``zh_cn`` and ``nb`` are ``pt``, ``zh`` and ``no``."""
+    code = re.split("[-_]", code.strip().lower(), maxsplit=1)[0]
+    return _main_codes().get(code, code)
 
 
 def parse_language(value: object) -> str:
@@ -78,13 +86,20 @@ def straighten_apostrophes(text: str) -> str:
     return text.replace("\u2019", "'").replace("\u2018", "'").replace("\u02bc", "'")
 
 
-def normalize_word(word: object) -> str:
+def lowercase(text: str, language: str = DEFAULT_LANGUAGE) -> str:
+    if get_language(language).dotless_i:
+        text = text.replace("I", "ı").replace("İ", "i")
+    return text.lower()
+
+
+def normalize_word(word: object, language: str = DEFAULT_LANGUAGE) -> str:
     """Write a word as it is compared: lowercase, and with accents and apostrophes in one single form."""
-    return straighten_apostrophes(unicodedata.normalize("NFC", str(word))).strip().lower()
+    return lowercase(straighten_apostrophes(unicodedata.normalize("NFC", str(word))).strip(), language)
 
 
-def normalize_words(words: Iterable[object]) -> frozenset[str]:
-    return frozenset(filter(None, map(normalize_word, words)))
+@lru_cache(maxsize=64)
+def normalize_words(words: tuple[str, ...], language: str = DEFAULT_LANGUAGE) -> frozenset[str]:
+    return frozenset(filter(None, (normalize_word(word, language) for word in words)))
 
 
 @lru_cache(maxsize=1)
@@ -109,7 +124,7 @@ def load_stopwords(code: str) -> frozenset[str]:
         ensure_nltk_resource("corpora/stopwords", "stopwords")
         from nltk.corpus import stopwords
 
-        return normalize_words(stopwords.words(language.stopwords))
+        return normalize_words(tuple(stopwords.words(language.stopwords)), code)
     except (LookupError, OSError) as exc:  # no lists at all, or old ones without this language
         raise DataError(
             code="YAM-DAT-009",
@@ -141,9 +156,10 @@ def _contractions_pattern(keys: tuple[str, ...]) -> re.Pattern[str]:
     return re.compile("|".join(map(whole_word, sorted(keys, key=len, reverse=True))), re.IGNORECASE)
 
 
-def expand_contractions(text: str, replacements: Mapping[str, str]) -> str:
+def expand_contractions(text: str, replacements: Mapping[str, str], language: str = DEFAULT_LANGUAGE) -> str:
     """Replace whole words with the ones given, such as ``{pa: para}``."""
     if not replacements:
         return text
-    table = {normalize_word(key): value for key, value in replacements.items()}
-    return _contractions_pattern(tuple(table)).sub(lambda match: table.get(match[0].lower(), match[0]), text)
+    table = {normalize_word(key, language): value for key, value in replacements.items()}
+    pattern = _contractions_pattern(tuple(table))
+    return pattern.sub(lambda match: table.get(lowercase(match[0], language), match[0]), unicodedata.normalize("NFC", text))

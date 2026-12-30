@@ -1,14 +1,16 @@
 # What the cleaning has for each language. To add a language, add its lines here: no code needs to change.
 #
+# other_codes: codes of its variants, which count as the same language
 # stopwords:   name of the list in NLTK (they are named in English)
 # negations:   words that keep_negations saves from the stopword list
 # contractions: true when the 'contractions' library is made for this language
 # ascii_only:  true when only the letters A-Z are kept
+# dotless_i:   true when the capital of i is İ, and I is the capital of ı
 # spaces:      false when words are not separated by spaces, so they cannot be told apart
 # spacy_model: small spaCy model, for the chart of word types and the hint of topic modeling
 
-ar: {name: Arabic, stopwords: arabic}
-az: {name: Azerbaijani, stopwords: azerbaijani}
+ar: {name: Arabic, other_codes: [arz], stopwords: arabic}
+az: {name: Azerbaijani, stopwords: azerbaijani, dotless_i: true}
 be: {name: Belarusian, stopwords: belarusian}
 bn: {name: Bengali, stopwords: bengali}
 ca: {name: Catalan, stopwords: catalan, spacy_model: ca_core_news_sm}
@@ -50,7 +52,7 @@ ja: {name: Japanese, spaces: false, spacy_model: ja_core_news_sm}
 kk: {name: Kazakh, stopwords: kazakh}
 ne: {name: Nepali, stopwords: nepali}
 nl: {name: Dutch, stopwords: dutch, spacy_model: nl_core_news_sm}
-"no": {name: Norwegian, stopwords: norwegian, spacy_model: nb_core_news_sm}
+"no": {name: Norwegian, other_codes: [nb, nn], stopwords: norwegian, spacy_model: nb_core_news_sm}
 pt:
   name: Portuguese
   stopwords: portuguese
@@ -64,6 +66,6 @@ sv: {name: Swedish, stopwords: swedish, spacy_model: sv_core_news_sm}
 ta: {name: Tamil, stopwords: tamil}
 tg: {name: Tajik, stopwords: tajik}
 th: {name: Thai, spaces: false}
-tr: {name: Turkish, stopwords: turkish}
+tr: {name: Turkish, stopwords: turkish, dotless_i: true}
 uz: {name: Uzbek, stopwords: uzbek}
 zh: {name: Chinese, stopwords: chinese, spaces: false, spacy_model: zh_core_web_sm}

@@ -99,6 +99,10 @@ def detect_language_code(text: str, *, backend: str = "fasttext") -> str | None:
         return None
 
 
+def has_detector(backend: str = "fasttext") -> bool:
+    return _get_detector(backend) is not None
+
+
 def can_detect(code: str, *, backend: str = "fasttext") -> bool:
     """Tell whether the detector knows a language. Without any detector every row is kept, so nothing is wrong."""
     detector = _get_detector(backend)

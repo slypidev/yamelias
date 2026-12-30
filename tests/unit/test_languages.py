@@ -26,7 +26,7 @@ def installed(name: str) -> bool:
 
 
 HAS_FASTTEXT = installed("fast_langdetect")
-LISTS = {"en": {"the", "is", "not", "no"}, "es": {"el", "de", "no", "ni", "está"}, "de": {"ich", "im"}, "nl": {"het", "niet"}}
+LISTS = {"en": {"the", "is", "not", "no"}, "es": {"el", "de", "no", "ni", "está"}, "de": {"ich", "im"}, "nl": {"het", "niet"}, "zh": {"的"}}
 
 
 def fake_stopwords(code: str) -> frozenset[str]:
@@ -105,6 +105,22 @@ class Cleaning(LanguageCase):
                 own = unicodedata.normalize(form, "camión")
                 self.assertEqual(self.clean("el camión", f"language: es, remove_stopwords: [{own}]"), "el")
 
+    def test_capitals_of_turkish(self) -> None:
+        own = "language: tr, remove_stopwords: [için, ışık], fix_contractions: {bi: BİR}"
+        self.assertEqual(self.clean("İÇİN IŞIK Bİ IRMAK", own), "bir ırmak")
+        self.assertEqual(self.clean("İÇİN IRMAK", f"{own}, lowercase: false"), "IRMAK")
+
+    def test_own_words_in_english_with_every_character_kept(self) -> None:
+        text = unicodedata.normalize("NFD", "good café")
+        for form in ("NFC", "NFD"):
+            own = unicodedata.normalize(form, "filter_language: false, remove_stopwords: [café]")
+            self.assertEqual(self.clean(text, own), "good")
+
+    def test_own_contractions_respect_lowercase(self) -> None:
+        own = "language: es, remove_stopwords: false, fix_contractions: {eeuu: Estados Unidos}"
+        self.assertEqual(self.clean("En EEUU", own), "en estados unidos")
+        self.assertEqual(self.clean("En EEUU", f"{own}, lowercase: false"), "En Estados Unidos")
+
     def test_scripts_stay_whole(self) -> None:
         for code, text in (("hi", "नमस्ते दुनिया"), ("th", "สวัสดี"), ("ar", "مُحَمَّد"), ("ru", "привет мир")):
             with self.subTest(code=code):
@@ -173,6 +189,12 @@ class Filter(LanguageCase):
         with mock.patch.object(detection, "detect_language_code", return_value="zh-cn"):
             self.assertTrue(detection.matches_language("网传影片与新冠", "zh"))
 
+    def test_other_codes_of_a_language(self) -> None:
+        for code in ("nb", "nn", "nn-NO"):
+            self.assertEqual(parse_language(code), "no")
+            with mock.patch.object(detection, "detect_language_code", return_value=code):
+                self.assertTrue(detection.matches_language("Dette er ein tekst", "no"))
+
     def test_every_detector_lists_its_languages(self) -> None:
         for name, module in (("fasttext", "fast_langdetect"), ("langdetect", "langdetect"), ("langid", "langid")):
             if installed(module):
@@ -183,6 +205,9 @@ class Filter(LanguageCase):
         broken = dict.fromkeys(detection.DETECTOR_LOADERS, mock.Mock(side_effect=ImportError))
         with mock.patch.dict(detection.DETECTOR_LOADERS, broken):
             self.assertEqual(self.kept("language: es, filter_language: true"), ["es", "en"])
+            plan, warnings = self.plan("language: es")
+        self.assertFalse(plan["other_languages_dropped"])
+        self.assertNotIn("does not know", warnings)
 
 
 class WhatTheUserIsTold(LanguageCase):
@@ -197,9 +222,10 @@ class WhatTheUserIsTold(LanguageCase):
     def test_parts_that_do_not_suit_the_language(self) -> None:
         for config, expected in (
             ("language: es, fix_contractions: true", "English contractions"),
-            ("language: sw", "no stopword list for sw, so none are"),
+            ("language: sw", "no stopword list that works for sw, so none are"),
             ("language: nl", "no list of negations for Dutch"),
             ("language: zh, remove_stopwords: true", "without spaces"),
+            ("language: zh", "no stopword list that works for Chinese (zh), so none are"),
             ("language: es, remove_stopwords: [el, 'no']", "keeps these words of your stopword list: no"),
         ):
             with self.subTest(config=config):
@@ -209,6 +235,17 @@ class WhatTheUserIsTold(LanguageCase):
         own = "language: sw, remove_stopwords: [na], fix_contractions: {a: b}, filter_language: false"
         plan, warnings = self.plan(own)
         self.assertEqual((warnings, plan["contractions"], plan["stopwords_removed"]), ("", "yours", 1))
+
+    def test_negations_of_an_own_list_are_told(self) -> None:
+        plan, _ = self.plan("language: es, remove_stopwords: ['no'], filter_language: false")
+        self.assertIn("no", plan["negations_kept"])
+
+    def test_negations_that_were_asked_for_and_are_missing(self) -> None:
+        asked = "language: nl, keep_negations: true, filter_language: false"
+        for remove in ("true", "auto", "[niet]"):
+            with self.subTest(remove=remove), self.assertRaisesRegex(YameliasError, "no list of negations for Dutch"):
+                check_cleaning(entry(f"{asked}, remove_stopwords: {remove}"))
+        check_cleaning(entry(f"{asked}, remove_stopwords: false"))
 
     def test_a_missing_list_that_was_asked_for_is_an_error(self) -> None:
         for asked in ("remove_stopwords: true", "transforms: [remove_stopwords]"):
@@ -297,14 +334,14 @@ class TopicModel(unittest.TestCase):
         import spacy
 
         # Spanish has no token pattern of its own, and a blank model gives no lemmas.
-        with mock.patch("spacy.util.is_package", return_value=True), mock.patch("spacy.load", return_value=spacy.blank("es")):
+        with mock.patch("spacy.util.get_installed_models", return_value=["es_core_news_sm"]), mock.patch("spacy.load", return_value=spacy.blank("es")):
             tokens = _tokenize_documents(["El niño está en #España ex-ministro"], "es_core_news_sm")
         self.assertEqual(tokens, [["El", "niño", "está", "en", "#España", "ex-ministro"]])
 
     @unittest.skipUnless(installed("spacy"), "spacy not installed")
     def test_only_installed_models_are_loaded(self) -> None:
         with tempfile.TemporaryDirectory() as folder, mock.patch("spacy.load") as load:
-            for name in (folder, str(Path(folder) / "model"), "es_not_installed", ""):
+            for name in (folder, str(Path(folder) / "model"), "es_not_installed", "", "joblib", "yaml"):
                 with self.subTest(name=name), self.assertRaises(YameliasError):
                     get_spacy_nlp(name)
             load.assert_not_called()

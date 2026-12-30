@@ -18,6 +18,7 @@ from yamelias.core.language import (
     expand_english_contractions,
     get_language,
     load_stopwords,
+    lowercase,
     normalize_words,
     straighten_apostrophes,
     word_characters,
@@ -161,7 +162,7 @@ def normalize_characters(text: str, *, preserve_emojis: bool = True, language: s
 def fix_contractions_text(text: str, config: DatasetCleaningConfig) -> str:
     choice = chosen(config, "fix_contractions")
     if isinstance(choice, dict):
-        return expand_contractions(text, choice)
+        return expand_contractions(text, choice, config.language)
     if choice is True or (choice == "auto" and get_language(config.language).contractions):
         return expand_english_contractions(text)
     return text
@@ -171,10 +172,17 @@ def negations_to_keep(config: DatasetCleaningConfig) -> frozenset[str]:
     choice = config.keep_negations
     if choice is False:
         return frozenset()
-    return _word_set(tuple(choice) if isinstance(choice, list) else get_language(config.language).negations)
-
-
-_word_set = lru_cache(maxsize=64)(normalize_words)
+    if isinstance(choice, list):
+        return normalize_words(tuple(choice), config.language)
+    language = get_language(config.language)
+    if choice is True and not language.negations:
+        raise ConfigError(
+            code="YAM-CFG-001",
+            origin="preprocessing.config.keep_negations",
+            cause=f"There is no list of negations for {language}.",
+            hint="Write your own, as in keep_negations: [word, word], or use auto or false.",
+        )
+    return normalize_words(language.negations, config.language)
 
 
 def has_own_stopwords(language: Language) -> bool:
@@ -186,8 +194,8 @@ def has_own_stopwords(language: Language) -> bool:
 def _stopword_set(
     language: str, base: tuple[str, ...] | None, extra: tuple[str, ...], negations: frozenset[str]
 ) -> frozenset[str]:
-    words = load_stopwords(language) if base is None else normalize_words(base)
-    return (words | normalize_words(extra)) - negations
+    words = load_stopwords(language) if base is None else normalize_words(base, language)
+    return (words | normalize_words(extra, language)) - negations
 
 
 def stopwords_to_remove(
@@ -209,8 +217,12 @@ def stopwords_to_remove(
     )
 
 
-def remove_words(text: str, words: Collection[str]) -> str:
-    return " ".join(token for token in text.split() if token.lower() not in words)
+def remove_words(text: str, words: Collection[str], language: str = DEFAULT_LANGUAGE) -> str:
+    if text.isascii() and not get_language(language).dotless_i:
+        return " ".join(token for token in text.split() if token.lower() not in words)
+    return " ".join(
+        token for token in text.split() if lowercase(unicodedata.normalize("NFC", token), language) not in words
+    )
 
 
 def filters_language(config: DatasetCleaningConfig) -> bool:
@@ -296,14 +308,16 @@ def clean_text_pipeline(
 
     # 5. Lowercase.
     if config.lowercase:
-        value = value.lower()
+        value = lowercase(value, config.language)
 
     # 6. Contractions.
     value = fix_contractions_text(value, config)
+    if config.lowercase and isinstance(config.fix_contractions, dict):
+        value = lowercase(value, config.language)  # the user's own words may have capitals
 
     # 7. Stopwords (additive custom list + optional negation preservation).
     if config.remove_stopwords is not False:
-        value = remove_words(value, stopwords_to_remove(config, extra_stopwords, base=base_stopwords))
+        value = remove_words(value, stopwords_to_remove(config, extra_stopwords, base=base_stopwords), config.language)
 
     # 8. Collapse whitespace LAST.
     if config.remove_whitespace:

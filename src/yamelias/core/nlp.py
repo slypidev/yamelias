@@ -24,7 +24,7 @@ def has_spacy_model(model_name: str) -> bool:
         import spacy
     except ImportError:
         return False
-    return bool(spacy.util.is_package(model_name))
+    return model_name in spacy.util.get_installed_models()
 
 
 @lru_cache(maxsize=4)

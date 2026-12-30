@@ -8,7 +8,7 @@ from typing import Any
 
 from yamelias.core.config import DatasetCleaningConfig, DatasetEntryConfig
 from yamelias.core.errors import ConfigError, PluginError
-from yamelias.core.language import straighten_apostrophes
+from yamelias.core.language import lowercase, straighten_apostrophes
 from yamelias.core.plugins import PluginRegistry
 from yamelias.preprocessing import transforms as tx
 
@@ -50,7 +50,7 @@ def _t_normalize_chars(text: str, ctx: TransformContext) -> str:
 
 
 def _t_lowercase(text: str, ctx: TransformContext) -> str:
-    return text.lower()
+    return lowercase(text, ctx.config.language)
 
 
 def _t_fix_contractions(text: str, ctx: TransformContext) -> str:
@@ -58,7 +58,7 @@ def _t_fix_contractions(text: str, ctx: TransformContext) -> str:
 
 
 def _t_remove_stopwords(text: str, ctx: TransformContext) -> str:
-    return tx.remove_words(text, tx.stopwords_to_remove(ctx.config, ctx.extra_stopwords, base=ctx.base_stopwords))
+    return tx.remove_words(text, tx.stopwords_to_remove(ctx.config, ctx.extra_stopwords, base=ctx.base_stopwords), ctx.config.language)
 
 
 def _t_collapse_whitespace(text: str, ctx: TransformContext) -> str:

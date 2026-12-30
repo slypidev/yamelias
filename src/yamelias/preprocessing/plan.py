@@ -9,6 +9,7 @@ from typing import Any
 from yamelias.core.config import DatasetEntryConfig
 from yamelias.core.language import get_language, normalize_words
 from yamelias.preprocessing import transforms as tx
+from yamelias.preprocessing.language import has_detector
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -22,7 +23,7 @@ def plan_language(entry: DatasetEntryConfig, *, detect_language: bool = True) ->
     language = get_language(config.language)
     stopwords = tx.stopwords_to_remove(config, entry.variables.stopwords)
     filters = detect_language and tx.filters_language(config)
-    for warning in _warnings(entry, filters=filters or not detect_language):
+    for warning in _warnings(entry, stopwords=bool(stopwords), filters=filters or not detect_language):
         _LOGGER.warning("%s: %s", entry.file, warning)
 
     contractions = tx.chosen(config, "fix_contractions")
@@ -32,31 +33,31 @@ def plan_language(entry: DatasetEntryConfig, *, detect_language: bool = True) ->
         "code": language.code,
         "name": language.name,
         "stopwords_removed": len(stopwords),
-        "negations_kept": sorted(tx.negations_to_keep(config)) if stopwords else [],
+        "negations_kept": sorted(tx.negations_to_keep(config)) if tx.chosen(config, "remove_stopwords") is not False else [],
         "contractions": "yours" if isinstance(contractions, dict) else "English" if contractions else "none",
-        "other_languages_dropped": filters,
+        "other_languages_dropped": filters and has_detector(config.language_detector),
     }
 
 
-def _warnings(entry: DatasetEntryConfig, *, filters: bool) -> Iterator[str]:
+def _warnings(entry: DatasetEntryConfig, *, stopwords: bool, filters: bool) -> Iterator[str]:
     config = entry.config
     language = get_language(config.language)
     remove = tx.chosen(config, "remove_stopwords")
     contractions = tx.chosen(config, "fix_contractions")
 
-    if not language.spaces and (remove is not False or contractions not in (False, "auto")):
+    if not language.spaces and (stopwords or contractions not in (False, "auto")):
         yield (
             f"{language} is written without spaces between words, so stopwords and contractions "
             "are only found where the texts do have spaces."
         )
     elif remove == "auto" and not tx.has_own_stopwords(language):
         result = "only your own stopwords are" if config.custom_stopwords and entry.variables.stopwords else "none are"
-        yield f"There is no stopword list for {language}, so {result} removed. Add one with remove_stopwords: [word, word]."
+        yield f"There is no stopword list that works for {language}, so {result} removed. Add one with remove_stopwords: [word, word]."
 
     if isinstance(remove, list):
-        if saved := normalize_words(remove) & tx.negations_to_keep(config):
+        if saved := normalize_words(tuple(remove), language.code) & tx.negations_to_keep(config):
             yield f"keep_negations keeps these words of your stopword list: {', '.join(sorted(saved))}."
-    elif remove and tx.has_own_stopwords(language) and not language.negations and config.keep_negations in ("auto", True):
+    elif remove and tx.has_own_stopwords(language) and not language.negations and config.keep_negations == "auto":
         yield (
             f"There is no list of negations for {language}, so its stopword list may remove words such as 'not'. "
             "Add them with keep_negations: [word, word]."
