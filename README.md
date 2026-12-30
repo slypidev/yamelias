@@ -293,6 +293,7 @@ wordclouds:
   height: 400
   background_color: white
   colormap: viridis
+  font_path: null                    # A .ttf, .otf or .ttc file, for alphabets that the default font lacks
 
 # 11. Private Colab bundle settings (used by `yamelias colab pack`)
 colab:
@@ -354,7 +355,14 @@ config:
   filter_language: auto                       # only auto, true or false
 ```
 
-Any language works with your own words, even one that yamelias does not know. Each dataset has its own `language`. Topic modeling needs the spaCy model of the language: install it (`python -m spacy download es_core_news_sm`) and name it in `spacy_model`. To add what a language has, edit `src/yamelias/core/languages.yml`.
+Any language works with your own words, even one that yamelias does not know. Each dataset has its own `language`. Topic modeling needs the spaCy model of the language: install it (`python -m spacy download es_core_news_sm`) and name it in `spacy_model`. The other steps split texts into words in any language that separates them with spaces. For word clouds in other alphabets, choose a font with `font_path`.
+
+[LIMITS.md](LIMITS.md) lists what does not work well in some languages, and other things to keep in mind.
+
+**To add support:**
+
+- For a language: add its lines to `src/yamelias/core/languages.yml`. No code changes.
+- For a new step: split texts with `src/yamelias/core/words.py`, and read what a language has with `src/yamelias/core/language.py`. A test checks that steps do not split words their own way.
 
 ---
 
