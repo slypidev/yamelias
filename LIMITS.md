@@ -29,7 +29,7 @@ yamelias does not check that a model knows the language of your texts.
 | Texts | What happens |
 |---|---|
 | Chinese, Japanese and Thai | They have no spaces between words, so a whole sentence can count as one word. Stopwords, and cutting texts into pieces for RAG, do not work well either. |
-| Turkish capitals | Only the cleaning lowercases İ and I correctly. |
+| Turkish capitals | Only the cleaning turns I into ı: the other steps turn it into i. |
 
 **Drawing word clouds.** The default font has no Arabic, Hebrew, Hindi, Chinese, Japanese or Thai letters. Choose a font file of that language with `font_path`; it must exist on the computer that draws the images, also in Colab. Arabic, Hebrew, Hindi and Thai also need a Pillow library with `raqm`, which joins and orders the letters, and the usual one for Windows does not have it. The tool warns you about both. The word counts are right in any case.
 

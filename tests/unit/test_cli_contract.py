@@ -313,6 +313,16 @@ class PreprocessCommand(ContractCase):
                 error = self.run_json("--step-config", "options.yml", "--input", "data.csv", "--check", code=1)
                 self.assertEqual(error["error"]["code"], "YAM-CFG-001")
 
+    def test_old_and_new_names_of_an_option_can_be_mixed(self) -> None:
+        for saved, option in (("filter_english", "filter_language"), ("filter_language", "filter_english")):
+            with self.subTest(saved=saved):
+                Path("options.yml").write_text(
+                    f"preprocessing: {{datasets: [{{config: {{{saved}: true, remove_stopwords: false}}}}]}}", encoding="utf-8"
+                )
+                args = ("--step-config", "options.yml", "--input", "data.csv", "--set", f"config.{option}=false")
+                language = self.run_json(*args, "--check")["datasets"][0]["language"]
+                self.assertFalse(language["other_languages_dropped"])
+
     def test_check_reports_missing_columns_even_without_preparation(self) -> None:
         for extra in ((), ("--set", "config.prepare_dataset=false")):
             error = self.run_json(
@@ -1098,6 +1108,14 @@ class WordcloudsCommand(ContractCase):
         ours = [Path(result["files"][cloud["name"]]) for cloud in result["clouds"]]
         self.assertEqual([p.name for p in ours], [Path(p).name for p in run["wordclouds"]])
         self.assertEqual([p.read_bytes() for p in ours], [Path(p).read_bytes() for p in run["wordclouds"]])
+
+    def test_the_check_and_the_run_find_the_same_error(self) -> None:
+        pd.DataFrame({"content_text": [""], "label": ["real"]}).to_csv("empty.csv", index=False)
+        for extra, code in (((), "YAM-DAT-010"), (("--set", "font_path=missing.ttf"), "YAM-CFG-013")):
+            for mode in (("--check",), ("--output-dir", "out")):
+                with self.subTest(extra=extra, mode=mode):
+                    error = self.run_json("--input", "empty.csv", *extra, *mode, code=1)["error"]
+                    self.assertEqual(error["code"], code)
 
     def test_only_wordclouds_needs_no_other_step(self) -> None:
         pd.read_csv("data.csv").rename(columns={"content_text": "content"}).to_parquet("corpus.parquet")

@@ -3,6 +3,7 @@
 import json
 import pickle
 import re
+import sys
 import tempfile
 import unicodedata
 import unittest
@@ -16,7 +17,7 @@ from sklearn.feature_extraction import text as sklearn_text
 from yamelias.classification.pipeline import VECTORIZER_MAP
 from yamelias.core.config import RAGChunkingConfig, RAGConfig, WordcloudConfig
 from yamelias.core.errors import ConfigError
-from yamelias.core.words import split_sentences, split_tokens, split_words
+from yamelias.core.words import has_word, split_sentences, split_tokens, split_words
 from yamelias.llm.benchmark import _token_f1
 from yamelias.llm.formatting import parse_predicted_label
 from yamelias.rag.chunker import chunk_text
@@ -38,6 +39,7 @@ WORDS = {
     "Arabic with vowels": ("كَتَبَ الوَلَدُ", ["كَتَبَ", "الوَلَدُ"]),
     "Hebrew with vowels": ("שָׁלוֹם", ["שָׁלוֹם"]),
     "invisible joiners": ("उन्\u200dहोंने می\u200cروم", ["उन्होंने", "میروم"]),
+    "capital of a dotted i": ("İstanbul", ["istanbul"]),
     "separate accents": (unicodedata.normalize("NFD", "Está CAFÉ"), ["está", "café"]),
 }
 
@@ -55,6 +57,24 @@ class Splitting(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(split_words(text), words)
                 self.assertEqual(split_tokens(text.lower()), words)
+
+    def test_whole_words(self) -> None:
+        cases = {
+            ("real", "It is REAL."): True,
+            ("real", "partially_real unreal"): False,
+            ("ok", "ok\ufe0f"): True,
+            ("a-a", "xa-a-a"): True,  # the second one overlaps the first, which is inside a word
+            ("सम", "समाचार"): False,
+            ("सम", "समाचार सम"): True,
+            ("", "का"): False,
+            ("c++", "I like C++"): True,
+        }
+        for (word, text), found in cases.items():
+            with self.subTest(word=word, text=text):
+                self.assertIs(has_word(text, word), found)
+                if not re.search("[\u0900-\u097f]", text):  # as it was before
+                    old = re.search(rf"(?<!\w){re.escape(word)}(?!\w)", text, re.IGNORECASE)
+                    self.assertIs(old is not None, found)
 
     def test_numbers_are_optional(self) -> None:
         for text in ("ab 7 42", "añ 7 42"):
@@ -147,7 +167,7 @@ class WordcloudFonts(unittest.TestCase):
         return "\n".join(logs.output[1:])
 
     def test_nothing_to_say_about_letters_that_are_drawn_well(self) -> None:
-        self.assertEqual(self.check("The café in España Ελλάδα Москва"), "")
+        self.assertEqual(self.check("The café in España Ελλάδα Москва İstanbul"), "")
 
     def test_missing_letters_and_letters_that_must_be_joined(self) -> None:
         chinese = self.check("新闻 报道")
@@ -168,7 +188,7 @@ class WordcloudFonts(unittest.TestCase):
         font = Path(get_data_path(), "fonts", "ttf", "DejaVuSans.ttf")
         self.assertEqual(self.check("Հայերեն լուրեր", font_path=str(font)), "")
         with tempfile.TemporaryDirectory() as folder:
-            contents = {"text.ttf": b"not a font", "cut.ttc": b"ttcf\0\1\0\0\0\0\0\1", "web.woff2": b"wOF2\0\1" + bytes(42)}
+            contents = {"text.ttf": b"not a font", "cut.ttc": b"ttcf\0\1\0\0\0\0\0\1", "web.woff2": b"wOF2\0\1" + bytes(42), "empty.otf": b"OTTO" + bytes(20)}
             for name, content in contents.items():
                 Path(folder, name).write_bytes(content)
             for path in (*(Path(folder, name) for name in contents), Path(folder), Path(folder, "missing.ttf")):
@@ -178,6 +198,10 @@ class WordcloudFonts(unittest.TestCase):
             with self.assertRaises(ConfigError):  # also when there is nothing to draw
                 config = WordcloudConfig(per_label=False, font_path=str(path))
                 generate_wordclouds(pd.DataFrame({"content": [""]}), config, output_dir=folder)
+
+    def test_no_words_need_no_library(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(sys.modules, {"wordcloud": None}):
+            self.assertEqual(generate_wordclouds(pd.DataFrame({"content": [""], "label": ["a"]}), WordcloudConfig(), output_dir=folder), [])
 
     def test_the_chosen_font_is_the_one_that_draws(self) -> None:
         from matplotlib import get_data_path

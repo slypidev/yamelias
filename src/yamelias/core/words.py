@@ -20,8 +20,11 @@ _ASCII_TOKENS_RE = re.compile(r"\w\w+")
 
 
 def _one_form(text: str) -> str:
-    """Write each word in one single way: accents inside their letter, and without the invisible joiners."""
-    return unicodedata.normalize("NFC", text).replace("\u200c", "").replace("\u200d", "")
+    """Write each word in one single way: accents inside their letter, and without the invisible joiners.
+
+    The lowercase of the Turkish İ has two characters in Python, an i and its dot, so the dot is left out too.
+    """
+    return unicodedata.normalize("NFC", text).replace("\u200c", "").replace("\u200d", "").replace("i\u0307", "i")
 
 
 def _marks() -> str:
@@ -60,6 +63,19 @@ def _tokens_pattern() -> re.Pattern[str]:
 def split_tokens(text: str) -> list[str]:
     r"""Split like scikit-learn's ``\w\w+``, where digits and ``_`` are part of a word, but in any script."""
     return _ASCII_TOKENS_RE.findall(text) if text.isascii() else _tokens_pattern().findall(_one_form(text))
+
+
+def has_word(text: str, word: str) -> bool:
+    """Say whether ``word`` is in the text, whatever its capitals, and not as a part of a longer word."""
+    pattern = re.compile(rf"(?<!\w){re.escape(word)}(?!\w)", re.IGNORECASE)
+    start = 0
+    while start <= len(text) and (match := pattern.search(text, start)):
+        # \w leaves out the marks, so a letter with one of them may be next to the word.
+        around = text[max(match.start() - 1, 0) : match.start()] + text[match.end() : match.end() + 1]
+        if not any(sign in combining_marks() for sign in around):
+            return True
+        start = match.start() + 1
+    return False
 
 
 def split_sentences(text: str) -> list[str]:

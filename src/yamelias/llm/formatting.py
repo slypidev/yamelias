@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 from typing import Any
 
-from yamelias.core.language import word_characters
+from yamelias.core.words import has_word
 
 
 def format_classification_prompt(
@@ -123,11 +122,9 @@ def parse_predicted_label(generated_text: str, valid_labels: Sequence[str]) -> s
         return norm_map[cleaned_first.lower()]
 
     # 2. Longest word-boundary match in the first line, then full completion.
-    letter = f"[{word_characters()}]"
     ordered = sorted(valid_labels, key=lambda s: (-len(str(s)), str(s)))
     for scope in (first_line, raw):
         for lbl in ordered:
-            pattern = re.compile(rf"(?<!{letter}){re.escape(str(lbl))}(?!{letter})", re.IGNORECASE)
-            if pattern.search(scope):
+            if has_word(scope, str(lbl)):
                 return str(lbl)
     return None

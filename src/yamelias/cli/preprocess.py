@@ -19,7 +19,12 @@ from yamelias.cli.step_command import (
     set_option,
     step_options,
 )
-from yamelias.core.config import DatasetEntryConfig, PreprocessingConfig, StorageConfig
+from yamelias.core.config import (
+    OLD_CLEANING_NAMES,
+    DatasetEntryConfig,
+    PreprocessingConfig,
+    StorageConfig,
+)
 from yamelias.core.errors import ConfigError
 from yamelias.core.language import describe_languages
 from yamelias.core.options import describe_options, validate_settings
@@ -102,7 +107,13 @@ def build_settings(
             hint="Add --input FILE, or --step-config with a file that lists datasets.",
         )
     section |= {"enabled": True, "datasets": datasets}
+    for dataset in datasets:
+        if dataset.get("config"):
+            dataset["config"] = {OLD_CLEANING_NAMES.get(name, name): value for name, value in dataset["config"].items()}
     for path, value in parse_options(options, fixed={"enabled", "datasets"}):
+        parent, dot, name = path.rpartition(".")
+        if parent == "config":
+            path = f"{parent}{dot}{OLD_CLEANING_NAMES.get(name, name)}"
         for target in datasets if path.split(".")[0] in PER_FILE else [section]:
             set_option(target, path, copy.deepcopy(value))
     return validate_settings(PreprocessingConfig, section, origin=STEP)

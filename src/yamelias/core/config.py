@@ -142,6 +142,9 @@ WordsChoice = Annotated[Literal["auto"] | bool | list[str], BeforeValidator(_che
 ReplacementsChoice = Annotated[Literal["auto"] | bool | dict[str, str], BeforeValidator(_check_words)]
 
 
+OLD_CLEANING_NAMES = {"filter_english": "filter_language"}
+
+
 class DatasetCleaningConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -168,11 +171,12 @@ class DatasetCleaningConfig(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _accept_old_name(cls, data: Any) -> Any:
-        if not isinstance(data, dict) or "filter_english" not in data:
+        if not isinstance(data, dict):
             return data
-        if "filter_language" in data:
-            raise ValueError("filter_english is the old name of filter_language: use only filter_language.")
-        return {"filter_language" if key == "filter_english" else key: value for key, value in data.items()}
+        for old, new in OLD_CLEANING_NAMES.items():
+            if old in data and new in data:
+                raise ValueError(f"{old} is the old name of {new}: use only {new}.")
+        return {OLD_CLEANING_NAMES.get(key, key): value for key, value in data.items()}
 
 
 class DatasetVariablesConfig(BaseModel):

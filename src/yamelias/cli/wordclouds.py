@@ -66,9 +66,9 @@ def check_input(input_file: str, settings: WordcloudConfig, runtime: RuntimeConf
 
     data = read_input_file(input_file)
     clouds = count_words(data, settings)
+    check_drawing(clouds, settings, random_state=runtime.random_state)
     if not clouds:
         raise _nothing_to_draw()
-    check_drawing(clouds, settings, random_state=runtime.random_state)
     missing = int(data[settings.label_column].isna().sum()) if settings.per_label else 0
     return {
         "clouds": [_describe(cloud.name, cloud.label, cloud.frequencies.most_common(10)) for cloud in clouds],

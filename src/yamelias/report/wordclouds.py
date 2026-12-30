@@ -60,6 +60,8 @@ def _check_font(clouds: list[WordCounts], config: WordcloudConfig) -> None:
     """Explain a font that cannot be read, and warn about words that will not look right."""
     from PIL import features
 
+    if not clouds and config.font_path is None:
+        return
     shown = "".join(word for cloud in clouds for word, _ in cloud.frequencies.most_common(config.max_words))
     letters = _font_letters(config.font_path)
     missing = sorted({letter for letter in shown if ord(letter) not in letters})
@@ -83,9 +85,11 @@ def _check_font(clouds: list[WordCounts], config: WordcloudConfig) -> None:
 
 def _font_letters(font_path: str | None) -> set[int]:
     from fontTools.ttLib import TTFont
+    from PIL import ImageFont
 
     file = font_path or _wordcloud_library().FONT_PATH
     try:
+        ImageFont.truetype(file)  # it draws the letters, and it notices more damaged files
         with open(file, "rb") as stream, TTFont(stream, fontNumber=0, lazy=True) as font:
             return set(font.getBestCmap() or ())
     except Exception as exc:  # a damaged font can fail in many ways
