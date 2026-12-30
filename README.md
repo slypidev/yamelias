@@ -133,25 +133,26 @@ preprocessing:
     - file: data/news.csv            # CSV, Excel (.xlsx/.xls), JSON, or Parquet
       source_name: news_v1           # Populates 'source_dataset' for StratifiedGroupKFold
       config:
+        language: en                 # Language of the texts (see "Texts in other languages")
         lowercase: true
-        remove_stopwords: true
-        keep_negations: true         # Preserves 'not', 'no', 'nor' during stopword removal
-        filter_english: true
+        remove_stopwords: auto       # auto | true | false | [your, own, words]
+        keep_negations: auto         # Saves 'not', 'no', 'nor'... from the stopword list. Same values
+        filter_language: auto        # Drops texts in other languages. auto | true | false (old name: filter_english)
         language_detector: fasttext   # fasttext (fast, offline) | langdetect | langid
         preserve_emojis: true
         clean_n: true
         clean_t: true
         clean_links: true
-        fix_contractions: true
+        fix_contractions: auto       # don't -> do not. auto | true | false | {short: long}
         remove_whitespace: true
-        custom_stopwords: false      # true extends NLTK stopwords with variables.stopwords
+        custom_stopwords: false      # true adds variables.stopwords to the stopword list
         separate_hashtags_mentions: true
         strip_hashtags_mentions_from_text: false
         generate_report: false       # Opt-in sampled before/after profiler (thermal-safe)
         report_max_rows: 2000
         prepare_dataset: true
         # Optional explicit transform order (built-ins + allowlisted preprocessor plugins):
-        # transforms: [strip_urls, normalize_chars, lowercase, remove_stopwords, collapse_whitespace]
+        # transforms: [strip_urls_and_emails, normalize_characters, lowercase, remove_stopwords, collapse_whitespace]
       variables:
         title_column: title
         content_text_column: content_text
@@ -178,6 +179,7 @@ topic_modeling:
   title_column: title
   content_column: content
   label_column: label
+  spacy_model: en_core_web_sm        # Use the model of your language, such as es_core_news_sm
   options:
     filter_dtm: false
     dtm_filter_no_below: 2
@@ -324,6 +326,35 @@ colab:
 | `yamelias colab pack <config.yml> --stage <stage>` | Generate redacted config, Parquet snapshot, and nbformat v4.5 notebook for Colab / `colab-mcp`. |
 | `yamelias-report merge <r1.html> <r2.html> ...` *(or `yamelias merge-reports`)* | Merge standalone HTML reports into a sandboxed viewer (`sandbox="allow-scripts"`). |
 | `yamelias-report compare <run_A> <run_B>` *(or `yamelias compare-runs`)* | Compare two runs (metric deltas, redacted config diff, input hashes) as HTML + JSON. |
+
+---
+
+### Texts in other languages
+
+English is the default. For another language, give its code; each part of the cleaning then uses what suits it:
+
+```bash
+yamelias-preprocess --input posts.csv --set config.language=es --check   # shows what will be used
+yamelias-preprocess --describe                                           # lists what each language has
+```
+
+| Value | Meaning |
+|---|---|
+| `auto` (default) | Use what the language has, and leave out what does not suit it. |
+| `true` | Use it anyway. It warns when it is meant for another language, and stops when it cannot work. |
+| `false` | Do not use it. |
+| your own words | Use these instead. |
+
+```yaml
+config:
+  language: es
+  remove_stopwords: [el, la, de]              # a list
+  keep_negations: ["no", ni, nunca]           # quotes: YAML reads no, yes, on and off as true or false
+  fix_contractions: {pa: para, q: que}        # a map
+  filter_language: auto                       # only auto, true or false
+```
+
+Any language works with your own words, even one that yamelias does not know. Each dataset has its own `language`. Topic modeling needs the spaCy model of the language: install it (`python -m spacy download es_core_news_sm`) and name it in `spacy_model`. To add what a language has, edit `src/yamelias/core/languages.yml`.
 
 ---
 
