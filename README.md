@@ -46,7 +46,7 @@ yamelias validate pipeline.yml --check-files
 # 3. Execute all enabled stages (writes manifest.json, models, and HTML/JSON reports)
 yamelias run pipeline.yml
 
-# 4. Run one stage of the pipeline (preprocessing, topic_modeling, classification, llm or rag)
+# 4. Run one stage of the pipeline (preprocessing, topic_modeling, classification, llm, rag or wordclouds)
 yamelias run pipeline.yml --only classification
 
 # Or use one step without any pipeline: see "Using one step on its own"
