@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 import click
+import numpy as np
 import pandas as pd
 import yaml
 from click.testing import CliRunner
@@ -28,6 +29,7 @@ from yamelias.cli.topic import topic_cli
 from yamelias.core.nlp import get_spacy_nlp
 from yamelias.llm.pipeline import _check_model, _save_adapter
 from yamelias.preprocessing.transforms import _resolve_default_stopwords, get_base_english_stopwords
+from yamelias.rag.plan import _find_sentence_model
 from yamelias.topic.pipeline import _tokenize_documents
 
 TOPIC_OPTIONS = ("--set", "content_column=content_text", "--set", "options.lda_model_rush_topic_range=[1,2]")
@@ -79,6 +81,15 @@ def fake_training(split, config, runtime, *, device, adapter_dir, hf_token) -> d
     if config.save_adapter:
         _save_adapter(mock.Mock(save_pretrained=lambda folder: (folder / "config.json").write_text("{}")), mock.Mock(), adapter_dir)
     return {"y_test_pred": [0] * len(split.y_test), "y_train_pred": [0] * len(split.y_train), "epoch_history": [{"epoch": 1.0, "train_loss": 0.5}]}
+
+
+def save_tiny_tokenizer(folder: str) -> None:
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    words = Tokenizer(models.WordLevel({"[UNK]": 0, "[EOS]": 1}, unk_token="[UNK]"))
+    words.pre_tokenizer = pre_tokenizers.Whitespace()
+    PreTrainedTokenizerFast(tokenizer_object=words, eos_token="[EOS]").save_pretrained(folder)
 
 
 class ContractCase(unittest.TestCase):
@@ -719,14 +730,11 @@ class LLMCommand(ContractCase):
     @unittest.skipUnless(find_spec("transformers") and find_spec("peft"), "Needs yamelias[llm]")
     def test_the_model_must_fit_the_work(self) -> None:
         """With the real library and tiny local models: what it accepts changes between versions."""
-        from tokenizers import Tokenizer, models, pre_tokenizers
-        from transformers import DistilBertConfig, OPTConfig, PreTrainedTokenizerFast
+        from transformers import DistilBertConfig, OPTConfig
 
         self._check_model.side_effect = _check_model
-        words = Tokenizer(models.WordLevel({"[UNK]": 0, "[EOS]": 1}, unk_token="[UNK]"))
-        words.pre_tokenizer = pre_tokenizers.Whitespace()
         OPTConfig().save_pretrained("opt")
-        PreTrainedTokenizerFast(tokenizer_object=words, eos_token="[EOS]").save_pretrained("opt")
+        save_tiny_tokenizer("opt")
         DistilBertConfig().save_pretrained("distilbert")
         Path("empty").mkdir()
         Path("adapter").mkdir()
@@ -829,6 +837,14 @@ class RAGCommand(ContractCase):
         self.assertEqual(result["expected_but_not_found"], ["k77"])
         self.assertEqual(self.run_json("--check")["questions_from"], "auto_self_retrieval")
 
+    @unittest.skipUnless(find_spec("sentence_transformers"), "Needs yamelias[rag]")
+    def test_the_hint_only_names_options_that_exist(self) -> None:
+        Path("empty").mkdir()
+        dense = ("--set", "embedding.backend=sentence_transformers", "--set", "embedding.model_name=empty")
+        hint = self.run_json(*dense, "--check", code=1)["error"]["hint"]
+        self.assertIn("HF_TOKEN", hint)
+        self.assertNotIn("hf_token_env", hint)
+
     def test_check_and_run_find_the_same_problems(self) -> None:
         api = ("generator.backend=openai_compatible", "generator.api_base_url=https://api.example.org/v1")
         for options, code, expected in (
@@ -866,12 +882,22 @@ class RAGCommand(ContractCase):
     @unittest.skipUnless(find_spec("sentence_transformers") and find_spec("peft"), "Needs yamelias[llm,rag]")
     def test_the_models_must_exist_and_fit_the_work(self) -> None:
         """With the real library and local settings files, so nothing is downloaded."""
-        from transformers import DistilBertConfig, OPTConfig
+        from transformers import CLIPConfig, DistilBertConfig, OPTConfig
 
         OPTConfig().save_pretrained("opt")
+        save_tiny_tokenizer("opt")
+        OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained("judge")
         DistilBertConfig().save_pretrained("distilbert")
-        Path("adapter").mkdir()
-        Path("adapter/adapter_config.json").write_text('{"base_model_name_or_path": "opt", "peft_type": "LORA"}')
+        CLIPConfig().save_pretrained("clip")
+        for file, content in (
+            ("adapter/adapter_config.json", '{"base_model_name_or_path": "opt", "peft_type": "LORA"}'),
+            ("orphan/adapter_config.json", '{"base_model_name_or_path": null, "peft_type": "LORA"}'),
+            ("modular/modules.json", "[]"),
+            ("broken/config.json", "{}"),
+            ("all-MiniLM-L6-v2/notes.txt", ""),  # hides the known model of the same name
+        ):
+            Path(file).parent.mkdir()
+            Path(file).write_text(content)
         Path("empty").mkdir()
         embed, rerank, write = (
             ("embedding.backend=sentence_transformers", "embedding.model_name"),
@@ -883,8 +909,17 @@ class RAGCommand(ContractCase):
             (rerank, "distilbert", None),
             (write, "opt", None),
             (write, "adapter", None),  # a model trained by yamelias-llm can answer
+            (embed, "modular", None),
+            (rerank, "judge", None),
             (embed, "empty", "Cannot open"),
+            (embed, str(Path("empty").resolve()), "empty"),
+            (embed, "broken", "model_type"),
+            (embed, "all-MiniLM-L6-v2", "Cannot open"),
+            (embed, "towns.csv", "is a file"),
             (rerank, "empty", "Cannot open"),
+            (rerank, "modular", "Cannot open"),
+            (rerank, "clip", "cannot compare"),
+            (write, "orphan", "base_model_name_or_path"),
             (write, "empty", "Cannot open"),
             (write, "distilbert", "cannot write answers"),
         ):
@@ -895,11 +930,54 @@ class RAGCommand(ContractCase):
                     self.assertEqual(result["error"]["origin"], f"rag.{option}")
                     self.assertIn(problem, result["error"]["cause"])
 
+    def test_short_names_are_completed_like_the_library_does(self) -> None:
+        known = {"cross-encoder/tiny": "config.json", "someone/tiny": "modules.json"}
+        transformers = mock.Mock()
+        transformers.utils.cached_file = lambda name, file: known.get(name) == file
+        self.assertEqual(_find_sentence_model(transformers, "tiny", "cross-encoder"), ("cross-encoder/tiny", False))
+        self.assertEqual(_find_sentence_model(transformers, "someone/tiny", "cross-encoder"), ("someone/tiny", True))
+        for unknown in ("tiny", "nobody/tiny"):
+            with self.assertRaises(OSError):
+                _find_sentence_model(transformers, unknown, "sentence-transformers")
+
     def test_an_earlier_index_leaves_nothing_behind(self) -> None:
-        self.run_json("--output-dir", "out")
-        Path("out/index/embeddings.npy").touch()  # of another kind of index
-        self.run_json("--output-dir", "out")
-        self.assertFalse(Path("out/index/embeddings.npy").exists())
+        for extra in ((), ("--set", "vector_store.persist=false")):
+            with self.subTest(extra=extra):
+                self.run_json("--output-dir", "out")
+                Path("out/index/embeddings.npy").touch()  # of another kind of index
+                Path("out/index/chroma_db").mkdir(exist_ok=True)
+                Path("out/index/my_notes.txt").touch()
+                files = self.run_json("--output-dir", "out", *extra)["files"]
+                expected = {Path(file).name for name, file in files.items() if name.startswith("index/")}
+                self.assertEqual({path.name for path in Path("out/index").iterdir()}, {*expected, "my_notes.txt"})
+
+    @unittest.skipUnless(find_spec("chromadb"), "Needs chromadb")
+    def test_a_chroma_index_holds_only_the_last_collection(self) -> None:
+        import chromadb
+
+        from yamelias.core.config import RAGConfig
+        from yamelias.rag.chunker import chunk_corpus
+        from yamelias.rag.store import LocalVectorStore
+
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # Windows cannot delete an open database
+        self.addCleanup(folder.cleanup)
+        chunks, _ = chunk_corpus(pd.read_csv("towns.csv"), RAGConfig())
+        for name in ("one", "two"):
+            config = RAGConfig.model_validate(
+                {
+                    "embedding": {"backend": "sentence_transformers"},
+                    "vector_store": {"backend": "chroma", "collection_name": f"col_{name}"},
+                }
+            )
+            store, _ = LocalVectorStore.build(
+                chunks,
+                embed_cfg=config.embedding,
+                store_cfg=config.vector_store,
+                embed_fn=lambda texts: np.array([[len(text), 1.0] for text in texts]),
+            )
+            store.save(folder.name)
+        client = chromadb.PersistentClient(path=str(Path(folder.name, "chroma_db")))
+        self.assertEqual([getattr(item, "name", item) for item in client.list_collections()], ["col_two"])
 
     def test_nothing_that_is_needed_is_overwritten(self) -> None:
         for file in ("manifest.json", "rag_meta.json", "index/chunks.parquet"):
@@ -912,6 +990,7 @@ class RAGCommand(ContractCase):
         self.run_json("--output-dir", "out")
         error = self.json(rag_cli, "--input", "out/index/chunks.parquet", "--output-dir", "out", code=1)["error"]
         self.assertEqual(error["origin"], "--output-dir")
+        self.run_json("--output-dir", "out", "--set", "embedding.model_name=out/index/unused", "--check")
 
     def test_options_without_effect_are_not_offered(self) -> None:
         offered = {item["option"] for item in self.json(rag_cli, "--describe")["options"]}

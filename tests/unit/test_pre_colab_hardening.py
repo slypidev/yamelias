@@ -142,6 +142,9 @@ class TestPreColabHardening(unittest.TestCase):
             def get_max_batch_size(self) -> int:
                 return 3
 
+            def list_collections(self) -> list:
+                return []
+
             def delete_collection(self, name: str) -> None:
                 return None
 

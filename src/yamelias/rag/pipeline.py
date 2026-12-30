@@ -26,6 +26,7 @@ from yamelias.rag.store import (
     LocalVectorStore,
     RerankFn,
     RetrievedChunk,
+    remove_index,
     tokenize_for_retrieval,
 )
 
@@ -171,7 +172,9 @@ def run_rag_pipeline(
 
     artifacts: dict[str, dict[str, Any]] = {}
     index_dir: Path | None = None
-    if rag_cfg.vector_store.persist:
+    if not rag_cfg.vector_store.persist:
+        remove_index(out_dir / "index")  # an earlier one would not match these results
+    else:
         index_dir = out_dir / "index"
         idx_hashes = store.save(index_dir)
         for fname, digest in idx_hashes.items():
@@ -292,13 +295,9 @@ def run_rag_pipeline(
 
     meta_payload = {
         "metrics": metrics,
-        "config": {
-            "chunking": rag_cfg.chunking.model_dump(mode="json"),
-            "embedding": rag_cfg.embedding.model_dump(mode="json"),
-            "vector_store": rag_cfg.vector_store.model_dump(mode="json"),
-            "retrieval": rag_cfg.retrieval.model_dump(mode="json"),
-            "generator": rag_cfg.generator.model_dump(mode="json"),
-        },
+        "config": rag_cfg.model_dump(
+            mode="json", include={"chunking", "embedding", "vector_store", "retrieval", "generator"}
+        ),
     }
     meta_path = out_dir / "rag_meta.json"
     meta_path.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")

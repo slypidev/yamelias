@@ -6,6 +6,7 @@ import os
 import random
 from dataclasses import dataclass
 from importlib.util import find_spec
+from pathlib import Path
 from typing import Any, Literal
 
 import pandas as pd
@@ -16,6 +17,7 @@ from yamelias.core.hf import (
     disable_hub_kernels_by_default,
     explain_model_errors,
     find_adapted_model,
+    load_tokenizer,
 )
 from yamelias.rag.chunker import RAGChunk, chunk_corpus
 
@@ -45,7 +47,7 @@ def plan_rag(
     if check_embedding:
         _check_embedding(config)
     if queries and check_reranker and config.retrieval.reranker.enabled:
-        _check_sentence_model(config.retrieval.reranker.model_name, "rag.retrieval.reranker.model_name")
+        _check_sentence_model(config.retrieval.reranker.model_name, "rag.retrieval.reranker.model_name", compares=True)
     if queries and check_generator:
         _check_generator(config.generator)
     return RAGPlan(chunks, stats, queries, source)
@@ -66,7 +68,7 @@ def _choose_queries(
 
 def _check_embedding(config: RAGConfig) -> None:
     if config.embedding.backend == "sentence_transformers":
-        _check_sentence_model(config.embedding.model_name, "rag.embedding.model_name", prefix="sentence-transformers/")
+        _check_sentence_model(config.embedding.model_name, "rag.embedding.model_name")
     module, package = {"faiss": ("faiss", "faiss-cpu"), "chroma": ("chromadb", "chromadb")}.get(
         config.vector_store.backend, ("", "")
     )
@@ -74,24 +76,42 @@ def _check_embedding(config: RAGConfig) -> None:
         raise _missing("rag.vector_store.backend", package, f"pip install {package}")
 
 
-def _check_sentence_model(model: str, origin: str, *, prefix: str = "") -> None:
-    """Check that the model exists, reading only its small settings file."""
+def _check_sentence_model(model: str, origin: str, *, compares: bool = False) -> None:
+    """Check an embedding model, or a reranker (``compares``), reading only its small settings files."""
     if find_spec("sentence_transformers") is None:
         raise _missing(origin, "sentence-transformers", "pip install 'yamelias[rag]'")
-    from transformers.utils import cached_file
+    disable_hub_kernels_by_default()
+    import transformers
 
-    # The library completes short names, such as all-MiniLM-L6-v2.
-    names = [prefix + model, model] if prefix and "/" not in model else [model]
+    with explain_model_errors(model, origin, token_from="the HF_TOKEN environment variable"):
+        if Path(model).is_file():
+            raise OSError("it is a file, not a folder.")
+        name, modular = _find_sentence_model(transformers, model, "cross-encoder" if compares else "sentence-transformers")
+        if modular and not compares:
+            return
+        settings = transformers.AutoConfig.from_pretrained(name)
+    writes = (getattr(settings, "architectures", None) or [""])[0].endswith("ForCausalLM")
+    if compares and not (modular or writes or type(settings) in transformers.MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING):
+        raise ConfigError(
+            code="YAM-CFG-014",
+            origin=origin,
+            cause=f"The model '{model}' ({settings.model_type}) cannot compare a question with a text.",
+            hint="Use a reranker, such as cross-encoder/ms-marco-MiniLM-L-6-v2.",
+        )
+
+
+def _find_sentence_model(transformers: Any, model: str, organization: str) -> tuple[str, bool]:
+    """Complete a short name as the library does, and tell whether the model lists its own parts."""
+    short = not Path(model).exists() and "/" not in model and "\\" not in model
     problem: Exception | None = None
-    for name in names:
-        for file in ("config.json", "modules.json"):
+    for name in (f"{organization}/{model}", model) if short else (model,):
+        for file in ("modules.json", "config.json"):
             try:
-                if cached_file(name, file):
-                    return
+                if transformers.utils.cached_file(name, file):
+                    return name, file == "modules.json"
             except (OSError, ValueError) as exc:
                 problem = problem or exc
-    with explain_model_errors(model, origin):
-        raise problem or OSError("it has no config.json.")
+    raise problem or OSError("it has no config.json.")
 
 
 def _check_generator(config: RAGGeneratorConfig) -> None:
@@ -114,6 +134,7 @@ def _check_local_generator(model: str, token: str | None) -> None:
         if original and find_spec("peft") is None:
             raise _missing(origin, "peft", "pip install 'yamelias[llm]'")
         settings = transformers.AutoConfig.from_pretrained(original or model, token=token)
+        load_tokenizer(transformers, model, token)
     if type(settings) not in transformers.MODEL_FOR_CAUSAL_LM_MAPPING:
         raise ConfigError(
             code="YAM-CFG-014",

@@ -21,7 +21,7 @@ from yamelias.core.benchmark import (
 )
 from yamelias.core.config import RAGGeneratorConfig
 from yamelias.core.errors import ConfigError, StepExecutionError
-from yamelias.core.hf import disable_hub_kernels_by_default
+from yamelias.core.hf import disable_hub_kernels_by_default, load_tokenizer
 from yamelias.rag.store import RetrievedChunk, tokenize_for_retrieval
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
@@ -304,7 +304,7 @@ class _HFLocalGeneratorCache:
         try:
             import torch
             import transformers
-            from transformers import AutoModelForCausalLM, AutoTokenizer
+            from transformers import AutoModelForCausalLM
         except ImportError as exc:
             raise StepExecutionError(
                 code="YAM-RUN-013",
@@ -313,7 +313,7 @@ class _HFLocalGeneratorCache:
                 hint="Install with: pip install 'yamelias[llm]'",
             ) from exc
 
-        tok = AutoTokenizer.from_pretrained(model_name, token=token)
+        tok = load_tokenizer(transformers, model_name, token)
         if tok.pad_token is None and tok.eos_token is not None:
             tok.pad_token = tok.eos_token
         if device == "cuda":

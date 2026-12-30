@@ -60,13 +60,22 @@ def rag_cli(
         if output_dir:
             folder = check_output_dir(output_dir, STEP)
             protect_run(folder, ("manifest.json", *RESULTS))
-            models = (settings.embedding.model_name, settings.retrieval.reranker.model_name, settings.generator.model_name)
-            protect_inputs([file, *models], [folder / name for name in RESULTS])
+            protect_inputs([file, *_models_in_use(settings)], [folder / name for name in RESULTS])
         if check:
             return check_input(file, settings, runtime)
         return build_index(file, settings, runtime, output_dir)
 
     run_step(STEP, as_json, work)
+
+
+def _models_in_use(settings: RAGConfig) -> list[str]:
+    embedding, reranker, generator = settings.embedding, settings.retrieval.reranker, settings.generator
+    used = (
+        (embedding.model_name, embedding.backend == "sentence_transformers"),
+        (reranker.model_name, reranker.enabled),
+        (generator.model_name, generator.backend == "hf_local"),
+    )
+    return [name for name, in_use in used if in_use]
 
 
 def check_input(input_file: str, settings: RAGConfig, runtime: RuntimeConfig) -> dict[str, Any]:

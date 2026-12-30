@@ -25,7 +25,7 @@ def disable_hub_kernels_by_default() -> None:
 
 
 @contextmanager
-def explain_model_errors(model: str, origin: str) -> Iterator[None]:
+def explain_model_errors(model: str, origin: str, *, token_from: str = "hf_token_env") -> Iterator[None]:
     """Turn the library's errors about a model that cannot be opened into one clear error."""
     try:
         yield
@@ -36,7 +36,7 @@ def explain_model_errors(model: str, origin: str) -> Iterator[None]:
             origin=origin,
             cause=f"Cannot open the model '{model}': {reason}",
             hint="Use the ID of a Hugging Face model or a local folder. "
-            "Private and gated models also need hf_token_env.",
+            f"Private and gated models also need {token_from}.",
         ) from exc
 
 
@@ -45,4 +45,18 @@ def find_adapted_model(transformers: Any, model: str, token: str | None) -> str 
     adapter = transformers.utils.find_adapter_config_file(model, token=token)
     if not adapter:
         return None
-    return str(json.loads(Path(adapter).read_text(encoding="utf-8")).get("base_model_name_or_path"))
+    original = json.loads(Path(adapter).read_text(encoding="utf-8")).get("base_model_name_or_path")
+    if not original:
+        raise ValueError("its adapter_config.json has no base_model_name_or_path.")
+    return str(original)
+
+
+def load_tokenizer(transformers: Any, model: str, token: str | None) -> Any:
+    """Load the tokenizer of a model. An adapter saved without one uses that of its original model."""
+    try:
+        return transformers.AutoTokenizer.from_pretrained(model, token=token)
+    except (OSError, ValueError):
+        original = find_adapted_model(transformers, model, token)
+        if original is None:
+            raise
+        return transformers.AutoTokenizer.from_pretrained(original, token=token)

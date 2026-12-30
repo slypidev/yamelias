@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import shutil
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -289,6 +290,14 @@ INDEX_FILES = (
 )  # fmt: skip
 
 
+def remove_index(folder: Path, *, keep_chroma: bool = False) -> None:
+    """Delete the files of an earlier index, and nothing else. An open Chroma database cannot be deleted."""
+    for name in INDEX_FILES:
+        (folder / name).unlink(missing_ok=True)
+    if not keep_chroma:
+        shutil.rmtree(folder / "chroma_db", ignore_errors=True)
+
+
 class LocalVectorStore:
     """Persisted local RAG vector store supporting NumPy, FAISS, Chroma, BM25, RRF, and CrossEncoder."""
 
@@ -425,8 +434,7 @@ class LocalVectorStore:
         """Persist chunks, vector index, and metadata to ``index_dir`` without pickle."""
         out_dir = Path(index_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-        for name in INDEX_FILES:  # an earlier index could be of another kind
-            (out_dir / name).unlink(missing_ok=True)
+        remove_index(out_dir, keep_chroma=self.store_cfg.backend == "chroma")  # it could be of another kind
         hashes: dict[str, str] = {}
 
         chunks_path = out_dir / "chunks.parquet"
@@ -454,10 +462,8 @@ class LocalVectorStore:
             chromadb = _import_chromadb()
             chroma_dir = out_dir / "chroma_db"
             client = chromadb.PersistentClient(path=str(chroma_dir))
-            try:
-                client.delete_collection(self.store_cfg.collection_name)
-            except Exception:
-                pass
+            for old in client.list_collections():
+                client.delete_collection(getattr(old, "name", old))
             collection = client.create_collection(
                 name=self.store_cfg.collection_name,
                 metadata={"hnsw:space": "cosine"},
