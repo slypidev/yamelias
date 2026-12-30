@@ -362,7 +362,7 @@ Any language works with your own words, even one that yamelias does not know. Ea
 **To add support:**
 
 - For a language: add its lines to `src/yamelias/core/languages.yml`. No code changes.
-- For a new step: split texts with `src/yamelias/core/words.py`, and read what a language has with `src/yamelias/core/language.py`. A test checks that steps do not split words their own way.
+- For a new step: split texts with `src/yamelias/core/words.py`, and read what a language has with `src/yamelias/core/language.py`. A test catches the usual patterns that split words another way.
 
 ---
 

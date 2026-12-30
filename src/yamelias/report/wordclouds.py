@@ -82,13 +82,13 @@ def _check_font(clouds: list[WordCounts], config: WordcloudConfig) -> None:
 
 
 def _font_letters(font_path: str | None) -> set[int]:
-    from fontTools.ttLib import TTFont, TTLibError
+    from fontTools.ttLib import TTFont
 
     file = font_path or _wordcloud_library().FONT_PATH
     try:
         with open(file, "rb") as stream, TTFont(stream, fontNumber=0, lazy=True) as font:
             return set(font.getBestCmap() or ())
-    except (OSError, TTLibError) as exc:
+    except Exception as exc:  # a damaged font can fail in many ways
         raise ConfigError(
             code="YAM-CFG-013",
             origin="wordclouds.font_path",
@@ -182,8 +182,7 @@ def generate_wordclouds(
 ) -> list[WordcloudArtifact]:
     """Generate corpus-wide and/or per-label wordcloud PNGs under ``output_dir``."""
     clouds = count_words(df, config)
-    if clouds:
-        _check_font(clouds, config)
+    _check_font(clouds, config)
     out_root = Path(output_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     artifacts: list[WordcloudArtifact] = []

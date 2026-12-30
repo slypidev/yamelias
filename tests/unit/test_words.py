@@ -18,9 +18,10 @@ from yamelias.core.config import RAGChunkingConfig, RAGConfig, WordcloudConfig
 from yamelias.core.errors import ConfigError
 from yamelias.core.words import split_sentences, split_tokens, split_words
 from yamelias.llm.benchmark import _token_f1
+from yamelias.llm.formatting import parse_predicted_label
 from yamelias.rag.chunker import chunk_text
 from yamelias.rag.store import TfidfChunkEmbedder, tokenize_for_retrieval
-from yamelias.report.wordclouds import check_drawing, count_words
+from yamelias.report.wordclouds import check_drawing, count_words, generate_wordclouds
 
 # How each step split words before they shared one module: languages that worked must not change.
 OLD_WORDS = re.compile(r"[^\W\d_]{2,}|[0-9]{2,}")
@@ -83,6 +84,10 @@ class StepsUseIt(unittest.TestCase):
         # The same letters with other vowels are another word.
         self.assertEqual(_token_f1("काम", "कम"), 0.0)
         self.assertEqual(_token_f1("काम 7", "काम 7"), 1.0)
+
+    def test_a_label_is_not_found_inside_another_word(self) -> None:
+        self.assertIsNone(parse_predicted_label("यह समाचार है", ["सम", "गलत"]))
+        self.assertEqual(parse_predicted_label("यह गलत है", ["सम", "गलत"]), "गलत")
 
     def test_classifiers(self) -> None:
         for name in ("TfidfVectorizer", "CountVectorizer", "HashingVectorizer"):
@@ -163,12 +168,27 @@ class WordcloudFonts(unittest.TestCase):
         font = Path(get_data_path(), "fonts", "ttf", "DejaVuSans.ttf")
         self.assertEqual(self.check("Հայերեն լուրեր", font_path=str(font)), "")
         with tempfile.TemporaryDirectory() as folder:
-            broken = Path(folder, "font.ttf")
-            broken.write_text("not a font", encoding="utf-8")
-            for path in (broken, Path(folder), Path(folder, "missing.ttf")):
+            contents = {"text.ttf": b"not a font", "cut.ttc": b"ttcf\0\1\0\0\0\0\0\1", "web.woff2": b"wOF2\0\1" + bytes(42)}
+            for name, content in contents.items():
+                Path(folder, name).write_bytes(content)
+            for path in (*(Path(folder, name) for name in contents), Path(folder), Path(folder, "missing.ttf")):
                 with self.subTest(path=path), self.assertRaises(ConfigError) as error:
                     self.check("words", font_path=str(path))
                 self.assertIn("font_path", str(error.exception))
+            with self.assertRaises(ConfigError):  # also when there is nothing to draw
+                config = WordcloudConfig(per_label=False, font_path=str(path))
+                generate_wordclouds(pd.DataFrame({"content": [""]}), config, output_dir=folder)
+
+    def test_the_chosen_font_is_the_one_that_draws(self) -> None:
+        from matplotlib import get_data_path
+
+        data = pd.DataFrame({"content": ["some words to draw"]})
+        images = []
+        with tempfile.TemporaryDirectory() as folder:
+            for font in (None, str(Path(get_data_path(), "fonts", "ttf", "DejaVuSerif.ttf"))):
+                config = WordcloudConfig(per_label=False, width=120, height=100, font_path=font)
+                images.append(generate_wordclouds(data, config, output_dir=folder)[0].sha256)
+        self.assertNotEqual(*images)
 
 
 if __name__ == "__main__":

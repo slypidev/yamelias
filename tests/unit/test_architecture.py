@@ -26,7 +26,7 @@ ALLOWED = {
 # What each language needs is decided once, in core/language.py and core/nlp.py, so that every step can use it.
 LANGUAGE_LIBRARIES = {"contractions", "nltk", "spacy"}
 # How a text is split into words is decided once, in core/words.py: a pattern like this one cuts the words of Hindi.
-WORD_PATTERNS = (r"[^\W", r"\w\w+")
+WORD_PATTERNS = (r"[^\W", r"\w\w+", r"\w{")
 # Step commands must work without the YAML runner: only the main command may use it.
 YAML_ENTRY_POINTS = ("yamelias.cli.runner", "yamelias.cli.main")
 YAML_USER = "cli/main.py"
@@ -203,7 +203,7 @@ class GuardrailSelfTests(unittest.TestCase):
         self.assertEqual(import_violations("topic/x.py", "import spacy_like"), {})
 
     def test_only_core_may_have_patterns_to_split_words(self) -> None:
-        for source in ('re.compile(r"[^\\W\\d_]{2,}")', 'X = r"(?u)\\b\\w\\w+\\b"'):
+        for source in ('re.compile(r"[^\\W\\d_]{2,}")', 'X = r"(?u)\\b\\w\\w+\\b"', 'X = r"\\w{2,}"'):
             with self.subTest(source=source):
                 self.assertEqual(word_patterns("rag/x.py", source), {"words rag/x.py": 0})
                 self.assertEqual(word_patterns("core/x.py", source), {})
