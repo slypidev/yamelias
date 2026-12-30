@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import tempfile
 import types
 import unittest
@@ -8,8 +9,10 @@ from unittest import mock
 
 import pandas as pd
 import yaml
+from click.testing import CliRunner
 from pydantic import ValidationError
 
+from yamelias.cli.llm import llm_cli
 from yamelias.cli.runner import run_pipeline
 from yamelias.colab.runner import ColabStepRunner
 from yamelias.core.config import (
@@ -19,7 +22,9 @@ from yamelias.core.config import (
     RuntimeConfig,
     load_and_validate_config,
 )
-from yamelias.core.errors import ConfigError, StepExecutionError
+from yamelias.core.errors import ConfigError, DataError, StepExecutionError
+from yamelias.core.manifest import sha256_file
+from yamelias.core.words import normalized_text_hash
 from yamelias.llm.formatting import (
     format_classification_prompt,
     format_sft_example,
@@ -294,6 +299,174 @@ class TestLLMFineTuningPhase4(unittest.TestCase):
             self.assertIn("'--only', 'llm'", nb_text)
             self.assertIn(".[optuna,embeddings,llm]", nb_text)
             self.assertTrue((bundle.bundle_dir / "corpus_snapshot.parquet").is_file())
+
+
+def _fake_sft_backend(calls: list[dict]):
+    """Stand in for training: remember what it received."""
+
+    def _train(**kwargs):
+        calls.append(kwargs)
+        return {"eval_loss": 0.5, "epoch_history": [{"step": 1, "epoch": 1.0, "train_loss": 0.7}]}
+
+    return _train
+
+
+class TestLLMRawData(unittest.TestCase):
+    """``llm.data``: a raw file that skips the cleaning of the shared corpus."""
+
+    ANSWERS = [f"The ANSWER, number {i}: see https://x.org!" for i in range(12)]
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        questions = [f"What is item {i}?" for i in range(12)]
+        # The same prompts again, written differently: they must not reach both sides of the split.
+        rows = {"q": [*questions, *(f"  what  IS item {i}? " for i in range(12))], "a": self.ANSWERS * 2}
+        pd.DataFrame(rows).to_csv(self.root / "qa.csv", index=False)
+        news = [{"title": f"t{i}", "content_text": f"hospital vaccine study {i}", "label": "real"} for i in range(8)]
+        pd.DataFrame(news).to_csv(self.root / "news.csv", index=False)
+
+    def write_config(self, *, data: dict | None = None, **llm) -> Path:
+        content = {
+            "runtime": {"n_jobs": 1, "experiments_dir": str(self.root / "exp"), "device": "cpu", "benchmark": True},
+            "storage": {"backend": "parquet", "path": str(self.root / "corpus.parquet")},
+            "preprocessing": {
+                "enabled": True,
+                "datasets": [
+                    {"file": str(self.root / "news.csv"), "config": {"filter_language": False, "remove_stopwords": False}}
+                ],
+            },
+            "llm": {
+                "enabled": True,
+                "task": "instruction_sft",
+                "mode": "causal_lora",
+                "data": {"file": str(self.root / "qa.csv"), "prompt_column": "q", "target_column": "a"} | (data or {}),
+                **llm,
+            },
+        }
+        path = self.root / "pipeline.yml"
+        path.write_text(yaml.safe_dump(content), encoding="utf-8")
+        return path
+
+    def check_pairs(self, call: dict) -> None:
+        train, test = call["train_pairs"], call["eval_pairs"]
+        self.assertEqual(sorted(answer for _, answer in train + test), sorted(self.ANSWERS))
+        seen = [{normalized_text_hash(None, prompt) for prompt, _ in side} for side in (train, test)]
+        self.assertTrue(seen[0] and seen[1])
+        self.assertEqual(seen[0] & seen[1], set())
+
+    def test_instruction_sft_runs_in_a_pipeline_with_preprocessing(self) -> None:
+        calls: list[dict] = []
+        out = run_pipeline(self.write_config(), detect_language=False, llm_backend_fn=_fake_sft_backend(calls))
+        self.check_pairs(calls[0])
+        self.assertEqual(out["corpus_rows"], 8)
+        self.assertEqual(out["llm_metrics"]["task"], "instruction_sft")
+        self.assertEqual(len([path for path in out["reports"] if "llm" in Path(path).parts and Path(path).is_file()]), 1)
+        manifest = json.loads(Path(out["manifest"]).read_text(encoding="utf-8"))
+        self.assertEqual(manifest["model_metadata"]["llm_data_sha256"], sha256_file(self.root / "qa.csv"))
+        bench = json.loads(Path(out["benchmark"]).read_text(encoding="utf-8"))
+        stage = next(s for s in bench["stages"] if s["stage"] == "llm")
+        self.assertEqual(stage["docs_processed"], 24)
+        self.assertGreater(stage["corpus_tokens"], 0)
+
+    def test_only_llm_needs_no_stored_corpus(self) -> None:
+        calls: list[dict] = []
+        config = self.write_config()
+        (self.root / "news.csv").unlink()  # the other steps are not run, so their files are not needed
+        out = run_pipeline(config, only_stage="llm", llm_backend_fn=_fake_sft_backend(calls))
+        self.check_pairs(calls[0])
+        self.assertFalse((self.root / "corpus.parquet").exists())
+        manifest = json.loads(Path(out["manifest"]).read_text(encoding="utf-8"))
+        self.assertEqual(manifest["input_hash"], sha256_file(self.root / "qa.csv"))
+
+    def test_classification_reads_its_own_columns(self) -> None:
+        rows = [{"text": f"text number {i}", "kind": "ab"[i % 2]} for i in range(12)]
+        pd.DataFrame(rows).to_json(self.root / "kinds.json", orient="records")
+        data = {"file": str(self.root / "kinds.json"), "prompt_column": "text", "label_column": "kind"}
+        classes = []
+
+        def _train(*, split, **_kwargs):
+            classes.extend(split.label_encoder.classes_)
+            return {"y_test_pred": split.y_test, "y_train_pred": split.y_train}
+
+        run_pipeline(self.write_config(data=data, task="classification"), only_stage="llm", llm_backend_fn=_train)
+        self.assertEqual(classes, ["a", "b"])
+
+    def test_a_missing_file_is_found_before_running(self) -> None:
+        config = self.write_config(data={"file": str(self.root / "nope.csv")})
+        with self.assertRaises(ConfigError) as caught:
+            load_and_validate_config(config, check_files=True)
+        self.assertEqual((caught.exception.code, caught.exception.origin), ("YAM-CFG-006", "llm.data.file"))
+        load_and_validate_config(config, check_files=False)
+        for stage in (None, "llm"):
+            with self.subTest(stage=stage), self.assertRaises(ConfigError) as caught:
+                run_pipeline(config, only_stage=stage, detect_language=False)
+            self.assertEqual(caught.exception.code, "YAM-CFG-006")
+        run_pipeline(config, only_stage="preprocessing", detect_language=False)  # it does not use that file
+
+    def test_missing_columns_are_found_before_opening_the_model(self) -> None:
+        for change, task in (
+            ({"target_column": "nope"}, "instruction_sft"),
+            ({"prompt_column": "nope"}, "instruction_sft"),
+            ({"label_column": "nope"}, "classification"),
+            ({"prompt_column": "nope", "label_column": "a"}, "classification"),
+        ):
+            with (
+                self.subTest(change=change, task=task),
+                mock.patch("yamelias.llm.pipeline._check_model") as check_model,
+                mock.patch("yamelias.llm.pipeline._require_llm_deps") as libraries,
+                self.assertRaises(DataError) as caught,
+            ):
+                run_pipeline(self.write_config(data=change, task=task), only_stage="llm")
+            self.assertEqual(caught.exception.code, "YAM-DAT-003")
+            check_model.assert_not_called()
+            libraries.assert_not_called()
+
+    def test_settings_are_strict_and_columns_have_defaults(self) -> None:
+        for bad in ({}, {"file": "  "}, {"file": "x.csv", "colum": "a"}):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                LLMConfig(data=bad)
+        config = LLMConfig(content_column="c", target_column="t", data={"file": "x.csv", "label_column": "l"})
+        used = config.with_data_columns()
+        self.assertEqual(
+            (used.title_column, used.content_column, used.target_column, used.label_column), ("title", "c", "t", "l")
+        )
+        self.assertNotIn("data", LLMConfig().model_dump())  # the manifests of other runs do not change
+
+    def test_the_step_command_accepts_it(self) -> None:
+        def invoke(*args: str) -> dict:
+            result = CliRunner().invoke(llm_cli, [*args, "--json"])
+            return json.loads(result.stdout)
+
+        config = str(self.write_config())
+        with mock.patch("yamelias.llm.pipeline._check_model"):
+            result = invoke("--step-config", config, "--check")
+            self.assertEqual((result["status"], result["train_rows"], result["test_rows"]), ("ok", 10, 2), result)
+            # --input wins over the file of the settings, and keeps its columns.
+            pd.DataFrame({"q": list("abcdef"), "a": list("abcdef")}).to_csv(self.root / "other.csv", index=False)
+            result = invoke("--step-config", config, "--input", str(self.root / "other.csv"), "--check")
+            self.assertEqual((result["train_rows"], result["test_rows"]), (5, 1), result)
+            options = (f"data.file={self.root / 'qa.csv'}", "content_column=q", "target_column=a")
+            task = ("--set", "task=instruction_sft", "--set", "mode=causal_lora")
+            result = invoke(*task, *(part for option in options for part in ("--set", option)), "--check")
+            self.assertEqual(result["train_rows"], 10, result)
+        self.assertEqual(invoke("--check")["error"]["origin"], "--input")
+
+    def test_the_step_command_saves_the_file_that_was_used(self) -> None:
+        config, out = str(self.write_config()), self.root / "out"
+        shutil.copy(self.root / "qa.csv", self.root / "other.csv")
+        args = ["--step-config", config, "--input", str(self.root / "other.csv"), "--output-dir", str(out), "--json"]
+        with (
+            mock.patch("yamelias.llm.pipeline._check_model"),
+            mock.patch("yamelias.llm.pipeline._run_hf_instruction_sft_backend", return_value={"eval_loss": 0.5}),
+        ):
+            result = CliRunner().invoke(llm_cli, args)
+            self.assertEqual(result.exit_code, 0, result.output)
+            saved = yaml.safe_load((out / "settings.yml").read_text(encoding="utf-8"))
+            self.assertEqual(saved["llm"]["data"]["file"], str(self.root / "other.csv"))
+            again = CliRunner().invoke(llm_cli, ["--step-config", str(out / "settings.yml"), "--output-dir", str(out)])
+            self.assertEqual(again.exit_code, 0, again.output)
 
 
 if __name__ == "__main__":

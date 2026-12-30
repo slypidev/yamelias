@@ -16,7 +16,9 @@ from pydantic import (
     ConfigDict,
     Field,
     SecretStr,
+    SerializerFunctionWrapHandler,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -795,6 +797,25 @@ def _validate_env_var_name(raw_value: str, *, field_path: str, example: str = "H
     return cleaned
 
 
+class LLMDataConfig(BaseModel):
+    """A raw file for the LLM, which skips the cleaning of the shared corpus. Columns default to those of ``llm``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    file: str
+    prompt_column: str | None = None
+    target_column: str | None = None
+    label_column: str | None = None
+    title_column: str | None = None
+
+    @field_validator("file")
+    @classmethod
+    def _validate_file(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("llm.data.file must be the path of a CSV, Excel, JSON or Parquet file.")
+        return value
+
+
 class LLMConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
@@ -806,6 +827,7 @@ class LLMConfig(BaseModel):
     content_column: str = "content"
     label_column: str = "label"
     target_column: str = "target"
+    data: LLMDataConfig | None = None
     elements: int = Field(default=2000, ge=4)
     test_size: float = Field(default=0.2, gt=0.0, lt=1.0)
     balance_scope: Literal["train_only", "full_corpus"] = "train_only"
@@ -854,6 +876,26 @@ class LLMConfig(BaseModel):
                 "llm.prompt_benchmark requires a causal mode ('causal_lora' or 'causal_qlora')."
             )
         return self
+
+    @model_serializer(mode="wrap")
+    def _omit_unused_data(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Leave ``data`` out when it is not used, so that saved settings accept ``--set data.file=...``."""
+        saved = handler(self)
+        if self.data is None:
+            saved.pop("data", None)
+        return saved
+
+    def with_data_columns(self) -> LLMConfig:
+        """Return these settings with the columns to read, which ``data`` may change."""
+        if self.data is None:
+            return self
+        columns = {
+            "title_column": self.data.title_column,
+            "content_column": self.data.prompt_column,
+            "target_column": self.data.target_column,
+            "label_column": self.data.label_column,
+        }
+        return self.model_copy(update={name: column for name, column in columns.items() if column is not None})
 
 
 RAGChunkStrategy = Literal["words", "sentences", "characters"]
@@ -1143,6 +1185,29 @@ def read_config_file(yaml_path: str | Path) -> dict[str, Any]:
     return raw
 
 
+def check_dataset_files(config: PreprocessingConfig) -> None:
+    """Explain which dataset file does not exist, if any."""
+    for idx, ds in enumerate(config.datasets):
+        if not Path(ds.file).exists():
+            raise ConfigError(
+                code="YAM-CFG-006",
+                origin=f"preprocessing.datasets[{idx}].file",
+                cause=f"Dataset file not found: {ds.file}",
+                hint="Place the dataset at the configured path or update the YAML.",
+            )
+
+
+def check_llm_data_file(config: LLMConfig) -> None:
+    """Explain that the file of ``llm.data`` does not exist, if it is used."""
+    if config.data is not None and not Path(config.data.file).exists():
+        raise ConfigError(
+            code="YAM-CFG-006",
+            origin="llm.data.file",
+            cause=f"LLM data file not found: {config.data.file}",
+            hint="Place the file at the configured path or update llm.data.file.",
+        )
+
+
 def load_and_validate_config(
     yaml_path: str | Path,
     *,
@@ -1152,15 +1217,9 @@ def load_and_validate_config(
     config = validate_settings(PipelineConfig, expand_env_vars(read_config_file(yaml_path)))
 
     if check_files and config.preprocessing.enabled:
-        for idx, ds in enumerate(config.preprocessing.datasets):
-            ds_path = Path(ds.file)
-            if not ds_path.exists():
-                raise ConfigError(
-                    code="YAM-CFG-006",
-                    origin=f"preprocessing.datasets[{idx}].file",
-                    cause=f"Dataset file not found: {ds.file}",
-                    hint="Place the dataset at the configured path or update the YAML.",
-                )
+        check_dataset_files(config.preprocessing)
+    if check_files and config.llm.enabled:
+        check_llm_data_file(config.llm)
 
     return config
 

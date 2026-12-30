@@ -11,9 +11,10 @@ from click.testing import CliRunner
 from pydantic import ValidationError
 
 from yamelias.cli.main import cli
-from yamelias.colab.runner import ColabStepRunner
+from yamelias.colab.runner import ColabStepRunner, generate_colab_notebook
 from yamelias.core.config import ColabConfig, StorageConfig
-from yamelias.core.errors import StepExecutionError
+from yamelias.core.errors import ConfigError, StepExecutionError
+from yamelias.core.manifest import sha256_file
 from yamelias.core.storage import StorageAdapter
 
 
@@ -191,6 +192,64 @@ class TestColabRunner(unittest.TestCase):
             self.assertIn("shutil.copy2(LOCAL_CONFIG, DRIVE_CONFIG)", joined_src)
             self.assertIn("shutil.copy2(LOCAL_SNAP, DRIVE_SNAP)", joined_src)
             self.assertIn("if not DRIVE_SNAP.exists():", joined_src)
+
+    def test_pack_llm_bundles_its_raw_data_without_a_corpus(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "qa.CSV"
+            pd.DataFrame({"q": ["one", "two"], "a": ["1", "2"]}).to_csv(data, index=False)
+            llm = {"task": "instruction_sft", "mode": "causal_lora", "data": {"file": str(data), "prompt_column": "q"}}
+            for drive_root, folder in (
+                (None, "/content"),
+                ("MyDrive/yamelias", "/content/drive/MyDrive/yamelias/bundles/llm"),
+            ):
+                with self.subTest(drive_root=drive_root):
+                    cfg_path = root / "pipeline.yml"
+                    content = {
+                        "storage": {"backend": "sqlite", "path": str(root / "missing.db")},
+                        "colab": {"drive_root": drive_root},
+                        "llm": llm,
+                    }
+                    cfg_path.write_text(yaml.safe_dump(content), encoding="utf-8")
+                    out = root / f"bundle_{bool(drive_root)}"
+                    args = ["colab", "pack", str(cfg_path), "--stage", "llm", "--output-dir", str(out)]
+                    result = CliRunner().invoke(cli, args)
+                    self.assertEqual(result.exit_code, 0, result.output)
+                    self.assertEqual((out / "llm_data.csv").read_bytes(), data.read_bytes())
+                    self.assertFalse((out / "corpus_snapshot.parquet").exists())
+                    manifest = json.loads((out / "bundle_manifest.json").read_text(encoding="utf-8"))
+                    self.assertEqual(manifest["files_sha256"]["llm_data.csv"], sha256_file(data))
+                    bundled = yaml.safe_load((out / "bundle_config.yml").read_text(encoding="utf-8"))
+                    self.assertEqual(bundled["llm"]["data"]["file"], f"{folder}/llm_data.csv")
+                    self.assertEqual(bundled["llm"]["data"]["prompt_column"], "q")
+                    cells = json.loads((out / "run_llm_colab.ipynb").read_text(encoding="utf-8"))["cells"]
+                    run_cell = next(src for c in cells if "'--only', 'llm'" in (src := "".join(c["source"])))
+                    compile(run_cell, "run_cell", "exec")
+                    self.assertIn("llm_data.csv", run_cell)
+                    self.assertIn("llm_data.csv", "".join(cells[0]["source"]))
+                    self.assertNotIn("corpus_snapshot", json.dumps(cells))
+
+    def test_the_notebook_stops_when_a_bundled_file_was_not_uploaded(self):
+        nb = generate_colab_notebook(stage="llm", colab_config=ColabConfig(), snapshot_name="llm_data.csv")
+        run_cell = next(src for c in nb["cells"] if "'--only', 'llm'" in (src := "".join(c["source"])))
+        with tempfile.TemporaryDirectory() as tmp:
+            run_cell = run_cell.replace("'/content'", repr(tmp))
+            (Path(tmp) / "bundle_config.yml").touch()
+            with patch("subprocess.run") as run:
+                with self.assertRaisesRegex(FileNotFoundError, "llm_data.csv"):
+                    exec(run_cell, {})
+                run.assert_not_called()
+                (Path(tmp) / "llm_data.csv").touch()
+                exec(run_cell, {})
+                run.assert_called_once()
+
+    def test_pack_llm_explains_that_its_raw_data_is_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "pipeline.yml"
+            cfg_path.write_text(yaml.safe_dump({"llm": {"data": {"file": "nope.csv"}}}), encoding="utf-8")
+            with self.assertRaises(ConfigError) as caught:
+                ColabStepRunner().pack_step_bundle(cfg_path, stage="llm", output_dir=Path(tmp) / "out")
+            self.assertEqual(caught.exception.code, "YAM-CFG-006")
 
 
 if __name__ == "__main__":

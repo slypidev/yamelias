@@ -59,6 +59,8 @@ def llm_cli(
         --set mode=causal_lora --set base_model=Qwen/Qwen2.5-0.5B-Instruct \\
         --set content_column=question --set target_column=answer
 
+    A pipeline with llm.data needs no --input. With both, --input is read, using the columns of llm.data.
+
     The first run downloads the base model from Hugging Face. Without a GPU, use a small model and few rows.
     """
 
@@ -66,7 +68,12 @@ def llm_cli(
         if describe:
             return {"options": SETTINGS.describe()}
         settings, runtime = SETTINGS.build(step_config, options)
-        file = require_input(input_file)
+        if settings.data is None:
+            file = require_input(input_file)
+        else:
+            file = input_file or settings.data.file
+            # The saved settings must name the file that was really used.
+            settings = settings.model_copy(update={"data": settings.data.model_copy(update={"file": file})})
         if output_dir:
             folder = check_output_dir(output_dir, STEP)
             protect_run(folder, ("manifest.json", *RESULTS))
@@ -83,6 +90,7 @@ def check_input(input_file: str, settings: LLMConfig, runtime: RuntimeConfig) ->
     from yamelias.llm.pipeline import plan_llm
 
     data = read_input_file(input_file)
+    settings = settings.with_data_columns()
     plan = plan_llm(data, settings, runtime)
     if plan.split is None:
         train, test = len(plan.train_pairs), len(plan.eval_pairs)

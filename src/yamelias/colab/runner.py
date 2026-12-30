@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -13,6 +14,7 @@ import yaml
 from yamelias.core.config import (
     ColabConfig,
     PipelineConfig,
+    check_llm_data_file,
     load_and_validate_config,
     redact_config,
 )
@@ -32,6 +34,7 @@ class ColabBundle:
     notebook_path: Path
     manifest_path: Path
     snapshot_path: Path | None = None
+    data_path: Path | None = None  # the file of llm.data
     files_sha256: dict[str, str] = field(default_factory=dict)
 
 
@@ -239,8 +242,8 @@ def generate_colab_notebook(
             "from pathlib import Path",
             "",
             f"BUNDLE_CONFIG = Path('/content') / {bundled_config_name!r}",
-            "if not BUNDLE_CONFIG.exists():",
-            f"    raise FileNotFoundError(f'Upload {bundled_config_name} (and snapshot if required) to /content first.')",
+            f"if missing := [n for n in {[n for n in (bundled_config_name, snapshot_name) if n]!r} if not (Path('/content') / n).exists()]:",
+            "    raise FileNotFoundError(f'Upload {missing} to /content first.')",
             "",
             *hf_export_lines,
             "try:",
@@ -280,6 +283,39 @@ def generate_colab_notebook(
     }
 
 
+def _bundle_llm_data(cfg: PipelineConfig, bundle_dir: Path) -> Path | None:
+    """Copy the file of ``llm.data`` into the bundle, if there is one."""
+    if cfg.llm.data is None:
+        return None
+    check_llm_data_file(cfg.llm)
+    source = Path(cfg.llm.data.file)
+    target = bundle_dir / f"llm_data{source.suffix.lower()}"
+    if source.resolve() != target.resolve():
+        shutil.copyfile(source, target)
+    return target
+
+
+def _bundle_snapshot(
+    cfg: PipelineConfig, stage: StageName, bundle_dir: Path, snapshot_df: pd.DataFrame | None
+) -> Path | None:
+    """Write the corpus into the bundle: ``snapshot_df``, or the one in the configured storage."""
+    if snapshot_df is None:
+        if stage == "preprocessing":
+            return None
+        try:
+            snapshot_df = StorageAdapter(cfg.storage).read()
+        except Exception as exc:
+            raise StepExecutionError(
+                code="YAM-RUN-009",
+                origin=f"colab.pack.{stage}",
+                cause=f"Could not read corpus snapshot from configured storage for stage '{stage}': {exc}",
+                hint="Run preprocessing locally first (or pass snapshot_df) so the Colab bundle includes corpus_snapshot.parquet.",
+            ) from exc
+    snapshot_path = bundle_dir / "corpus_snapshot.parquet"
+    snapshot_df.to_parquet(snapshot_path, index=False)
+    return snapshot_path
+
+
 class ColabStepRunner:
     """Pack a single yamelias pipeline stage into a secure, runnable private Colab notebook bundle."""
 
@@ -298,42 +334,30 @@ class ColabStepRunner:
         output_dir: str | Path,
         snapshot_df: pd.DataFrame | None = None,
     ) -> ColabBundle:
-        """Create a redacted step bundle + nbformat v4.5 notebook ready for Colab / colab-mcp."""
+        """Create a redacted step bundle + nbformat v4.5 notebook ready for Colab / colab-mcp.
+
+        With ``llm.data``, the LLM stage does not read the corpus: its file is bundled instead of a snapshot.
+        """
         cfg: PipelineConfig = load_and_validate_config(config_path, check_files=False)
         colab_cfg = self.resolve_config(cfg)
 
         bundle_dir = Path(output_dir).resolve()
         bundle_dir.mkdir(parents=True, exist_ok=True)
 
-        snapshot_path: Path | None = None
-        if snapshot_df is not None:
-            snapshot_path = bundle_dir / "corpus_snapshot.parquet"
-            snapshot_df.to_parquet(snapshot_path, index=False)
-        elif stage != "preprocessing":
-            try:
-                adapter = StorageAdapter(cfg.storage)
-                existing_df = adapter.read()
-            except Exception as exc:
-                raise StepExecutionError(
-                    code="YAM-RUN-009",
-                    origin=f"colab.pack.{stage}",
-                    cause=f"Could not read corpus snapshot from configured storage for stage '{stage}': {exc}",
-                    hint="Run preprocessing locally first (or pass snapshot_df) so the Colab bundle includes corpus_snapshot.parquet.",
-                ) from exc
-            snapshot_path = bundle_dir / "corpus_snapshot.parquet"
-            existing_df.to_parquet(snapshot_path, index=False)
+        data_path = _bundle_llm_data(cfg, bundle_dir) if stage == "llm" else None
+        snapshot_path = _bundle_snapshot(cfg, stage, bundle_dir, snapshot_df) if data_path is None else None
+        input_path = data_path or snapshot_path
 
         drive_base = f"/content/drive/{colab_cfg.drive_root}" if colab_cfg.drive_root else None
+        remote_dir = f"{drive_base}/bundles/{stage}" if drive_base else "/content"
         redacted = redact_config(cfg)
         redacted["storage"] = {
             "backend": "parquet",
-            "path": (
-                f"{drive_base}/bundles/{stage}/corpus_snapshot.parquet"
-                if drive_base
-                else "/content/corpus_snapshot.parquet"
-            ),
+            "path": f"{remote_dir}/corpus_snapshot.parquet",
             "write_mode": "replace",
         }
+        if data_path is not None:
+            redacted["llm"]["data"]["file"] = f"{remote_dir}/{data_path.name}"
         redacted["runtime"]["experiments_dir"] = (
             f"{drive_base}/experiments" if drive_base else "/content/experiments"
         )
@@ -348,7 +372,7 @@ class ColabStepRunner:
             stage=stage,
             colab_config=colab_cfg,
             bundled_config_name=bundled_cfg_path.name,
-            snapshot_name=snapshot_path.name if snapshot_path is not None else None,
+            snapshot_name=input_path.name if input_path is not None else None,
         )
         notebook_path = bundle_dir / f"run_{stage}_colab.ipynb"
         notebook_path.write_text(
@@ -360,8 +384,8 @@ class ColabStepRunner:
             bundled_cfg_path.name: sha256_file(bundled_cfg_path),
             notebook_path.name: sha256_file(notebook_path),
         }
-        if snapshot_path is not None:
-            files_sha[snapshot_path.name] = sha256_file(snapshot_path)
+        if input_path is not None:
+            files_sha[input_path.name] = sha256_file(input_path)
 
         manifest_path = bundle_dir / "bundle_manifest.json"
         manifest_path.write_text(
@@ -387,5 +411,6 @@ class ColabStepRunner:
             notebook_path=notebook_path,
             manifest_path=manifest_path,
             snapshot_path=snapshot_path,
+            data_path=data_path,
             files_sha256=files_sha,
         )

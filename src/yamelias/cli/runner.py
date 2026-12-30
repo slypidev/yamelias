@@ -13,7 +13,14 @@ from typing import Any, Literal
 import pandas as pd
 
 from yamelias.core.benchmark import RunBenchmarkTracker, count_corpus_tokens
-from yamelias.core.config import PipelineConfig, RuntimeConfig, load_and_validate_config
+from yamelias.core.config import (
+    PipelineConfig,
+    RuntimeConfig,
+    check_dataset_files,
+    check_llm_data_file,
+    load_and_validate_config,
+)
+from yamelias.core.io import read_input_file
 from yamelias.core.manifest import sha256_dataframe, sha256_file, write_manifest
 from yamelias.core.plugins import PluginRegistry
 from yamelias.core.registry import BUILTIN_STEPS
@@ -174,6 +181,16 @@ def _collect_cleaning_metadata(cfg: PipelineConfig) -> dict[str, Any]:
     return meta
 
 
+def _load_config(config_path: str | Path, only_stage: StageName | None) -> PipelineConfig:
+    """Load the pipeline and check the files that the chosen stages read."""
+    cfg = load_and_validate_config(config_path, check_files=only_stage is None)
+    if only_stage == "preprocessing" and cfg.preprocessing.enabled:
+        check_dataset_files(cfg.preprocessing)
+    elif only_stage == "llm":
+        check_llm_data_file(cfg.llm)
+    return cfg
+
+
 def _enabled_stages(cfg: PipelineConfig, only_stage: StageName | None) -> set[str]:
     active = {
         name
@@ -278,6 +295,7 @@ def _record_stage_output(
 def _execute_corpus_stages(
     active: set[str],
     corpus_df: pd.DataFrame,
+    llm_df: pd.DataFrame,
     cfg: PipelineConfig,
     run_dir: Path,
     tracker: RunBenchmarkTracker | None,
@@ -292,12 +310,13 @@ def _execute_corpus_stages(
     rag_rerank_fn: Any,
     rag_generate_fn: Any,
 ) -> None:
+    cfg = cfg.model_copy(update={"llm": cfg.llm.with_data_columns()})
     handlers: dict[str, Callable[[RuntimeConfig], dict[str, Any]]] = {
         "wordclouds": lambda _rt: _execute_wordclouds_stage(corpus_df, cfg, run_dir),
         "topic_modeling": lambda rt: _execute_topic_stage(corpus_df, cfg, rt, run_dir, use_spacy_topic=use_spacy_topic),
         "classification": lambda rt: _execute_classification_stage(corpus_df, cfg, rt, run_dir),
         "llm": lambda rt: _execute_llm_stage(
-            corpus_df, cfg, rt, run_dir, backend_fn=llm_backend_fn, benchmark_generate_fn=llm_benchmark_generate_fn
+            llm_df, cfg, rt, run_dir, backend_fn=llm_backend_fn, benchmark_generate_fn=llm_benchmark_generate_fn
         ),
         "rag": lambda rt: _execute_rag_stage(
             corpus_df, cfg, rt, run_dir, embed_fn=rag_embed_fn, rerank_fn=rag_rerank_fn, generate_fn=rag_generate_fn
@@ -323,7 +342,8 @@ def _execute_corpus_stages(
 
     for name in remaining:
         if name in active:
-            out = _run_tracked(name, corpus_df, cfg, tracker, lambda n=name: handlers[n](cfg.runtime))
+            data = llm_df if name == "llm" else corpus_df
+            out = _run_tracked(name, data, cfg, tracker, lambda n=name: handlers[n](cfg.runtime))
             _record_stage_output(name, out, summary, artifacts_map, model_metadata, tracker)
 
 
@@ -342,7 +362,7 @@ def run_pipeline(
     rag_generate_fn: Any = None,
 ) -> dict[str, Any]:
     """Validate and execute enabled stages (or a single ``only_stage``) in ``config_path``."""
-    cfg = load_and_validate_config(config_path, check_files=(only_stage in (None, "preprocessing")))
+    cfg = _load_config(config_path, only_stage)
     registry = plugin_registry if plugin_registry is not None else PluginRegistry()
     if plugin_registry is None:
         registry.load_from_entry_points(cfg.plugins)
@@ -370,6 +390,10 @@ def run_pipeline(
     )
 
     corpus_df: pd.DataFrame | None = None
+    llm_df: pd.DataFrame | None = None
+    if "llm" in active and cfg.llm.data is not None:
+        llm_df = read_input_file(cfg.llm.data.file)
+        model_metadata["llm_data_sha256"] = sha256_file(cfg.llm.data.file)
     if "preprocessing" in active:
         corpus_df, prep_reports = _run_preprocessing_stage(
             cfg, storage, registry, run_dir, tracker, detect_language=detect_language
@@ -377,15 +401,17 @@ def run_pipeline(
         summary["corpus_rows"] = len(corpus_df)
         summary["reports"].extend(prep_reports)
 
-    if (active - {"preprocessing"}) and corpus_df is None:
+    corpus_stages = active - {"preprocessing"} - ({"llm"} if llm_df is not None else set())
+    if corpus_stages and corpus_df is None:
         corpus_df = storage.read()
         summary["corpus_rows"] = len(corpus_df)
 
-    input_hash = sha256_dataframe(corpus_df) if corpus_df is not None else None
-    if corpus_df is not None and (active - {"preprocessing"}):
+    input_hash = sha256_dataframe(corpus_df) if corpus_df is not None else model_metadata.get("llm_data_sha256")
+    if active - {"preprocessing"}:
         _execute_corpus_stages(
             active,
             corpus_df,
+            llm_df if llm_df is not None else corpus_df,
             cfg,
             run_dir,
             tracker,
