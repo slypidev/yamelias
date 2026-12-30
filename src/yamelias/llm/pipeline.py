@@ -105,7 +105,12 @@ class LLMPlan:
 
 
 def plan_llm(
-    df: pd.DataFrame, config: LLMConfig, runtime: RuntimeConfig, *, check_libraries: bool = True
+    df: pd.DataFrame,
+    config: LLMConfig,
+    runtime: RuntimeConfig,
+    *,
+    check_libraries: bool = True,
+    precomputed_split: SplitBundle | None = None,
 ) -> LLMPlan:
     """Choose the device and split the data, or explain why the model cannot be trained. Trains nothing."""
     hw = detect_hardware(runtime.device, probe_gpu=(runtime.device != "cpu"))
@@ -125,7 +130,8 @@ def plan_llm(
         train_pairs, eval_pairs = _split_instruction_sft_pairs(df, config, runtime)
         plan = LLMPlan(device, hf_token, train_pairs=train_pairs, eval_pairs=eval_pairs)
     else:
-        plan = LLMPlan(device, hf_token, split=split_corpus(df, config, runtime.random_state))
+        split = precomputed_split if precomputed_split is not None else split_corpus(df, config, runtime.random_state)
+        plan = LLMPlan(device, hf_token, split=split)
     if check_libraries:
         _check_model(plan, config)
     return plan
@@ -205,13 +211,14 @@ def run_llm_finetuning(
     output_dir: str | Path,
     backend_fn: Callable[..., dict[str, Any]] | None = None,
     benchmark_generate_fn: BenchmarkGenerateFn | None = None,
+    precomputed_split: SplitBundle | None = None,
 ) -> LLMRunResult:
     """Fine-tune an encoder or causal LLM via LoRA/QLoRA (classification or instruction SFT) + optional prompt benchmark."""
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     adapter_dir = out_path / "adapter"
 
-    plan = plan_llm(df, config, runtime, check_libraries=backend_fn is None)
+    plan = plan_llm(df, config, runtime, check_libraries=backend_fn is None, precomputed_split=precomputed_split)
     raw_out = _train(plan, config, runtime, backend_fn, adapter_dir=adapter_dir)
     prompt_benchmark = finish_prompt_benchmark(raw_out, config, out_path, benchmark_generate_fn)
     if plan.split is None:

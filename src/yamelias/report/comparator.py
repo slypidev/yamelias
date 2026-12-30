@@ -12,6 +12,7 @@ from typing import Any
 import pandas as pd
 
 from yamelias.core.errors import DataError
+from yamelias.core.leaderboard import read_leaderboard_csv
 from yamelias.report.charts import build_run_comparison_chart
 from yamelias.report.engine import ReportEngine
 
@@ -40,6 +41,7 @@ class RunComparisonResult:
     same_input_hash: bool
     config_diffs: list[dict[str, Any]] = field(default_factory=list)
     metric_rows: list[dict[str, Any]] = field(default_factory=list)
+    leaderboard_rows: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _is_sensitive_key(key_path: str) -> bool:
@@ -218,41 +220,76 @@ def _best_f1(df: pd.DataFrame) -> float | None:
     return max(clean) if clean else None
 
 
-def compare_runs(
-    run_a: str | Path,
-    run_b: str | Path,
-    *,
-    output_dir: str | Path = "merged_reports",
-) -> RunComparisonResult:
-    """Compare two experiment run directories and emit standalone HTML + structured JSON."""
-    dir_a = Path(run_a).resolve()
-    dir_b = Path(run_b).resolve()
-    man_a = _load_run_manifest(dir_a)
-    man_b = _load_run_manifest(dir_b)
+def compare_leaderboard_metrics(
+    lb_a: pd.DataFrame,
+    lb_b: pd.DataFrame,
+) -> list[dict[str, Any]]:
+    """Outer-join two unified ``leaderboard.csv`` tables on ``(job_id, entry_id)``."""
+    index_a: dict[tuple[str, str], dict[str, Any]] = {}
+    index_b: dict[tuple[str, str], dict[str, Any]] = {}
+    if not lb_a.empty and {"job_id", "entry_id"}.issubset(lb_a.columns):
+        for row in lb_a.to_dict(orient="records"):
+            index_a[(str(row["job_id"]), str(row["entry_id"]))] = row
+    if not lb_b.empty and {"job_id", "entry_id"}.issubset(lb_b.columns):
+        for row in lb_b.to_dict(orient="records"):
+            index_b[(str(row["job_id"]), str(row["entry_id"]))] = row
 
-    hash_a = man_a.get("input_hash")
-    hash_b = man_b.get("input_hash")
-    same_input_hash = bool(hash_a and hash_b and hash_a == hash_b)
+    rows: list[dict[str, Any]] = []
+    for job_id, entry_id in sorted(set(index_a) | set(index_b)):
+        ra = index_a.get((job_id, entry_id))
+        rb = index_b.get((job_id, entry_id))
+        status = "both" if (ra and rb) else ("only_a" if ra else "only_b")
+        stage = str((rb or ra).get("stage") or "")
+        metric_a = str(ra.get("primary_metric") or "") if ra else ""
+        metric_b = str(rb.get("primary_metric") or "") if rb else ""
+        if ra and rb:
+            primary_metric = metric_a if metric_a == metric_b else f"{metric_a} -> {metric_b}"
+            same_metric = metric_a == metric_b
+        else:
+            primary_metric = metric_a or metric_b
+            same_metric = False
+        score_a = _safe_float(ra.get("primary_score")) if ra else None
+        score_b = _safe_float(rb.get("primary_score")) if rb else None
+        f1_a = _safe_float(ra.get("test_f1_macro")) if ra else None
+        f1_b = _safe_float(rb.get("test_f1_macro")) if rb else None
+        sec_a = _safe_float(ra.get("fit_seconds")) if ra else None
+        sec_b = _safe_float(rb.get("fit_seconds")) if rb else None
+        rows.append(
+            {
+                "job_id": job_id,
+                "stage": stage,
+                "entry_id": entry_id,
+                "status": status,
+                "model_run_a": str(ra.get("model_id") or "—") if ra else "—",
+                "model_run_b": str(rb.get("model_id") or "—") if rb else "—",
+                "primary_metric": primary_metric,
+                "score_run_a": _fmt_metric(score_a),
+                "score_run_b": _fmt_metric(score_b),
+                "score_delta": _fmt_delta(score_a, score_b) if same_metric else "—",
+                "f1_run_a": _fmt_metric(f1_a),
+                "f1_run_b": _fmt_metric(f1_b),
+                "f1_delta": _fmt_delta(f1_a, f1_b),
+                "fit_sec_delta": _fmt_delta(sec_a, sec_b),
+            }
+        )
+    return rows
 
-    cfg_diffs = diff_configs(man_a.get("config") or {}, man_b.get("config") or {})
-    df_a = _load_classification_results(dir_a)
-    df_b = _load_classification_results(dir_b)
-    metric_rows = compare_classification_metrics(df_a, df_b)
 
-    best_a = _best_f1(df_a)
-    best_b = _best_f1(df_b)
+def _add_overview_section(
+    rep: ReportEngine,
+    dir_a: Path,
+    dir_b: Path,
+    man_a: dict[str, Any],
+    man_b: dict[str, Any],
+    best_a: float | None,
+    best_b: float | None,
+    same_input_hash: bool,
+    cfg_diffs: list[dict[str, Any]],
+) -> None:
     best_delta = _fmt_delta(best_a, best_b)
     delta_tone = ""
     if best_a is not None and best_b is not None:
-        if best_b > best_a:
-            delta_tone = "pos"
-        elif best_b < best_a:
-            delta_tone = "neg"
-
-    out_dir = Path(output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    rep = ReportEngine(title="Experiment Run Comparison", output_dir=out_dir)
+        delta_tone = "pos" if best_b > best_a else ("neg" if best_b < best_a else "")
     rep.add_label("Overview", hide_label_badge=True)
     rep.add_section("Overview", "Run Summary")
     rep.add_metrics(
@@ -276,17 +313,45 @@ def compare_runs(
         ],
     )
 
+
+def _add_leaderboard_section(rep: ReportEngine, leaderboard_rows: list[dict[str, Any]]) -> None:
+    if not leaderboard_rows:
+        return
+    rep.add_label("Unified Leaderboard", hide_label_badge=True)
+    rep.add_section("Unified Leaderboard", "Job-Keyed Cross-Stage Delta (Run B - Run A)")
+    rep.add_table(
+        "Unified Leaderboard",
+        "Job-Keyed Cross-Stage Delta (Run B - Run A)",
+        columns=[
+            "job_id",
+            "stage",
+            "entry_id",
+            "status",
+            "primary_metric",
+            "score_run_a",
+            "score_run_b",
+            "score_delta",
+            "model_run_a",
+            "model_run_b",
+            "fit_sec_delta",
+        ],
+        rows=leaderboard_rows,
+    )
+
+
+def _add_classification_section(
+    rep: ReportEngine,
+    dir_a: Path,
+    dir_b: Path,
+    metric_rows: list[dict[str, Any]],
+) -> None:
     rep.add_label("Classification Metrics", hide_label_badge=True)
     rep.add_section("Classification Metrics", "Model-by-Model Delta (Run B - Run A)")
     if metric_rows:
         rep.add_plotly(
             "Classification Metrics",
             "Model-by-Model Delta (Run B - Run A)",
-            build_run_comparison_chart(
-                metric_rows,
-                run_a_name=dir_a.name,
-                run_b_name=dir_b.name,
-            ),
+            build_run_comparison_chart(metric_rows, run_a_name=dir_a.name, run_b_name=dir_b.name),
             height=400,
         )
         rep.add_table(
@@ -314,6 +379,15 @@ def compare_runs(
             "Neither run produced classification/results.csv.",
         )
 
+
+def _add_config_and_plugins_section(
+    rep: ReportEngine,
+    dir_a: Path,
+    dir_b: Path,
+    man_a: dict[str, Any],
+    man_b: dict[str, Any],
+    cfg_diffs: list[dict[str, Any]],
+) -> None:
     rep.add_label("Configuration & Plugins", hide_label_badge=True)
     rep.add_section("Configuration & Plugins", "Redacted Config Differences")
     if cfg_diffs:
@@ -324,23 +398,17 @@ def compare_runs(
             rows=cfg_diffs,
         )
     else:
-        rep.add_text(
-            "Configuration & Plugins",
-            "Redacted Config Differences",
-            "Identical redacted configurations.",
-        )
+        rep.add_text("Configuration & Plugins", "Redacted Config Differences", "Identical redacted configurations.")
 
-    raw_plugins_a = man_a.get("plugins")
-    raw_plugins_b = man_b.get("plugins")
-    for origin_dir, raw_p in ((dir_a, raw_plugins_a), (dir_b, raw_plugins_b)):
+    for origin_dir, raw_p in ((dir_a, man_a.get("plugins")), (dir_b, man_b.get("plugins"))):
         if raw_p is not None and not isinstance(raw_p, dict):
             raise DataError(
                 code="YAM-DAT-007",
                 origin=str(origin_dir / "manifest.json"),
                 cause=f"Manifest 'plugins' field must be an object, got {type(raw_p).__name__}.",
             )
-    plugins_a = raw_plugins_a or {}
-    plugins_b = raw_plugins_b or {}
+    plugins_a = man_a.get("plugins") or {}
+    plugins_b = man_b.get("plugins") or {}
     all_plugins = sorted(set(plugins_a) | set(plugins_b))
     if all_plugins:
         rep.add_section("Configuration & Plugins", "Active Plugins")
@@ -358,10 +426,42 @@ def compare_runs(
             ],
         )
 
+
+def compare_runs(
+    run_a: str | Path,
+    run_b: str | Path,
+    *,
+    output_dir: str | Path = "merged_reports",
+) -> RunComparisonResult:
+    """Compare two experiment run directories and emit standalone HTML + structured JSON."""
+    dir_a = Path(run_a).resolve()
+    dir_b = Path(run_b).resolve()
+    man_a = _load_run_manifest(dir_a)
+    man_b = _load_run_manifest(dir_b)
+
+    hash_a, hash_b = man_a.get("input_hash"), man_b.get("input_hash")
+    same_input_hash = bool(hash_a and hash_b and hash_a == hash_b)
+    cfg_diffs = diff_configs(man_a.get("config") or {}, man_b.get("config") or {})
+
+    df_a, df_b = _load_classification_results(dir_a), _load_classification_results(dir_b)
+    lb_a, lb_b = read_leaderboard_csv(dir_a / "leaderboard.csv"), read_leaderboard_csv(dir_b / "leaderboard.csv")
+    metric_rows = compare_classification_metrics(df_a, df_b)
+    leaderboard_rows = compare_leaderboard_metrics(lb_a, lb_b)
+
+    best_a = _best_f1(df_a) if _best_f1(df_a) is not None else _best_f1(lb_a)
+    best_b = _best_f1(df_b) if _best_f1(df_b) is not None else _best_f1(lb_b)
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rep = ReportEngine(title="Experiment Run Comparison", output_dir=out_dir)
+    _add_overview_section(rep, dir_a, dir_b, man_a, man_b, best_a, best_b, same_input_hash, cfg_diffs)
+    _add_leaderboard_section(rep, leaderboard_rows)
+    _add_classification_section(rep, dir_a, dir_b, metric_rows)
+    _add_config_and_plugins_section(rep, dir_a, dir_b, man_a, man_b, cfg_diffs)
+
     html_path, _ = rep.render()
     stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    uid = uuid.uuid4().hex[:6]
-    json_path = out_dir / f"comparison_{stamp}_{uid}.json"
+    json_path = out_dir / f"comparison_{stamp}_{uuid.uuid4().hex[:6]}.json"
     json_path.write_text(
         json.dumps(
             {
@@ -374,6 +474,7 @@ def compare_runs(
                 "best_f1_b": best_b,
                 "config_diffs": cfg_diffs,
                 "metric_rows": metric_rows,
+                "leaderboard_rows": leaderboard_rows,
             },
             indent=2,
             ensure_ascii=False,
@@ -381,7 +482,6 @@ def compare_runs(
         + "\n",
         encoding="utf-8",
     )
-
     return RunComparisonResult(
         run_a_dir=dir_a,
         run_b_dir=dir_b,
@@ -390,4 +490,5 @@ def compare_runs(
         same_input_hash=same_input_hash,
         config_diffs=cfg_diffs,
         metric_rows=metric_rows,
+        leaderboard_rows=leaderboard_rows,
     )

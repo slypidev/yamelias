@@ -3,14 +3,13 @@
 import classification/predict.py -> yamelias.preprocessing.registry
 import classification/predict.py -> yamelias.preprocessing.transforms
 
-long classification/pipeline.py run_classification = 174
+long classification/pipeline.py run_classification = 168
 long colab/runner.py generate_colab_notebook = 218
 long core/splitting.py split_train_test_temporal = 206
 long classification/ensemble.py run_ensemble_tournament = 192
 long rag/pipeline.py run_rag_pipeline = 184
 long llm/benchmark.py run_prompt_benchmark = 186
 long topic/pipeline.py run_topic_modeling = 159
-long report/comparator.py compare_runs = 173
 long topic/pipeline.py _run_nmf_topic_modeling = 153
 long llm/benchmark.py run_standalone_prompt_benchmark = 149
 long core/splitting.py split_train_test_leak_free = 131

@@ -346,10 +346,15 @@ class ClassificationPlan:
 
 
 def plan_classification(
-    df: pd.DataFrame, config: ClassificationConfig, runtime: RuntimeConfig, *, memory: Any = None
+    df: pd.DataFrame,
+    config: ClassificationConfig,
+    runtime: RuntimeConfig,
+    *,
+    memory: Any = None,
+    precomputed_split: SplitBundle | None = None,
 ) -> ClassificationPlan:
     """Split the data and prepare every model, or explain why they do not fit together. Trains nothing."""
-    split = split_corpus(df, config, runtime.random_state)
+    split = precomputed_split if precomputed_split is not None else split_corpus(df, config, runtime.random_state)
     hw = detect_hardware(runtime.device, probe_gpu=(runtime.device != "cpu"))
     specs = build_search_pipelines(
         models=config.models,
@@ -494,25 +499,26 @@ def _build_searcher(
     )
 
 
+def _make_pipeline_cache(runtime: RuntimeConfig) -> tuple[tempfile.TemporaryDirectory[str] | None, Any]:
+    if not runtime.cache_pipelines:
+        return None, None
+    cache_tmp_dir = tempfile.TemporaryDirectory(prefix="yamelias_pipe_cache_", ignore_cleanup_errors=True)
+    return cache_tmp_dir, joblib.Memory(location=cache_tmp_dir.name, verbose=0)
+
+
 def run_classification(
     df: pd.DataFrame,
     config: ClassificationConfig,
     runtime: RuntimeConfig,
     *,
     output_dir: str | Path,
+    precomputed_split: SplitBundle | None = None,
 ) -> ClassificationRunResult:
     """Run leak-free classification search, persist models + SHA-256 + results.csv."""
-    cache_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
-    pipe_memory: Any = None
-    if runtime.cache_pipelines:
-        cache_tmp_dir = tempfile.TemporaryDirectory(
-            prefix="yamelias_pipe_cache_",
-            ignore_cleanup_errors=True,
-        )
-        pipe_memory = joblib.Memory(location=cache_tmp_dir.name, verbose=0)
+    cache_tmp_dir, pipe_memory = _make_pipeline_cache(runtime)
 
     try:
-        plan = plan_classification(df, config, runtime, memory=pipe_memory)
+        plan = plan_classification(df, config, runtime, memory=pipe_memory, precomputed_split=precomputed_split)
         split, cv_splitter = plan.split, plan.cv_splitter
         fit_kwargs = {} if plan.groups is None else {"groups": plan.groups}
 

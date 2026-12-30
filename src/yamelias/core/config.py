@@ -97,6 +97,7 @@ class RuntimeConfig(BaseModel):
     device: Literal["auto", "cpu", "cuda"] = "auto"
     benchmark: bool = False
     cache_pipelines: bool = True
+    shared_split: bool = False
 
 
 class PluginsConfig(BaseModel):

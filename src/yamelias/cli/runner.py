@@ -20,10 +20,18 @@ from yamelias.core.config import (
     check_llm_data_file,
     load_and_validate_config,
 )
+from yamelias.core.errors import ConfigError
 from yamelias.core.io import read_input_file
+from yamelias.core.leaderboard import (
+    classification_leaderboard_rows,
+    llm_leaderboard_rows,
+    rag_leaderboard_rows,
+    write_leaderboard_csv,
+)
 from yamelias.core.manifest import sha256_dataframe, sha256_file, write_manifest
 from yamelias.core.plugins import PluginRegistry
 from yamelias.core.registry import BUILTIN_STEPS
+from yamelias.core.splitting import SplitBundle, save_split_artifact, split_corpus
 from yamelias.core.storage import StorageAdapter
 
 StageName = Literal["preprocessing", "topic_modeling", "classification", "llm", "rag", "wordclouds"]
@@ -57,13 +65,21 @@ def _execute_classification_stage(
     cfg: PipelineConfig,
     runtime: RuntimeConfig,
     run_dir: Path,
+    *,
+    precomputed_split: SplitBundle | None = None,
 ) -> dict[str, Any]:
     from yamelias.classification.pipeline import prediction_metadata, run_classification
     from yamelias.report.classification import render_classification_report
 
     cls_dir = run_dir / "classification"
     cls_dir.mkdir(parents=True, exist_ok=True)
-    cls_result = run_classification(corpus_df.copy(), cfg.classification, runtime, output_dir=cls_dir)
+    cls_result = run_classification(
+        corpus_df.copy(),
+        cfg.classification,
+        runtime,
+        output_dir=cls_dir,
+        precomputed_split=precomputed_split,
+    )
     models = cls_result.saved_models()
     ens_res = cls_result.ensemble_result
     speed_columns = ("fit_seconds", "predict_seconds", "predict_docs_per_sec", "predict_ms_per_doc", "model_size_mb")
@@ -72,12 +88,20 @@ def _execute_classification_stage(
         named_rows += [(str(row["ensemble_id"]), row) for _, row in ens_res.results_df.iterrows()]
     model_speeds = [{"pipeline": name, **{c: row.get(c, "—") for c in speed_columns}} for name, row in named_rows]
     report = render_classification_report(cls_result, cfg.classification, runtime.random_state, cls_dir)
+    leaderboard_rows = classification_leaderboard_rows(
+        cls_result.results_df,
+        ens_res.results_df if ens_res is not None else None,
+        job_id="classification",
+        device=runtime.device,
+        shared_split=precomputed_split is not None,
+    )
     return {
         "report": str(report),
         "artifacts": {name: info["sha256"] for name, info in models.items()},
         "prediction_metadata": prediction_metadata(cls_result, corpus_df, cfg.classification),
         "model_paths": {name.partition(":")[2]: info["path"] for name, info in models.items()},
         "model_speeds": model_speeds,
+        "leaderboard_rows": leaderboard_rows,
     }
 
 
@@ -89,12 +113,14 @@ def _execute_llm_stage(
     *,
     backend_fn: Any = None,
     benchmark_generate_fn: Any = None,
+    precomputed_split: SplitBundle | None = None,
 ) -> dict[str, Any]:
     from yamelias.llm.pipeline import run_llm_finetuning
     from yamelias.report.llm import render_llm_report
 
     llm_dir = run_dir / "llm"
     llm_dir.mkdir(parents=True, exist_ok=True)
+    use_shared = precomputed_split is not None and cfg.llm.task == "classification" and cfg.llm.data is None
     llm_result = run_llm_finetuning(
         corpus_df.copy(),
         cfg.llm,
@@ -102,6 +128,7 @@ def _execute_llm_stage(
         output_dir=llm_dir,
         backend_fn=backend_fn,
         benchmark_generate_fn=benchmark_generate_fn,
+        precomputed_split=precomputed_split if use_shared else None,
     )
     return {
         "report": str(render_llm_report(llm_result, cfg.llm, llm_dir)),
@@ -110,6 +137,7 @@ def _execute_llm_stage(
         "metrics": llm_result.metrics,
         "hardware_stats": llm_result.hardware_stats,
         "prompt_benchmark": llm_result.prompt_benchmark.summary_metrics if llm_result.prompt_benchmark else None,
+        "leaderboard_rows": llm_leaderboard_rows(llm_result.metrics, job_id="llm", shared_split=use_shared),
     }
 
 
@@ -144,6 +172,7 @@ def _execute_rag_stage(
         "index_dir": str(rag_result.index_dir) if rag_result.index_dir else None,
         "metrics": rag_result.metrics,
         "hardware_stats": rag_result.hardware_stats,
+        "leaderboard_rows": rag_leaderboard_rows(rag_result.metrics, job_id="rag"),
     }
 
 
@@ -266,6 +295,7 @@ def _record_stage_output(
     summary: dict[str, Any],
     artifacts_map: dict[str, str],
     model_metadata: dict[str, Any],
+    leaderboard_rows: list[dict[str, Any]],
     tracker: RunBenchmarkTracker | None,
 ) -> None:
     if "report" in out:
@@ -273,6 +303,7 @@ def _record_stage_output(
     if "reports" in out:
         summary["reports"].extend(out["reports"])
     artifacts_map.update(out.get("artifacts", {}))
+    leaderboard_rows.extend(out.get("leaderboard_rows", []))
     if stage == "wordclouds":
         summary["wordclouds"] = out["images"]
     elif stage == "classification":
@@ -292,6 +323,52 @@ def _record_stage_output(
         summary["rag_metrics"] = out["metrics"]
 
 
+def _prepare_shared_split(
+    active: set[str],
+    corpus_df: pd.DataFrame | None,
+    cfg: PipelineConfig,
+    run_dir: Path,
+    input_hash: str | None,
+    summary: dict[str, Any],
+    artifacts_map: dict[str, str],
+) -> SplitBundle | None:
+    """Compute and persist one shared train/test split when ``runtime.shared_split`` is enabled."""
+    if not cfg.runtime.shared_split or corpus_df is None:
+        return None
+    cls_active = "classification" in active
+    llm_cls_active = "llm" in active and cfg.llm.task == "classification" and cfg.llm.data is None
+    if not (cls_active or llm_cls_active):
+        return None
+    if cls_active and llm_cls_active:
+        cls_cols = (cfg.classification.title_column, cfg.classification.content_column, cfg.classification.label_column)
+        llm_cols = (cfg.llm.title_column, cfg.llm.content_column, cfg.llm.label_column)
+        if cls_cols != llm_cols:
+            raise ConfigError(
+                code="YAM-CFG-013",
+                origin="runtime.shared_split",
+                cause="classification and llm stages use different text or label columns under runtime.shared_split=true.",
+                hint="Match title_column, content_column, and label_column across classification and llm, or disable runtime.shared_split.",
+            )
+    source_cfg = cfg.classification if cls_active else cfg.llm
+    split = split_corpus(corpus_df, source_cfg, cfg.runtime.random_state)
+    split_path = save_split_artifact(
+        split,
+        run_dir / "shared_split.json",
+        input_hash=input_hash,
+        strategy=source_cfg.split.strategy,
+        balance_scope=source_cfg.balance_scope,
+        random_state=cfg.runtime.random_state,
+        text_columns={
+            "title_column": source_cfg.title_column,
+            "content_column": source_cfg.content_column,
+            "label_column": source_cfg.label_column,
+        },
+    )
+    artifacts_map["shared_split"] = sha256_file(split_path)
+    summary["shared_split"] = str(split_path)
+    return split
+
+
 def _execute_corpus_stages(
     active: set[str],
     corpus_df: pd.DataFrame,
@@ -302,7 +379,9 @@ def _execute_corpus_stages(
     summary: dict[str, Any],
     artifacts_map: dict[str, str],
     model_metadata: dict[str, Any],
+    leaderboard_rows: list[dict[str, Any]],
     *,
+    shared_split: SplitBundle | None,
     use_spacy_topic: bool,
     llm_backend_fn: Any,
     llm_benchmark_generate_fn: Any,
@@ -314,9 +393,17 @@ def _execute_corpus_stages(
     handlers: dict[str, Callable[[RuntimeConfig], dict[str, Any]]] = {
         "wordclouds": lambda _rt: _execute_wordclouds_stage(corpus_df, cfg, run_dir),
         "topic_modeling": lambda rt: _execute_topic_stage(corpus_df, cfg, rt, run_dir, use_spacy_topic=use_spacy_topic),
-        "classification": lambda rt: _execute_classification_stage(corpus_df, cfg, rt, run_dir),
+        "classification": lambda rt: _execute_classification_stage(
+            corpus_df, cfg, rt, run_dir, precomputed_split=shared_split
+        ),
         "llm": lambda rt: _execute_llm_stage(
-            llm_df, cfg, rt, run_dir, backend_fn=llm_backend_fn, benchmark_generate_fn=llm_benchmark_generate_fn
+            llm_df,
+            cfg,
+            rt,
+            run_dir,
+            backend_fn=llm_backend_fn,
+            benchmark_generate_fn=llm_benchmark_generate_fn,
+            precomputed_split=shared_split,
         ),
         "rag": lambda rt: _execute_rag_stage(
             corpus_df, cfg, rt, run_dir, embed_fn=rag_embed_fn, rerank_fn=rag_rerank_fn, generate_fn=rag_generate_fn
@@ -324,7 +411,7 @@ def _execute_corpus_stages(
     }
     if "wordclouds" in active:
         out = _run_tracked("wordclouds", corpus_df, cfg, tracker, lambda: handlers["wordclouds"](cfg.runtime))
-        _record_stage_output("wordclouds", out, summary, artifacts_map, model_metadata, tracker)
+        _record_stage_output("wordclouds", out, summary, artifacts_map, model_metadata, leaderboard_rows, tracker)
 
     parallel = {"topic_modeling", "classification"} <= active and cfg.runtime.parallel_stages and cfg.runtime.n_jobs >= 2
     if parallel:
@@ -335,7 +422,9 @@ def _execute_corpus_stages(
                 for name in ("topic_modeling", "classification")
             }
             for name in ("topic_modeling", "classification"):
-                _record_stage_output(name, futs[name].result(), summary, artifacts_map, model_metadata, tracker)
+                _record_stage_output(
+                    name, futs[name].result(), summary, artifacts_map, model_metadata, leaderboard_rows, tracker
+                )
         remaining = ("llm", "rag")
     else:
         remaining = ("topic_modeling", "classification", "llm", "rag")
@@ -344,7 +433,42 @@ def _execute_corpus_stages(
         if name in active:
             data = llm_df if name == "llm" else corpus_df
             out = _run_tracked(name, data, cfg, tracker, lambda n=name: handlers[n](cfg.runtime))
-            _record_stage_output(name, out, summary, artifacts_map, model_metadata, tracker)
+            _record_stage_output(name, out, summary, artifacts_map, model_metadata, leaderboard_rows, tracker)
+
+
+def _finalize_run_outputs(
+    cfg: PipelineConfig,
+    run_dir: Path,
+    input_hash: str | None,
+    summary: dict[str, Any],
+    artifacts_map: dict[str, str],
+    model_metadata: dict[str, Any],
+    leaderboard_rows: list[dict[str, Any]],
+    tracker: RunBenchmarkTracker | None,
+    registry: PluginRegistry,
+) -> None:
+    if leaderboard_rows:
+        lb_path = write_leaderboard_csv(leaderboard_rows, run_dir / "leaderboard.csv")
+        artifacts_map["leaderboard"] = sha256_file(lb_path)
+        summary["leaderboard"] = str(lb_path)
+    if tracker is not None:
+        from yamelias.report.benchmark import render_benchmark_report
+
+        bench_json = tracker.write_json(run_dir / "benchmark.json")
+        bench_html, _ = render_benchmark_report(tracker, run_dir / "benchmark")
+        artifacts_map["benchmark:summary"] = sha256_file(bench_json)
+        summary["benchmark"] = str(bench_json)
+        summary["reports"].append(str(bench_html))
+    model_metadata |= _collect_cleaning_metadata(cfg)
+    manifest_path = write_manifest(
+        run_dir,
+        config=cfg,
+        input_hash=input_hash,
+        artifacts=artifacts_map,
+        plugins=registry.active_versions(),
+        model_metadata=model_metadata or None,
+    )
+    summary["manifest"] = str(manifest_path)
 
 
 def run_pipeline(
@@ -382,6 +506,7 @@ def run_pipeline(
     }
     artifacts_map: dict[str, str] = {}
     model_metadata: dict[str, Any] = {}
+    leaderboard_rows: list[dict[str, Any]] = []
     benchmark_enabled = cfg.runtime.benchmark if benchmark is None else bool(benchmark)
     tracker = (
         RunBenchmarkTracker(run_id=run_id, requested_device=cfg.runtime.device, n_jobs=cfg.runtime.n_jobs)
@@ -407,6 +532,7 @@ def run_pipeline(
         summary["corpus_rows"] = len(corpus_df)
 
     input_hash = sha256_dataframe(corpus_df) if corpus_df is not None else model_metadata.get("llm_data_sha256")
+    shared_split = _prepare_shared_split(active, corpus_df, cfg, run_dir, input_hash, summary, artifacts_map)
     if active - {"preprocessing"}:
         _execute_corpus_stages(
             active,
@@ -418,6 +544,8 @@ def run_pipeline(
             summary,
             artifacts_map,
             model_metadata,
+            leaderboard_rows,
+            shared_split=shared_split,
             use_spacy_topic=use_spacy_topic,
             llm_backend_fn=llm_backend_fn,
             llm_benchmark_generate_fn=llm_benchmark_generate_fn,
@@ -426,23 +554,7 @@ def run_pipeline(
             rag_generate_fn=rag_generate_fn,
         )
 
-    if tracker is not None:
-        from yamelias.report.benchmark import render_benchmark_report
-
-        bench_json = tracker.write_json(run_dir / "benchmark.json")
-        bench_html, _ = render_benchmark_report(tracker, run_dir / "benchmark")
-        artifacts_map["benchmark:summary"] = sha256_file(bench_json)
-        summary["benchmark"] = str(bench_json)
-        summary["reports"].append(str(bench_html))
-
-    model_metadata |= _collect_cleaning_metadata(cfg)
-    manifest_path = write_manifest(
-        run_dir,
-        config=cfg,
-        input_hash=input_hash,
-        artifacts=artifacts_map,
-        plugins=registry.active_versions(),
-        model_metadata=model_metadata or None,
+    _finalize_run_outputs(
+        cfg, run_dir, input_hash, summary, artifacts_map, model_metadata, leaderboard_rows, tracker, registry
     )
-    summary["manifest"] = str(manifest_path)
     return summary

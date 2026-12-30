@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
@@ -541,4 +543,165 @@ def split_corpus(df: pd.DataFrame, config: ClassificationConfig | LLMConfig, ran
         balance_strategy=config.balance_strategy,
         min_class_samples=config.min_class_samples,
         max_elements=config.elements,
+    )
+
+
+def save_split_artifact(
+    split: SplitBundle,
+    path: str | Path,
+    *,
+    input_hash: str | None = None,
+    strategy: str = "stratified",
+    balance_scope: str = "train_only",
+    random_state: int = 42,
+    text_columns: dict[str, str | None] | None = None,
+) -> Path:
+    """Persist train/test row indices and label metadata so stages can share an identical split."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {
+        "schema_version": "1.0",
+        "strategy": strategy,
+        "balance_scope": balance_scope,
+        "random_state": int(random_state),
+        "input_hash": input_hash,
+        "text_columns": text_columns or {},
+        "label_classes": [str(c) for c in split.label_encoder.classes_.tolist()],
+        "train_count": int(len(split.train_indices)),
+        "test_count": int(len(split.test_indices)),
+        "train_indices": [int(i) for i in split.train_indices.tolist()],
+        "test_indices": [int(i) for i in split.test_indices.tolist()],
+        "dropped_classes": {str(k): int(v) for k, v in split.dropped_classes.items()},
+    }
+    out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return out_path
+
+
+def load_split_artifact(path: str | Path) -> dict[str, Any]:
+    """Read and validate a saved ``shared_split.json`` artifact."""
+    artifact_path = Path(path)
+    if not artifact_path.is_file():
+        raise DataError(
+            code="YAM-DAT-007",
+            origin=str(artifact_path),
+            cause=f"Shared split artifact not found: {artifact_path}",
+        )
+    try:
+        data = json.loads(artifact_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise DataError(
+            code="YAM-DAT-007",
+            origin=str(artifact_path),
+            cause=f"Could not parse shared split artifact: {exc}",
+        ) from exc
+    if not isinstance(data, dict) or "train_indices" not in data or "test_indices" not in data:
+        raise DataError(
+            code="YAM-DAT-007",
+            origin=str(artifact_path),
+            cause="Shared split artifact is missing 'train_indices' or 'test_indices'.",
+        )
+    return data
+
+
+def _validate_artifact_indices(artifact: dict[str, Any], row_count: int) -> tuple[np.ndarray, np.ndarray]:
+    if artifact.get("strategy", "stratified") != "stratified" or artifact.get("balance_scope", "train_only") != "train_only":
+        raise DataError(
+            code="YAM-DAT-007",
+            origin="shared_split",
+            cause="Reloading a split by row indices is only supported for strategy='stratified' with balance_scope='train_only'.",
+        )
+    raw_train, raw_test = artifact.get("train_indices"), artifact.get("test_indices")
+    if not isinstance(raw_train, list) or not isinstance(raw_test, list):
+        raise DataError(code="YAM-DAT-007", origin="shared_split", cause="Shared split indices must be lists.")
+    train_idx = [int(i) for i in raw_train]
+    test_idx = [int(i) for i in raw_test]
+    if not train_idx or not test_idx:
+        raise DataError(code="YAM-DAT-007", origin="shared_split", cause="Shared split train/test indices cannot be empty.")
+    if len(set(train_idx)) != len(train_idx) or len(set(test_idx)) != len(test_idx):
+        raise DataError(code="YAM-DAT-007", origin="shared_split", cause="Shared split contains duplicate row indices.")
+    if set(train_idx) & set(test_idx):
+        raise DataError(code="YAM-DAT-004", origin="shared_split", cause="Shared split train_indices and test_indices overlap.")
+    if min(train_idx + test_idx) < 0 or max(train_idx + test_idx) >= row_count:
+        raise DataError(
+            code="YAM-DAT-007",
+            origin="shared_split",
+            cause=f"Shared split index out of bounds for corpus with {row_count} row(s).",
+        )
+    return np.asarray(train_idx, dtype=int), np.asarray(test_idx, dtype=int)
+
+
+def build_split_from_artifact(
+    df: pd.DataFrame,
+    artifact: dict[str, Any],
+    *,
+    title_column: str | None,
+    content_column: str,
+    label_column: str,
+    min_class_samples: int = 1,
+    expected_input_hash: str | None = None,
+) -> SplitBundle:
+    """Reconstruct a leak-checked ``SplitBundle`` from a saved shared split artifact."""
+    art_hash = artifact.get("input_hash")
+    if expected_input_hash and art_hash and art_hash != expected_input_hash:
+        raise DataError(
+            code="YAM-DAT-007",
+            origin="shared_split",
+            cause=f"Shared split input_hash '{art_hash}' does not match corpus hash '{expected_input_hash}'.",
+            hint="Regenerate the shared split on the current corpus before reusing it.",
+        )
+    if label_column not in df.columns:
+        raise DataError(code="YAM-DAT-003", origin=label_column, cause=f"Label column '{label_column}' not found.")
+
+    work, dropped_classes = drop_rare_classes(
+        df.copy().reset_index(drop=True),
+        label_column=label_column,
+        min_class_samples=min_class_samples,
+    )
+    idx_train, idx_test = _validate_artifact_indices(artifact, len(work))
+    texts = compose_text_series(work, title_column=title_column, content_column=content_column)
+    x_train = texts.iloc[idx_train].reset_index(drop=True)
+    x_test = texts.iloc[idx_test].reset_index(drop=True)
+
+    train_hashes = {normalized_text_hash("", t) for t in x_train.tolist()}
+    test_hashes = {normalized_text_hash("", t) for t in x_test.tolist()}
+    overlap = train_hashes & test_hashes
+    if overlap:
+        raise DataError(
+            code="YAM-DAT-004",
+            origin="shared_split",
+            cause=f"Train/test leakage detected in shared split: {len(overlap)} shared normalized text hash(es).",
+        )
+
+    from sklearn.preprocessing import LabelEncoder
+
+    encoder = LabelEncoder()
+    saved_classes = artifact.get("label_classes")
+    if saved_classes:
+        encoder.classes_ = np.asarray([str(c) for c in saved_classes])
+    else:
+        encoder.fit(work[label_column].astype(str))
+    try:
+        y_train = encoder.transform(work[label_column].iloc[idx_train].astype(str))
+        y_test = encoder.transform(work[label_column].iloc[idx_test].astype(str))
+    except ValueError as exc:
+        raise DataError(
+            code="YAM-DAT-007",
+            origin="shared_split",
+            cause=f"Corpus labels do not match shared split classes: {exc}",
+        ) from exc
+    train_groups = (
+        work["source_dataset"].iloc[idx_train].astype(str).to_numpy()
+        if "source_dataset" in work.columns
+        else None
+    )
+    return SplitBundle(
+        x_train=x_train,
+        x_test=x_test,
+        y_train=y_train,
+        y_test=y_test,
+        label_encoder=encoder,
+        train_indices=idx_train,
+        test_indices=idx_test,
+        train_groups=train_groups,
+        dropped_classes=dropped_classes,
     )

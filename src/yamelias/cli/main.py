@@ -139,6 +139,7 @@ def compare_runs_cmd(run_a: str, run_b: str, output_dir: str, as_json: bool) -> 
                     "json": str(res.json_path),
                     "same_input_hash": res.same_input_hash,
                     "config_diffs": len(res.config_diffs),
+                    "leaderboard_rows": len(res.leaderboard_rows),
                 }
             )
         )
