@@ -117,8 +117,8 @@ def compare_runs_cmd(run_a: str, run_b: str, output_dir: str) -> None:
 @click.option("--manifest", "manifest_path", default=None, type=click.Path(exists=False), help="Path to trusted run manifest.json for SHA-256 integrity verification.")
 @click.option("--text", "texts", multiple=True, help="One or more texts to classify inline.")
 @click.option("--input", "input_path", default=None, type=click.Path(exists=False), help="Input CSV/JSON/Parquet/Excel file.")
-@click.option("--text-column", default="content", show_default=True)
-@click.option("--title-column", default=None)
+@click.option("--text-column", default=None, help="Column of --input with the text. By default, the one used in training.")
+@click.option("--title-column", default=None, help='Column of --input with the title. By default, the one used in training; "" for none.')
 @click.option("--output", "output_path", default=None, type=click.Path(exists=False), help="Optional output file path.")
 @click.option("--no-clean", is_flag=True, help="Skip applying the training run's text cleaning config.")
 def predict_cmd(
@@ -126,7 +126,7 @@ def predict_cmd(
     manifest_path: str | None,
     texts: tuple[str, ...],
     input_path: str | None,
-    text_column: str,
+    text_column: str | None,
     title_column: str | None,
     output_path: str | None,
     no_clean: bool,

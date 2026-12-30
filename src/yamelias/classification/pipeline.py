@@ -116,6 +116,12 @@ class ClassificationRunResult:
         return models
 
 
+def prediction_metadata(result: ClassificationRunResult, df: pd.DataFrame, title_column: str | None) -> dict[str, Any]:
+    """Return what ``yamelias predict`` must know about the training. A title without any text was not used."""
+    has_title = title_column in df.columns and df[title_column].fillna("").astype(str).str.strip().any()
+    return {"label_classes": result.label_classes, "title_column": title_column if has_title else None}
+
+
 VECTORIZER_MAP: dict[str, Any] = {
     "TfidfVectorizer": TfidfVectorizer,
     "CountVectorizer": CountVectorizer,

@@ -315,7 +315,7 @@ colab:
 | `yamelias-classify --input <file> --output-dir <dir> [--set option=value]` | Train and compare text classifiers without a pipeline ([details](#using-one-step-on-its-own)). |
 | `yamelias-llm --input <file> --output-dir <dir> [--set option=value]` | Fine-tune a language model without a pipeline ([details](#using-one-step-on-its-own)). |
 | `yamelias-rag --input <file> --output-dir <dir> [--set option=value]` | Build and test a searchable index without a pipeline ([details](#using-one-step-on-its-own)). |
-| `yamelias predict --model <m.joblib> (--text '...' \| --input <file>)` | SHA-256 verified inference with training cleaning & plugin parity (`--no-clean` to opt out). |
+| `yamelias predict --model <m.joblib> (--text '...' \| --input <file>)` | SHA-256 verified inference with the training's columns, cleaning & plugins (`--text-column`, `--title-column` and `--no-clean` to change it). |
 | `yamelias rag query --index <dir>/index --question '...'` | Retrieve context from a saved index and answer (`--mode dense\|lexical\|hybrid`, `--top-k`, `--json`). |
 | `yamelias llm benchmark --base-model <id> [--adapter <dir>] (--prompt '...' \| --prompts <file>)` | Benchmark a base model, optionally against its LoRA/QLoRA adapter. |
 | `yamelias benchmark [--output-dir <dir>]` | Quick hardware and NLP throughput probe of this machine. |

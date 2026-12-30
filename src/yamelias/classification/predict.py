@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,6 +29,8 @@ from yamelias.core.io import read_input_file
 from yamelias.core.plugins import PluginRegistry
 from yamelias.preprocessing.registry import list_builtin_transforms
 from yamelias.preprocessing.transforms import clean_text_pipeline
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _resolve_manifest_path(model_path: Path, manifest_path: str | Path | None) -> Path:
@@ -77,6 +80,34 @@ def _extract_cleaning_extras(manifest: dict[str, Any]) -> tuple[list[str], list[
     return extra_sw, req_plugins
 
 
+def _extract_text_columns(manifest: dict[str, Any]) -> tuple[str, str | None]:
+    """Return the text and title columns of the training. Old runs do not say if there were titles."""
+    trained = (manifest.get("config") or {}).get("classification") or {}
+    meta = manifest.get("model_metadata") or {}
+    title = meta["title_column"] if "title_column" in meta else trained.get("title_column")
+    return trained.get("content_column") or "content", title
+
+
+def _choose_title_column(asked: str | None, trained: str | None, available: list[str], *, origin: str) -> str | None:
+    """Use the column that was asked for, or else the one of the training. An empty name means no title."""
+    if asked and asked not in available:
+        raise DataError(
+            code="YAM-DAT-003",
+            origin=f"{origin}:{asked}",
+            cause=f"Title column '{asked}' not found in input file.",
+            hint=f"Available columns: {available}.",
+        )
+    if asked is None and trained and trained not in available:
+        _LOGGER.warning(
+            "The model learned from titles, but '%s' has no column '%s': predictions may be worse. "
+            "Choose the title with --title-column, or use --title-column \"\" if there is none.",
+            origin,
+            trained,
+        )
+        return None
+    return (trained if asked is None else asked) or None
+
+
 def _check_required_preprocessor_plugins(
     cleaning_cfg: DatasetCleaningConfig | None,
     required_plugins: list[str],
@@ -116,6 +147,8 @@ class VerifiedModelBundle:
     cleaning_config: DatasetCleaningConfig | None = None
     extra_stopwords: list[str] = field(default_factory=list)
     required_plugins: list[str] = field(default_factory=list)
+    text_column: str = "content"
+    title_column: str | None = None
 
 
 def load_verified_model_bundle(
@@ -182,12 +215,15 @@ def load_verified_model_bundle(
     label_classes = [str(c) for c in (meta.get("label_classes") or [])]
     cleaning_cfg = _extract_cleaning_config(manifest)
     extra_stopwords, required_plugins = _extract_cleaning_extras(manifest)
+    text_column, title_column = _extract_text_columns(manifest)
     return VerifiedModelBundle(
         model=model,
         label_classes=label_classes,
         cleaning_config=cleaning_cfg,
         extra_stopwords=extra_stopwords,
         required_plugins=required_plugins,
+        text_column=text_column,
+        title_column=title_column,
     )
 
 
@@ -320,24 +356,28 @@ def predict_file(
     input_path: str | Path,
     *,
     model_path: str | Path,
-    text_column: str = "content",
+    text_column: str | None = None,
     title_column: str | None = None,
     manifest_path: str | Path | None = None,
     output_path: str | Path | None = None,
     apply_cleaning: bool = True,
     plugin_registry: PluginRegistry | None = None,
 ) -> pd.DataFrame:
-    """Run verified inference on a CSV/Excel/JSON/Parquet dataset and optionally save predictions."""
+    """Run verified inference on a CSV/Excel/JSON/Parquet dataset and optionally save predictions.
+
+    Without ``text_column`` or ``title_column`` it reads the columns that the model was trained with.
+    """
     df = read_input_file(input_path)
+    bundle = load_verified_model_bundle(model_path, manifest_path=manifest_path)
+    text_column = text_column or bundle.text_column
     if text_column not in df.columns:
         raise DataError(
             code="YAM-DAT-003",
             origin=f"{input_path}:{text_column}",
             cause=f"Text column '{text_column}' not found in input file.",
-            hint=f"Available columns: {list(df.columns)}.",
+            hint=f"Choose it with --text-column. Available columns: {list(df.columns)}.",
         )
-
-    bundle = load_verified_model_bundle(model_path, manifest_path=manifest_path)
+    title_column = _choose_title_column(title_column, bundle.title_column, list(df.columns), origin=str(input_path))
     if apply_cleaning:
         _check_required_preprocessor_plugins(
             bundle.cleaning_config, bundle.required_plugins, plugin_registry
@@ -349,8 +389,7 @@ def predict_file(
             result[col] = pd.Series(dtype=object)
     else:
         raw_content = result[text_column].fillna("").astype(str).tolist()
-        has_title = bool(title_column and title_column in result.columns)
-        raw_title = result[title_column].fillna("").astype(str).tolist() if has_title else None
+        raw_title = result[title_column].fillna("").astype(str).tolist() if title_column else None
 
         if apply_cleaning and bundle.cleaning_config is not None:
             # Clean title and content separately (matching training preprocessing/pipeline.py).

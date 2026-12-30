@@ -49,7 +49,7 @@ def _execute_classification_stage(
     runtime: RuntimeConfig,
     run_dir: Path,
 ) -> dict[str, Any]:
-    from yamelias.classification.pipeline import run_classification
+    from yamelias.classification.pipeline import prediction_metadata, run_classification
     from yamelias.report.classification import render_classification_report
 
     cls_dir = run_dir / "classification"
@@ -71,7 +71,7 @@ def _execute_classification_stage(
     return {
         "report": str(report),
         "artifacts": {name: info["sha256"] for name, info in models.items()},
-        "label_classes": cls_result.label_classes,
+        "prediction_metadata": prediction_metadata(cls_result, corpus_df, cfg.classification.title_column),
         "model_paths": {name.partition(":")[2]: info["path"] for name, info in models.items()},
         "model_speeds": model_speeds,
     }
@@ -315,7 +315,7 @@ def run_pipeline(
         summary["reports"].extend([topic_out["report"], cls_out["report"]])
         artifacts_map.update(cls_out["artifacts"])
         summary["model_paths"].update(cls_out["model_paths"])
-        model_metadata["label_classes"] = cls_out["label_classes"]
+        model_metadata |= cls_out["prediction_metadata"]
         if tracker is not None:
             tracker.set_model_speeds(cls_out.get("model_speeds", []))
     else:
@@ -327,7 +327,7 @@ def run_pipeline(
             summary["reports"].append(cls_out["report"])
             artifacts_map.update(cls_out["artifacts"])
             summary["model_paths"].update(cls_out["model_paths"])
-            model_metadata["label_classes"] = cls_out["label_classes"]
+            model_metadata |= cls_out["prediction_metadata"]
             if tracker is not None:
                 tracker.set_model_speeds(cls_out.get("model_speeds", []))
 

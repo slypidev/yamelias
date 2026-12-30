@@ -570,6 +570,36 @@ class ClassifyCommand(ContractCase):
         for wrong in ("missing.yml", plain["settings"]):
             self.assertEqual(self.run_json("--cleaned-with", wrong, "--check", code=1)["error"]["origin"], wrong)
 
+    def test_files_are_classified_with_the_columns_of_the_training(self) -> None:
+        rows = pd.read_csv("data.csv").rename(columns={"content_text": "headline"}).assign(body="same words")
+        rows["body"] += rows.index.astype(str)
+        rows.to_csv("data.csv", index=False)
+        args = ("--set", "content_column=body", "--set", "title_column=headline")
+        model = self.run_json(*args, *self.ONE_MODEL, "--output-dir", "out")["files"]["model:CountVectorizer_nb"]
+        new = pd.DataFrame({"headline": ["alien moon rocket", "doctor nurse clinic"], "body": ["same", "same"]})
+        new.to_csv("new.csv", index=False)
+        predict = ("predict", "--model", model, "--output", "answers.csv", "--input")
+        self.invoke(cli, *predict, "new.csv")
+        self.assertEqual(pd.read_csv("answers.csv")["predicted_label"].tolist(), ["fake", "real"])
+        self.assertIn("headlin", self.invoke(cli, *predict, "new.csv", "--title-column", "headlin", code=1).stderr)
+        new.rename(columns={"headline": "h"}).to_csv("new.csv", index=False)
+        with self.assertLogs("yamelias", "WARNING") as logs:
+            self.invoke(cli, *predict, "new.csv")
+        self.assertIn("--title-column", logs.output[0])
+        self.invoke(cli, *predict, "new.csv", "--title-column", "h")
+        self.assertEqual(pd.read_csv("answers.csv")["predicted_label"].tolist(), ["fake", "real"])
+        with self.assertNoLogs("yamelias", "WARNING"):
+            self.invoke(cli, *predict, "new.csv", "--title-column", "")
+
+    def test_a_model_trained_without_titles_expects_none(self) -> None:
+        for title in ({}, {"title": None}):
+            pd.read_csv("data.csv").assign(**title).to_csv("data.csv", index=False)
+            model = self.run_json(*self.ONE_MODEL, "--output-dir", "out")["files"]["model:CountVectorizer_nb"]
+            pd.DataFrame({"content_text": ["alien moon"], "title": ["doctor nurse clinic hospital"]}).to_csv("new.csv")
+            with self.assertNoLogs("yamelias", "WARNING"):
+                self.invoke(cli, "predict", "--model", model, "--input", "new.csv", "--output", "answers.csv")
+            self.assertEqual(pd.read_csv("answers.csv")["predicted_label"].tolist(), ["fake"])
+
     def test_check_shows_the_split_and_the_models(self) -> None:
         result = self.run_json("--check")
         self.assertEqual([row["label"] for row in result["labels"]], ["fake", "real"])

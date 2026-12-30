@@ -121,20 +121,21 @@ def classify(
     cleaning: dict[str, Any],
     plugins: PluginsConfig,
 ) -> dict[str, Any]:
-    from yamelias.classification.pipeline import run_classification
+    from yamelias.classification.pipeline import prediction_metadata, run_classification
     from yamelias.core.io import read_input_file
     from yamelias.core.manifest import sha256_file, write_manifest
     from yamelias.report.classification import render_classification_report
 
     folder = require_output_dir(output_dir, STEP)
-    result = run_classification(read_input_file(input_file), settings, runtime, output_dir=folder)
+    data = read_input_file(input_file)
+    result = run_classification(data, settings, runtime, output_dir=folder)
     models = result.saved_models()
     manifest = write_manifest(  # yamelias predict needs it: it holds the labels and the SHA-256 of each model
         folder,
         config=PipelineConfig(classification=settings, runtime=runtime, plugins=plugins),
         input_hash=sha256_file(input_file),
         artifacts={name: info["sha256"] for name, info in models.items()},
-        model_metadata={"label_classes": result.label_classes, **cleaning},
+        model_metadata=prediction_metadata(result, data, settings.title_column) | cleaning,
     )
     scores = ["cv_best_score", "test_f1_macro", "test_accuracy"]
     rows = result.results_df
