@@ -3,25 +3,23 @@
 from __future__ import annotations
 
 import json
-import random
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import pandas as pd
 
 from yamelias.core.config import (
     RAGConfig,
-    RAGEvalQuery,
     RAGGeneratorConfig,
     RAGRerankerConfig,
     RAGRetrievalMode,
     RuntimeConfig,
 )
 from yamelias.core.manifest import sha256_file
-from yamelias.rag.chunker import RAGChunk, chunk_corpus
 from yamelias.rag.generator import GenerateFn, _HFLocalGeneratorCache, generate_answer
+from yamelias.rag.plan import EvalSource, plan_rag
 from yamelias.rag.store import (
     DeviceMode,
     EmbedFn,
@@ -30,8 +28,6 @@ from yamelias.rag.store import (
     RetrievedChunk,
     tokenize_for_retrieval,
 )
-
-EvalSource = Literal["configured_queries", "auto_self_retrieval", "none"]
 
 
 @dataclass
@@ -135,42 +131,6 @@ def _compute_groundedness(answer: str, retrieved: list[RetrievedChunk]) -> float
     return round(len(ans_toks & ctx_toks) / len(ans_toks), 4)
 
 
-def _build_auto_self_retrieval_queries(
-    chunks: list[RAGChunk],
-    *,
-    max_queries: int,
-    random_state: int,
-) -> list[RAGEvalQuery]:
-    """Deterministically build self-retrieval evaluation probes from sampled corpus docs."""
-    if max_queries <= 0 or not chunks:
-        return []
-
-    first_chunk_by_doc: dict[str, RAGChunk] = {}
-    for ch in chunks:
-        if ch.doc_id not in first_chunk_by_doc:
-            first_chunk_by_doc[ch.doc_id] = ch
-
-    doc_ids = list(first_chunk_by_doc.keys())
-    rng = random.Random(random_state)
-    if len(doc_ids) > max_queries:
-        chosen_ids = rng.sample(doc_ids, max_queries)
-    else:
-        chosen_ids = doc_ids
-
-    queries: list[RAGEvalQuery] = []
-    for doc_id in chosen_ids:
-        ch = first_chunk_by_doc[doc_id]
-        if ch.title and len(ch.title.split()) >= 3:
-            q_text = ch.title.strip()
-        else:
-            words = ch.text.split()
-            q_text = " ".join(words[: min(14, len(words))]).strip()
-        if not q_text:
-            continue
-        queries.append(RAGEvalQuery(question=q_text, expected_doc_ids=[doc_id]))
-    return queries
-
-
 def _mean_non_null(values: list[float | None]) -> float | None:
     clean = [float(v) for v in values if v is not None]
     if not clean:
@@ -192,7 +152,15 @@ def run_rag_pipeline(
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    chunks, chunk_stats = chunk_corpus(df, rag_cfg)
+    plan = plan_rag(
+        df,
+        rag_cfg,
+        runtime,
+        check_embedding=embed_fn is None,
+        check_reranker=rerank_fn is None,
+        check_generator=generate_fn is None,
+    )
+    chunks, chunk_stats = plan.chunks, plan.chunk_stats
     store, build_stats = LocalVectorStore.build(
         chunks,
         embed_cfg=rag_cfg.embedding,
@@ -212,25 +180,11 @@ def run_rag_pipeline(
                 "sha256": digest,
             }
 
-    eval_source: EvalSource = "none"
-    eval_queries: list[RAGEvalQuery] = []
-    if rag_cfg.evaluation.enabled:
-        if rag_cfg.evaluation.queries:
-            eval_queries = list(rag_cfg.evaluation.queries)
-            eval_source = "configured_queries"
-        elif rag_cfg.evaluation.auto_sample_queries > 0:
-            eval_queries = _build_auto_self_retrieval_queries(
-                chunks,
-                max_queries=rag_cfg.evaluation.auto_sample_queries,
-                random_state=runtime.random_state,
-            )
-            eval_source = "auto_self_retrieval" if eval_queries else "none"
-
     rows: list[dict[str, Any]] = []
     decode_rates: list[float] = []
 
     try:
-        for q_idx, q in enumerate(eval_queries, start=1):
+        for q_idx, q in enumerate(plan.queries, start=1):
             hits, retrieval_ms = store.search(
                 q.question,
                 mode=rag_cfg.retrieval.mode,
@@ -310,7 +264,7 @@ def run_rag_pipeline(
     mean_decode_tps = round(sum(decode_rates) / len(decode_rates), 2) if decode_rates else None
 
     metrics: dict[str, Any] = {
-        "eval_source": eval_source,
+        "eval_source": plan.eval_source,
         "evaluated_queries": int(len(rows)),
         "retrieval_mode": rag_cfg.retrieval.mode,
         "top_k": int(rag_cfg.retrieval.top_k),
@@ -368,7 +322,7 @@ def run_rag_pipeline(
         index_dir=index_dir,
         artifacts=artifacts,
         hardware_stats=hardware_stats,
-        eval_source=eval_source,
+        eval_source=plan.eval_source,
     )
 
 

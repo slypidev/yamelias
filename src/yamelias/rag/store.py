@@ -284,6 +284,11 @@ def _import_chromadb() -> Any:
     return chromadb
 
 
+INDEX_FILES = (
+    "chunks.parquet", "tfidf_vocab.json", "tfidf_matrix.npz", "index.faiss", "embeddings.npy", "index_meta.json",
+)  # fmt: skip
+
+
 class LocalVectorStore:
     """Persisted local RAG vector store supporting NumPy, FAISS, Chroma, BM25, RRF, and CrossEncoder."""
 
@@ -420,6 +425,8 @@ class LocalVectorStore:
         """Persist chunks, vector index, and metadata to ``index_dir`` without pickle."""
         out_dir = Path(index_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
+        for name in INDEX_FILES:  # an earlier index could be of another kind
+            (out_dir / name).unlink(missing_ok=True)
         hashes: dict[str, str] = {}
 
         chunks_path = out_dir / "chunks.parquet"
@@ -524,7 +531,7 @@ class LocalVectorStore:
                 code="YAM-DAT-008",
                 origin=str(meta_path),
                 cause=f"Corrupt or invalid RAG index metadata in '{meta_path}': {exc}",
-                hint="Rebuild the RAG index with 'yamelias run <config.yml> --only rag'.",
+                hint="Rebuild the index with 'yamelias-rag' or 'yamelias run <config.yml> --only rag'.",
             ) from None
 
         recorded_hashes = meta.get("files_sha256")
@@ -538,7 +545,7 @@ class LocalVectorStore:
                         code="YAM-DAT-008",
                         origin=str(target_file),
                         cause=f"Persisted RAG index file missing: '{fname}'.",
-                        hint="Rebuild the RAG index with 'yamelias run <config.yml> --only rag'.",
+                        hint="Rebuild the index with 'yamelias-rag' or 'yamelias run <config.yml> --only rag'.",
                     )
                 actual_digest = sha256_file(target_file)
                 if actual_digest != str(expected_digest):

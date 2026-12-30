@@ -9,30 +9,11 @@ import click
 from yamelias.cli.classify import classify_cli
 from yamelias.cli.llm import llm_cli
 from yamelias.cli.preprocess import preprocess_cli
-from yamelias.cli.runner import StageName, run_pipeline
+from yamelias.cli.rag import rag_cli
 from yamelias.cli.topic import topic_cli
 from yamelias.core.errors import YameliasError
 
 __all__ = ["classify_cli", "llm_cli", "preprocess_cli", "rag_cli", "report_cli", "topic_cli"]
-
-
-def _run_single_stage(config_path: str, stage: StageName) -> None:
-    try:
-        result = run_pipeline(config_path, only_stage=stage)
-    except YameliasError as exc:
-        click.echo(str(exc), err=True)
-        sys.exit(1)
-    click.echo(
-        f"[{stage}] Completed {result['run_id']} ({result['corpus_rows']} corpus rows). "
-        f"Manifest: {result['manifest']}"
-    )
-
-
-@click.command("yamelias-rag")
-@click.argument("config_path", type=click.Path(exists=False))
-def rag_cli(config_path: str) -> None:
-    """Run ONLY the RAG indexing & evaluation stage for CONFIG_PATH."""
-    _run_single_stage(config_path, "rag")
 
 
 @click.group("yamelias-report")

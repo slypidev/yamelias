@@ -35,7 +35,11 @@ from yamelias.core.benchmark import (
 )
 from yamelias.core.config import LLMConfig, RuntimeConfig
 from yamelias.core.errors import ConfigError, DataError, StepExecutionError
-from yamelias.core.hf import disable_hub_kernels_by_default
+from yamelias.core.hf import (
+    disable_hub_kernels_by_default,
+    explain_model_errors,
+    find_adapted_model,
+)
 from yamelias.core.manifest import sha256_file
 from yamelias.core.splitting import SplitBundle, split_corpus
 from yamelias.llm.benchmark import (
@@ -976,10 +980,9 @@ def _check_model(plan: LLMPlan, config: LLMConfig) -> None:
         )
     needs_peft = config.lora.enabled or config.mode != "encoder_classification"
     transformers = _require_llm_deps(config.mode, require_peft=needs_peft)["transformers"]
-    try:
-        adapter = transformers.utils.find_adapter_config_file(config.base_model, token=plan.hf_token)
-        if adapter:
-            original = json.loads(Path(adapter).read_text(encoding="utf-8")).get("base_model_name_or_path")
+    with explain_model_errors(config.base_model, "llm.base_model"):
+        original = find_adapted_model(transformers, config.base_model, plan.hf_token)
+        if original:
             raise ConfigError(
                 code="YAM-CFG-014",
                 origin="llm.base_model",
@@ -989,15 +992,6 @@ def _check_model(plan: LLMPlan, config: LLMConfig) -> None:
         model_config = transformers.AutoConfig.from_pretrained(config.base_model, token=plan.hf_token)
         if plan.train_pairs:
             tokenizer = transformers.AutoTokenizer.from_pretrained(config.base_model, token=plan.hf_token)
-    except (OSError, ValueError) as exc:
-        reason = (str(exc).strip() or type(exc).__name__).splitlines()[0]
-        raise ConfigError(
-            code="YAM-CFG-014",
-            origin="llm.base_model",
-            cause=f"Cannot open the model '{config.base_model}': {reason}",
-            hint="Use the ID of a Hugging Face model or a local folder. "
-            "Private and gated models also need hf_token_env.",
-        ) from exc
     encoder = config.mode == "encoder_classification"
     kind = "SEQUENCE_CLASSIFICATION" if encoder else "CAUSAL_LM"
     if type(model_config) not in getattr(transformers, f"MODEL_FOR_{kind}_MAPPING"):

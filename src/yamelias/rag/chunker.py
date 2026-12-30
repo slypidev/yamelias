@@ -155,11 +155,19 @@ def chunk_corpus(df: pd.DataFrame, cfg: RAGConfig) -> tuple[list[RAGChunk], dict
             hint=f"Available columns: {list(df.columns)}. Update rag.content_column in YAML.",
         )
 
+    if cfg.id_column and cfg.id_column not in df.columns:
+        raise DataError(
+            code="YAM-DAT-003",
+            origin="rag.id_column",
+            cause=f"Missing column '{cfg.id_column}', chosen in id_column.",
+            hint=f"Available columns: {list(df.columns)}. Leave id_column out to number the rows.",
+        )
+
     work = df.reset_index(drop=True)
     if cfg.max_documents is not None and len(work) > cfg.max_documents:
         work = work.iloc[: cfg.max_documents].reset_index(drop=True)
 
-    has_id = bool(cfg.id_column and cfg.id_column in work.columns)
+    has_id = bool(cfg.id_column)
     has_title = bool(cfg.title_column and cfg.title_column in work.columns)
     has_label = bool(cfg.label_column and cfg.label_column in work.columns)
 

@@ -22,6 +22,7 @@ from yamelias.cli.classify import classify_cli
 from yamelias.cli.llm import llm_cli
 from yamelias.cli.main import cli
 from yamelias.cli.preprocess import preprocess_cli
+from yamelias.cli.rag import rag_cli
 from yamelias.cli.step_command import _as_text, json_text, run_step
 from yamelias.cli.topic import topic_cli
 from yamelias.core.nlp import get_spacy_nlp
@@ -56,6 +57,12 @@ STEP_COMMANDS = {
     "llm": (
         llm_cli,
         ["--input", "data.csv", "--set", "content_column=content_text", "--set", "runtime.device=cpu"],
+        "content_column",
+        ["--input", "data.csv"],
+    ),
+    "rag": (
+        rag_cli,
+        ["--input", "data.csv", "--set", "content_column=content_text"],
         "content_column",
         ["--input", "data.csv"],
     ),
@@ -169,8 +176,9 @@ class StepCommandContract(ContractCase):
 
     def test_settings_of_another_step_are_never_replaced(self) -> None:
         Path("out").mkdir()
-        for content in ("rag: {}\n", "storage: {}\nclassification: {}\npreprocessing: {}\ntopic_modeling: {}\n"):
-            for _, command, args, _ in self.each_step():
+        pipeline = "storage: {}\nclassification: {}\npreprocessing: {}\ntopic_modeling: {}\n"
+        for step, command, args, _ in self.each_step():
+            for content in ("rag: {}\n" if step != "rag" else "llm: {}\n", pipeline):
                 Path("out", "settings.yml").write_text(content, encoding="utf-8")
                 for extra in ((), ("--check",)):
                     error = self.json(command, *args, "--output-dir", "out", *extra, code=1)["error"]
@@ -783,6 +791,132 @@ class LLMCommand(ContractCase):
         offered = {item["option"] for item in self.json(llm_cli, "--describe")["options"]}
         self.assertLessEqual({"lora.r", "prompt_benchmark.prompts[].prompt", "runtime.device"}, offered)
         self.assertFalse({"enabled", "runtime.n_jobs", "runtime.cache_pipelines", "qlora.load_in_4bit"} & offered)
+
+
+class RAGCommand(ContractCase):
+    def setUp(self) -> None:
+        super().setUp()
+        towns = ("Madrid", "Lisbon", "Paris", "Rome", "Oslo", "Dublin")
+        rows = [{"key": f"k{i}", "content": f"The mayor of {town} opened a museum."} for i, town in enumerate(towns)]
+        pd.DataFrame([*rows, {"key": "k9", "content": None}]).to_csv("towns.csv", index=False)
+
+    def run_json(self, *args: str, code: int = 0) -> dict:
+        return self.json(rag_cli, "--input", "towns.csv", *args, code=code)
+
+    def ask(self, question: str, expected: str) -> tuple[str, ...]:
+        query = json.dumps([{"question": question, "expected_doc_ids": [expected]}])
+        return ("--set", "id_column=key", "--set", f"evaluation.queries={query}")
+
+    def test_same_result_as_the_yaml_and_the_index_can_be_asked(self) -> None:
+        from yamelias.cli.main import cli as main_cli
+        from yamelias.cli.runner import run_pipeline
+
+        result = self.run_json(*self.ask("Who opened a museum in Lisbon?", "k1"), "--output-dir", "out")
+        self.assertEqual((result["documents"], result["without_text"], result["questions"]), (6, 1, 1))
+        self.assertEqual(result["scores"]["mean_hit_at_1"], 1.0)
+        pipeline = yaml.safe_load(Path(result["files"]["settings"]).read_text("utf-8"))
+        pd.read_csv("towns.csv").to_parquet("corpus.parquet")
+        pipeline["storage"] = {"backend": "parquet", "path": "corpus.parquet"}
+        Path("p.yml").write_text(yaml.safe_dump(pipeline), encoding="utf-8")
+        run = run_pipeline("p.yml", only_stage="rag")
+        self.assertEqual({name: run["rag_metrics"][name] for name in result["scores"]}, result["scores"])
+        answer = self.json(main_cli, "rag", "query", "--index", "out/index", "--question", "Lisbon museum")
+        self.assertEqual(answer["retrieved_chunks"][0]["doc_id"], "k1")
+
+    def test_check_shows_the_work_ahead(self) -> None:
+        result = self.run_json(*self.ask("Lisbon?", "k77"), "--check")
+        self.assertEqual((result["documents"], result["pieces"], result["questions"]), (6, 6, 1))
+        self.assertEqual(result["expected_but_not_found"], ["k77"])
+        self.assertEqual(self.run_json("--check")["questions_from"], "auto_self_retrieval")
+
+    def test_check_and_run_find_the_same_problems(self) -> None:
+        api = ("generator.backend=openai_compatible", "generator.api_base_url=https://api.example.org/v1")
+        for options, code, expected in (
+            (("id_column=nope",), "YAM-DAT-003", "nope"),
+            (("content_column=nope",), "YAM-DAT-003", "nope"),
+            ((*api, "generator.api_key_env=NOT_SET_ANYWHERE"), "YAM-CFG-002", "NOT_SET_ANYWHERE"),
+            (("generator.backend=hf_local", "generator.hf_token_env=NOT_SET_ANYWHERE"), "YAM-CFG-002", "NOT_SET"),
+            (("vector_store.backend=faiss",), "YAM-CFG-001", "dense embeddings"),
+        ):
+            for extra in (("--check",), ("--output-dir", "out")):
+                with self.subTest(options=options, extra=extra):
+                    args = [part for option in options for part in ("--set", option)]
+                    error = self.run_json(*args, *extra, code=1)["error"]
+                    self.assertEqual(error["code"], code, error)
+                    self.assertIn(expected, error["cause"])
+        self.assertFalse(Path("out/index").exists())
+
+    def test_what_is_not_used_is_not_checked(self) -> None:
+        unused = ("generator.backend=hf_local", "generator.hf_token_env=NOT_SET_ANYWHERE", "evaluation.enabled=false")
+        result = self.run_json(*[part for option in unused for part in ("--set", option)], "--check")
+        self.assertEqual(result["questions"], 0)
+
+    def test_a_missing_library_is_found_before_any_work(self) -> None:
+        dense = ("--set", "embedding.backend=sentence_transformers")
+        for options, package in (
+            (dense, "sentence-transformers"),
+            (("--set", "retrieval.reranker.enabled=true"), "sentence-transformers"),
+            (("--set", "generator.backend=hf_local"), "torch"),
+        ):
+            with self.subTest(package=package), mock.patch("yamelias.rag.plan.find_spec", return_value=None):
+                error = self.run_json(*options, "--check", code=1)["error"]
+                self.assertEqual(error["code"], "YAM-RUN-013")
+                self.assertIn(package, error["cause"])
+
+    @unittest.skipUnless(find_spec("sentence_transformers") and find_spec("peft"), "Needs yamelias[llm,rag]")
+    def test_the_models_must_exist_and_fit_the_work(self) -> None:
+        """With the real library and local settings files, so nothing is downloaded."""
+        from transformers import DistilBertConfig, OPTConfig
+
+        OPTConfig().save_pretrained("opt")
+        DistilBertConfig().save_pretrained("distilbert")
+        Path("adapter").mkdir()
+        Path("adapter/adapter_config.json").write_text('{"base_model_name_or_path": "opt", "peft_type": "LORA"}')
+        Path("empty").mkdir()
+        embed, rerank, write = (
+            ("embedding.backend=sentence_transformers", "embedding.model_name"),
+            ("retrieval.reranker.enabled=true", "retrieval.reranker.model_name"),
+            ("generator.backend=hf_local", "generator.model_name"),
+        )
+        for (switch, option), model, problem in (
+            (embed, "distilbert", None),
+            (rerank, "distilbert", None),
+            (write, "opt", None),
+            (write, "adapter", None),  # a model trained by yamelias-llm can answer
+            (embed, "empty", "Cannot open"),
+            (rerank, "empty", "Cannot open"),
+            (write, "empty", "Cannot open"),
+            (write, "distilbert", "cannot write answers"),
+        ):
+            with self.subTest(option=option, model=model), mock.patch.dict(os.environ, HF_HUB_OFFLINE="1"):
+                args = ("--set", switch, "--set", f"{option}={model}", "--check")
+                result = self.run_json(*args, code=int(bool(problem)))
+                if problem:
+                    self.assertEqual(result["error"]["origin"], f"rag.{option}")
+                    self.assertIn(problem, result["error"]["cause"])
+
+    def test_an_earlier_index_leaves_nothing_behind(self) -> None:
+        self.run_json("--output-dir", "out")
+        Path("out/index/embeddings.npy").touch()  # of another kind of index
+        self.run_json("--output-dir", "out")
+        self.assertFalse(Path("out/index/embeddings.npy").exists())
+
+    def test_nothing_that_is_needed_is_overwritten(self) -> None:
+        for file in ("manifest.json", "rag_meta.json", "index/chunks.parquet"):
+            folder = Path(file.replace("/", "_"))
+            Path(folder, file).parent.mkdir(parents=True)
+            Path(folder, file).touch()
+            with self.subTest(file=file):
+                error = self.run_json("--output-dir", str(folder), "--check", code=1)["error"]
+                self.assertIn("not made by this command", error["cause"])
+        self.run_json("--output-dir", "out")
+        error = self.json(rag_cli, "--input", "out/index/chunks.parquet", "--output-dir", "out", code=1)["error"]
+        self.assertEqual(error["origin"], "--output-dir")
+
+    def test_options_without_effect_are_not_offered(self) -> None:
+        offered = {item["option"] for item in self.json(rag_cli, "--describe")["options"]}
+        self.assertLessEqual({"chunking.chunk_size", "evaluation.queries[].question", "runtime.device"}, offered)
+        self.assertFalse({"enabled", "runtime.n_jobs"} & offered)
 
 
 if __name__ == "__main__":
