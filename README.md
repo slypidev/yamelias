@@ -18,7 +18,7 @@
 </p>
 
 1. **Prepare:** datasets are cleaned, labelled and deduplicated once into a shared corpus.
-2. **Experiment:** each stage enabled in `pipeline.yml` reads that corpus. `yamelias run pipeline.yml --only <stage>` runs any of them except wordclouds on its own.
+2. **Experiment:** each stage enabled in `pipeline.yml` reads that corpus. `yamelias run pipeline.yml --only <stage>` runs any of them except wordclouds on its own. Each of those steps also has [its own command](#using-one-step-on-its-own), which needs no pipeline.
 3. **Reuse:** every run gets its own folder with its reports, models and a `manifest.json`, ready for later commands.
 
 ---
@@ -46,12 +46,11 @@ yamelias validate pipeline.yml --check-files
 # 3. Execute all enabled stages (writes manifest.json, models, and HTML/JSON reports)
 yamelias run pipeline.yml
 
-# 4. Run a single stage independently
-yamelias run pipeline.yml --only preprocessing
-yamelias run pipeline.yml --only topic_modeling
+# 4. Run one stage of the pipeline (preprocessing, topic_modeling, classification, llm or rag)
 yamelias run pipeline.yml --only classification
-yamelias-llm pipeline.yml
-yamelias-rag pipeline.yml
+
+# Or use one step without any pipeline: see "Using one step on its own"
+yamelias-classify --input posts.csv --set content_column=text --check
 
 # 5. Integrity-verified inference on unseen texts or CSV/JSON/Parquet files
 yamelias predict \
@@ -314,9 +313,10 @@ colab:
 | `yamelias-preprocess --input <file> --output-dir <dir> [--set option=value]` | Clean and label files without a pipeline ([details](#using-one-step-on-its-own)). |
 | `yamelias-topic --input <file> --output-dir <dir> [--set option=value]` | Find the topics of each label without a pipeline ([details](#using-one-step-on-its-own)). |
 | `yamelias-classify --input <file> --output-dir <dir> [--set option=value]` | Train and compare text classifiers without a pipeline ([details](#using-one-step-on-its-own)). |
-| `yamelias-llm` / `yamelias-rag` | Run one step of a pipeline: `yamelias-llm <config.yml>`. |
+| `yamelias-llm --input <file> --output-dir <dir> [--set option=value]` | Fine-tune a language model without a pipeline ([details](#using-one-step-on-its-own)). |
+| `yamelias-rag --input <file> --output-dir <dir> [--set option=value]` | Build and test a searchable index without a pipeline ([details](#using-one-step-on-its-own)). |
 | `yamelias predict --model <m.joblib> (--text '...' \| --input <file>)` | SHA-256 verified inference with training cleaning & plugin parity (`--no-clean` to opt out). |
-| `yamelias rag query --index <run>/rag/index --question '...'` | Retrieve context from a saved index and answer (`--mode dense\|lexical\|hybrid`, `--top-k`, `--json`). |
+| `yamelias rag query --index <dir>/index --question '...'` | Retrieve context from a saved index and answer (`--mode dense\|lexical\|hybrid`, `--top-k`, `--json`). |
 | `yamelias llm benchmark --base-model <id> [--adapter <dir>] (--prompt '...' \| --prompts <file>)` | Benchmark a base model, optionally against its LoRA/QLoRA adapter. |
 | `yamelias benchmark [--output-dir <dir>]` | Quick hardware and NLP throughput probe of this machine. |
 | `yamelias plugins list` | Inspect installed `yamelias.plugins` entry points safely without importing code. |
@@ -328,7 +328,7 @@ colab:
 
 ### Using one step on its own
 
-Preprocessing, topic modeling and classification work without a pipeline YAML. The other steps will follow.
+Preprocessing, topic modeling, classification, LLM fine-tuning and RAG work without a pipeline YAML. Word clouds are only made in a pipeline.
 
 These commands share these flags: `--set option=value`, `--step-config settings.yml`, `--describe` (every option, with its type and default), `--check` (find problems, write no results) and `--json` (one JSON document on standard output, also for errors). The exit code is 0 when it worked and 1 when it failed. Each run saves `settings.yml` with the exact options used, which can be reused or pasted into a pipeline. Use one output folder for each step.
 
@@ -366,6 +366,27 @@ yamelias predict --model models/TfidfVectorizer_lr.joblib --text "A new text"
 
 It writes the trained models, `results.csv`, an HTML report, and the `manifest.json` that `yamelias predict` needs. Without `models` or `vectorizers` of your own it tries Logistic Regression and Naive Bayes on TF-IDF. With `--cleaned-with`, `yamelias predict` cleans new texts the same way as the training texts; without it, clean them yourself first. That file is not part of the saved settings.
 
+**Fine-tune a language model** (needs `.[llm]`)
+
+```bash
+yamelias-llm --input out/corpus.parquet --output-dir tuned --check
+yamelias-llm --input out/corpus.parquet --output-dir tuned
+yamelias-llm --input qa.csv --output-dir tuned-qa --set task=instruction_sft \
+  --set mode=causal_lora --set base_model=Qwen/Qwen2.5-0.5B-Instruct \
+  --set content_column=question --set target_column=answer
+```
+
+It learns to classify texts, or to answer with `task=instruction_sft`. It writes the trained model in `adapter/`, `llm_metrics.csv` and an HTML report. The first run downloads the base model. Without a GPU, use a small model and few rows. An adapter cannot be trained further: start from its base model.
+
+**Build an index and ask it**
+
+```bash
+yamelias-rag --input out/corpus.parquet --output-dir search --set retrieval.mode=hybrid
+yamelias rag query --index search/index --mode hybrid --question "What did doctors say about the vaccine?"
+```
+
+It writes the `index/` folder, the answers to the test questions in `rag_eval_results.csv` and an HTML report. Add your own questions with `evaluation.queries`; otherwise it tests itself with titles from the file. The default search compares words and needs no extra library. To search by meaning, install `.[rag]` and add `--set embedding.backend=sentence_transformers`. `yamelias rag query` answers with sentences from the texts, whatever `generator` the test used.
+
 ---
 
 ## Extending with Plugins
@@ -399,13 +420,13 @@ Enable it explicitly in YAML (`plugins.enabled: [strip_accents]`) and reference 
 - **No plaintext secrets**: literal `password` values in YAML fail pre-flight (`YAM-CFG-003`), and `manifest.json` / Colab bundles always use `redact_config`.
 - **Single-read SHA-256 model integrity**: `yamelias predict` reads `.joblib` bytes once, checks SHA-256 against the trusted `manifest.json` before unpickling from memory (eliminating TOCTOU drift). *Never load a `.joblib` + `manifest.json` pair from an untrusted third party.*
 - **Strict plugin allowlist**: `yamelias plugins list` and `PluginRegistry` never call `EntryPoint.load()` unless the plugin is explicitly allow-listed in `plugins.enabled`.
-- **XSS-safe standalone reports**: Jinja2 `select_autoescape()` is enabled across all HTML templates, merged iframes run under `sandbox="allow-scripts"` (without `allow-same-origin`), and standalone reports work completely offline (note: optional pyLDAvis interactive iframes embed pyLDAvis's standard CDN script bundle).
+- **XSS-safe standalone reports**: Jinja2 `select_autoescape()` is enabled across all HTML templates, merged iframes run under `sandbox="allow-scripts"` (without `allow-same-origin`), and reports open without a server. Their text, numbers and tables work offline; the interactive charts (Plotly and pyLDAvis) load their scripts from the internet.
 
 ---
 
 ## Running Tests
 
-All local unit and integration tests run lightweight (`n_jobs=1`, `<6s`, no MySQL or GPU required):
+The unit and integration tests take about half a minute and need no MySQL or GPU:
 
 ```bash
 python -m unittest discover -s tests -v
