@@ -160,10 +160,12 @@ def render_wordclouds_report(artifacts: list[WordcloudArtifact], output_dir: str
     """Write one HTML report with every cloud."""
     report = ReportEngine(title="Wordclouds Report", output_dir=output_dir)
     for artifact in artifacts:
-        report.add_label(artifact.label, hide_label_badge=False)
-        report.add_section(artifact.label, "Wordcloud")
+        # A label may be called like the whole corpus, or like another label of a different type.
+        title = f"{artifact.label} ({artifact.name})" if artifact.label in report.labels else artifact.label
+        report.add_label(title, hide_label_badge=False)
+        report.add_section(title, "Wordcloud")
         widget = build_wordcloud_html_widget(artifact)
-        report.add_html(artifact.label, "Wordcloud", widget, use_iframe=False, trusted=True)
+        report.add_html(title, "Wordcloud", widget, use_iframe=False, trusted=True)
     return report.render()[0]
 
 

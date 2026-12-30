@@ -117,12 +117,12 @@ def prepare_dataset(df: pd.DataFrame, entry: DatasetEntryConfig) -> pd.DataFrame
     if prep.dropna:
         work = work.dropna(subset=required_cols).copy()
 
-    # 5. Case-insensitive label mapping with strict unmapped validation (fixes P6). Without dropna, missing stays missing.
+    # 5. Case-insensitive label mapping with strict unmapped validation (fixes P6). Without dropna, missing stays missing, or matches 'nan'.
     for col, raw_map in prep.mapping_data.items():
         if col not in work.columns:
             continue
         norm_map = {str(k).strip().lower(): v for k, v in raw_map.items()}
-        normalized_series = work[col].astype(str).str.strip().str.lower()
+        normalized_series = work[col].astype(str).where(work[col].notna(), "nan").str.strip().str.lower()
         unmapped_mask = ~normalized_series.isin(norm_map) & (prep.dropna | work[col].notna())
         if unmapped_mask.any():
             unmapped_vals = sorted(work.loc[unmapped_mask, col].astype(str).unique().tolist())

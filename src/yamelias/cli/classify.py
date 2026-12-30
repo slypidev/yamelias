@@ -135,7 +135,7 @@ def classify(
         config=PipelineConfig(classification=settings, runtime=runtime, plugins=plugins),
         input_hash=sha256_file(input_file),
         artifacts={name: info["sha256"] for name, info in models.items()},
-        model_metadata=prediction_metadata(result, data, settings.title_column) | cleaning,
+        model_metadata=prediction_metadata(result, data, settings) | cleaning,
     )
     scores = ["cv_best_score", "test_f1_macro", "test_accuracy"]
     rows = result.results_df

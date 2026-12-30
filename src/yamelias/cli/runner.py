@@ -71,7 +71,7 @@ def _execute_classification_stage(
     return {
         "report": str(report),
         "artifacts": {name: info["sha256"] for name, info in models.items()},
-        "prediction_metadata": prediction_metadata(cls_result, corpus_df, cfg.classification.title_column),
+        "prediction_metadata": prediction_metadata(cls_result, corpus_df, cfg.classification),
         "model_paths": {name.partition(":")[2]: info["path"] for name, info in models.items()},
         "model_speeds": model_speeds,
     }

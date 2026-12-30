@@ -333,9 +333,14 @@ class PreprocessCommand(ContractCase):
             self.assertEqual(list(result["labels"].values()), [5, 5])
             self.assertEqual(pd.read_parquet(result["files"]["corpus"])["label"].isna().sum(), 2)
             self.assertIn("(no label)", Path(result["files"]["report"]).read_text("utf-8"))
-        named = ("--set", "prepare.mapping_data={label: {real: real, fake: fake, nan: unknown}}")
-        result = self.json(preprocess_cli, "--input", "data.csv", *self.QUICK, "--set", "prepare.dropna=false", *named, "--output-dir", "out")
-        self.assertEqual(result["labels"], {"fake": 5, "real": 5, "unknown": 2})
+        rows.to_json("data.json", orient="records")
+        rows.to_parquet("data.parquet")
+        for file in ("data.csv", "data.json", "data.parquet"):
+            for extra, expected in ((", none: no stance", {}), (", nan: unknown", {"unknown": 2})):
+                mapping = ("--set", "prepare.mapping_data={label: {real: real, fake: fake" + extra + "}}")
+                args = (*self.QUICK, "--set", "prepare.dropna=false", *mapping, "--output-dir", "out")
+                result = self.json(preprocess_cli, "--input", file, *args)
+                self.assertEqual(result["labels"], {"fake": 5, "real": 5, **expected}, file)
 
     def test_a_report_is_written_when_asked(self) -> None:
         result = self.run_json(
@@ -580,6 +585,8 @@ class ClassifyCommand(ContractCase):
                 self.assertIn(expected, warning)
             for fix in ("min_class_samples=5", "balance_strategy=cap_per_class"):
                 self.assertNotIn("Balancing", str(self.run_json("--set", fix, *extra).get("warnings")))
+        failed = self.run_json("--set", "cv.parameters.n_splits=5", "--check", code=1)
+        self.assertIn("'satire'", failed["warnings"][0])
         text = self.invoke(classify_cli, "--input", "data.csv", *self.BASE, "--check")
         self.assertIn("'satire'", text.stderr)
         self.assertNotIn("'satire'", text.stdout)
@@ -628,10 +635,13 @@ class ClassifyCommand(ContractCase):
         self.assertEqual(pd.read_csv("answers.csv")["predicted_label"].tolist(), ["fake", "real"])
         with self.assertNoLogs("yamelias", "WARNING"):
             self.invoke(cli, *predict, "new.csv", "--title-column", "")
+        self.invoke(cli, *predict, "new.csv", "--text-column", "", code=1)
 
     def test_a_model_trained_without_titles_expects_none(self) -> None:
-        for title in ({}, {"title": None}):
-            pd.read_csv("data.csv").assign(**title).to_csv("data.csv", index=False)
+        rows = pd.read_csv("data.csv")
+        only_unused = rows["label"].map({"satire": "a title"})  # this label is too small to learn from
+        for title in ({}, {"title": None}, {"title": only_unused}):
+            rows.assign(**title).to_csv("data.csv", index=False)
             model = self.run_json(*self.ONE_MODEL, "--output-dir", "out")["files"]["model:CountVectorizer_nb"]
             pd.DataFrame({"content_text": ["alien moon"], "title": ["doctor nurse clinic hospital"]}).to_csv("new.csv")
             with self.assertNoLogs("yamelias", "WARNING"):
@@ -1132,7 +1142,16 @@ class WordcloudsCommand(ContractCase):
         for extra in (("--check",), ("--output-dir", "out")):
             self.assertEqual(self.run_json(*extra, code=1)["error"]["code"], "YAM-DAT-010")
 
-    def test_the_images_of_a_pipeline_are_never_overwritten(self) -> None:
+    def test_a_label_named_like_the_whole_corpus_keeps_its_section(self) -> None:
+        pd.read_csv("data.csv").replace({"label": {"fake": "All Corpus"}}).to_csv("data.csv", index=False)
+        report = Path(self.run_json("--output-dir", "out")["files"]["report"]).read_text("utf-8")
+        self.assertEqual(report.count("data:image/png"), 3)
+
+    def test_the_results_of_a_pipeline_are_never_mixed(self) -> None:
+        Path("run").mkdir()
+        Path("run", "manifest.json").write_text("{}", encoding="utf-8")
+        for extra in ((), ("--check",)):
+            self.assertEqual(self.run_json("--output-dir", "run", *extra, code=1)["error"]["origin"], "--output-dir")
         Path("out").mkdir()
         Path("out", "wordcloud_corpus.png").write_bytes(b"mine")
         for extra in ((), ("--check",)):

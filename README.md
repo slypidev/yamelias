@@ -159,7 +159,7 @@ preprocessing:
         date_column: published_at    # Optional timestamp column for temporal splits
         stopwords: []
       prepare:
-        dropna: true                 # false keeps rows without a label, title or text cell (the label stays empty)
+        dropna: true                 # false keeps rows without a label or title (the label stays empty)
         drop_duplicates: true
         drop_cols: []
         unmapped_label_policy: error # error (fail loudly) | drop
@@ -309,7 +309,7 @@ colab:
 | Command | Purpose |
 | :--- | :--- |
 | `yamelias validate <config.yml> [--check-files]` | Validate YAML schema, env vars, sklearn combos, and input paths before execution. |
-| `yamelias run <config.yml> [--only <stage>] [--benchmark]` | Run all enabled stages or one isolated stage (`preprocessing`, `topic_modeling`, `classification`, `llm`, `rag`). `--benchmark` adds hardware and throughput results. |
+| `yamelias run <config.yml> [--only <stage>] [--benchmark]` | Run all enabled stages or one isolated stage (`preprocessing`, `topic_modeling`, `classification`, `llm`, `rag`, `wordclouds`). `--benchmark` adds hardware and throughput results. |
 | `yamelias-preprocess --input <file> --output-dir <dir> [--set option=value]` | Clean and label files without a pipeline ([details](#using-one-step-on-its-own)). |
 | `yamelias-topic --input <file> --output-dir <dir> [--set option=value]` | Find the topics of each label without a pipeline ([details](#using-one-step-on-its-own)). |
 | `yamelias-classify --input <file> --output-dir <dir> [--set option=value]` | Train and compare text classifiers without a pipeline ([details](#using-one-step-on-its-own)). |

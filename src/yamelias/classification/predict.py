@@ -369,7 +369,7 @@ def predict_file(
     """
     df = read_input_file(input_path)
     bundle = load_verified_model_bundle(model_path, manifest_path=manifest_path)
-    text_column = text_column or bundle.text_column
+    text_column = bundle.text_column if text_column is None else text_column
     if text_column not in df.columns:
         raise DataError(
             code="YAM-DAT-003",

@@ -116,10 +116,16 @@ class ClassificationRunResult:
         return models
 
 
-def prediction_metadata(result: ClassificationRunResult, df: pd.DataFrame, title_column: str | None) -> dict[str, Any]:
-    """Return what ``yamelias predict`` must know about the training. A title without any text was not used."""
-    has_title = title_column in df.columns and df[title_column].fillna("").astype(str).str.strip().any()
-    return {"label_classes": result.label_classes, "title_column": title_column if has_title else None}
+def prediction_metadata(result: ClassificationRunResult, df: pd.DataFrame, config: ClassificationConfig) -> dict[str, Any]:
+    """Return what ``yamelias predict`` must know about the training. Titles without any text were not used."""
+    title = config.title_column
+    if title in df.columns:
+        used = df[config.label_column].astype(str).isin(result.label_classes)
+        if not df.loc[used, title].fillna("").astype(str).str.strip().any():
+            title = None
+    else:
+        title = None
+    return {"label_classes": result.label_classes, "title_column": title}
 
 
 VECTORIZER_MAP: dict[str, Any] = {

@@ -52,7 +52,7 @@ def wordclouds_cli(
         settings, runtime = SETTINGS.build(step_config, options)
         file = require_input(input_file)
         if output_dir:
-            protect_run(check_output_dir(output_dir, STEP), ("wordcloud_*.png",))
+            protect_run(check_output_dir(output_dir, STEP), ("manifest.json", "wordcloud_*.png"))
         if check:
             return check_input(file, settings, runtime)
         return draw(file, settings, runtime, output_dir)

@@ -82,14 +82,14 @@ def run_step(step: str, as_json: bool, work: Callable[[], dict[str, Any]]) -> No
         with redirect_stdout(sys.stderr):  # standard output is only for the result
             result = work()
     except YameliasError as exc:
-        _fail(step, as_json, exc)
+        _fail(step, as_json, exc, warnings.seen)
     except ModuleNotFoundError as exc:
         hint = 'Install the libraries of the steps: pip install -e ".[all]" -c requirements.txt'
-        _fail(step, as_json, StepExecutionError(code="YAM-RUN-000", stage=step, cause=str(exc), hint=hint))
+        _fail(step, as_json, StepExecutionError(code="YAM-RUN-000", stage=step, cause=str(exc), hint=hint), warnings.seen)
     except Exception as exc:
         traceback.print_exc()
         cause = f"{type(exc).__name__}: {exc}"
-        _fail(step, as_json, StepExecutionError(code="YAM-RUN-000", stage=step, cause=cause))
+        _fail(step, as_json, StepExecutionError(code="YAM-RUN-000", stage=step, cause=cause), warnings.seen)
     else:
         seconds = round(time.perf_counter() - started, 2)
         result = {"step": step, "status": "ok", "seconds": seconds, **result}
@@ -103,9 +103,10 @@ def run_step(step: str, as_json: bool, work: Callable[[], dict[str, Any]]) -> No
         logger.removeHandler(warnings)
 
 
-def _fail(step: str, as_json: bool, error: YameliasError) -> NoReturn:
+def _fail(step: str, as_json: bool, error: YameliasError, warnings: Iterable[str] = ()) -> NoReturn:
     if as_json:
-        click.echo(json.dumps({"step": step, "status": "error", "error": error.to_dict()}))
+        result = {"step": step, "status": "error", "error": error.to_dict()}
+        click.echo(json.dumps(result | ({"warnings": list(warnings)} if warnings else {})))
     else:
         click.echo(str(error), err=True)
     sys.exit(1)
