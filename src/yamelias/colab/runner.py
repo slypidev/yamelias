@@ -18,6 +18,7 @@ from yamelias.core.config import (
 )
 from yamelias.core.errors import StepExecutionError
 from yamelias.core.manifest import sha256_file
+from yamelias.core.registry import BUILTIN_STEPS
 from yamelias.core.storage import StorageAdapter
 
 StageName = Literal["preprocessing", "topic_modeling", "classification", "llm", "rag"]
@@ -53,12 +54,10 @@ def _md_cell(lines: list[str]) -> dict[str, Any]:
 
 
 _STAGE_REQUIRED_EXTRAS: dict[StageName, list[str]] = {
-    "preprocessing": ["preprocessing"],
-    "topic_modeling": ["topic"],
-    "classification": ["classification"],
-    "llm": ["llm"],
-    "rag": ["rag"],
-}
+    name: list(spec.extras)
+    for name, spec in BUILTIN_STEPS.items()
+    if spec.supports_colab
+}  # type: ignore[misc]
 
 
 def generate_colab_notebook(

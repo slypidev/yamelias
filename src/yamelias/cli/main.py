@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 import sys
+from contextlib import redirect_stdout
 
 import click
 
+from yamelias.cli.step_command import json_text
 from yamelias.core.config import load_and_validate_config
 from yamelias.core.errors import YameliasError
+from yamelias.core.registry import BUILTIN_STEPS, list_steps
+
+
+def _emit_error(exc: YameliasError, as_json: bool) -> None:
+    if as_json:
+        click.echo(json_text({"status": "error", "error": exc.to_dict()}))
+    else:
+        click.echo(str(exc), err=True)
+    sys.exit(1)
 
 
 @click.group()
@@ -18,26 +29,27 @@ def cli() -> None:
 @cli.command("validate")
 @click.argument("config_path", type=click.Path(exists=False))
 @click.option("--check-files", is_flag=True, help="Verify that configured dataset files exist.")
-def validate_cmd(config_path: str, check_files: bool) -> None:
+@click.option("--json", "as_json", is_flag=True, help="Output structured JSON.")
+def validate_cmd(config_path: str, check_files: bool, as_json: bool) -> None:
     """Validate a pipeline YAML before executing any stage."""
     try:
         cfg = load_and_validate_config(config_path, check_files=check_files)
     except YameliasError as exc:
-        click.echo(str(exc), err=True)
-        sys.exit(1)
+        _emit_error(exc, as_json)
 
-    enabled = [
-        name
-        for name, flag in (
-            ("preprocessing", cfg.preprocessing.enabled),
-            ("topic_modeling", cfg.topic_modeling.enabled),
-            ("classification", cfg.classification.enabled),
-            ("llm", cfg.llm.enabled),
-            ("rag", cfg.rag.enabled),
-            ("wordclouds", cfg.wordclouds.enabled),
+    enabled = [spec.name for spec in list_steps() if getattr(cfg, spec.config_section).enabled]
+    if as_json:
+        click.echo(
+            json_text(
+                {
+                    "status": "ok",
+                    "storage": {"backend": cfg.storage.backend, "write_mode": cfg.storage.write_mode},
+                    "n_jobs": cfg.runtime.n_jobs,
+                    "enabled": enabled,
+                }
+            )
         )
-        if flag
-    ]
+        return
     click.echo(
         f"Valid config ({cfg.storage.backend} / write_mode={cfg.storage.write_mode}, "
         f"n_jobs={cfg.runtime.n_jobs}, enabled={enabled or ['none']})."
@@ -49,7 +61,7 @@ def validate_cmd(config_path: str, check_files: bool) -> None:
 @click.option(
     "--only",
     "only_stage",
-    type=click.Choice(["preprocessing", "topic_modeling", "classification", "llm", "rag", "wordclouds"]),
+    type=click.Choice([spec.name for spec in list_steps()]),
     default=None,
     help="Run only a single pipeline stage.",
 )
@@ -59,20 +71,31 @@ def validate_cmd(config_path: str, check_files: bool) -> None:
     default=False,
     help="Emit hardware & throughput benchmark.json and HTML report for this run.",
 )
-def run_cmd(config_path: str, only_stage: str | None, benchmark: bool) -> None:
+@click.option("--json", "as_json", is_flag=True, help="Print run summary as JSON (messages go to stderr).")
+def run_cmd(config_path: str, only_stage: str | None, benchmark: bool, as_json: bool) -> None:
     """Validate and execute all enabled pipeline stages (or one stage with --only)."""
     from yamelias.cli.runner import run_pipeline
 
     try:
-        result = run_pipeline(
-            config_path,
-            only_stage=only_stage,  # type: ignore[arg-type]
-            benchmark=True if benchmark else None,
-        )
+        if as_json:
+            with redirect_stdout(sys.stderr):
+                result = run_pipeline(
+                    config_path,
+                    only_stage=only_stage,  # type: ignore[arg-type]
+                    benchmark=True if benchmark else None,
+                )
+        else:
+            result = run_pipeline(
+                config_path,
+                only_stage=only_stage,  # type: ignore[arg-type]
+                benchmark=True if benchmark else None,
+            )
     except YameliasError as exc:
-        click.echo(str(exc), err=True)
-        sys.exit(1)
+        _emit_error(exc, as_json)
 
+    if as_json:
+        click.echo(json_text({"status": "ok", **result}))
+        return
     click.echo(
         f"Completed {result['run_id']} ({result['corpus_rows']} corpus rows). "
         f"Manifest: {result['manifest']}"
@@ -98,15 +121,28 @@ def merge_reports_cmd(report_paths: tuple[str, ...], output_dir: str) -> None:
 @click.argument("run_a", type=click.Path(exists=False))
 @click.argument("run_b", type=click.Path(exists=False))
 @click.option("--output-dir", default="merged_reports", show_default=True)
-def compare_runs_cmd(run_a: str, run_b: str, output_dir: str) -> None:
+@click.option("--json", "as_json", is_flag=True, help="Output structured JSON.")
+def compare_runs_cmd(run_a: str, run_b: str, output_dir: str, as_json: bool) -> None:
     """Compare two experiment runs side by side (metrics, config diff, hashes)."""
     from yamelias.report.comparator import compare_runs
 
     try:
         res = compare_runs(run_a, run_b, output_dir=output_dir)
     except YameliasError as exc:
-        click.echo(str(exc), err=True)
-        sys.exit(1)
+        _emit_error(exc, as_json)
+    if as_json:
+        click.echo(
+            json_text(
+                {
+                    "status": "ok",
+                    "html": str(res.html_path),
+                    "json": str(res.json_path),
+                    "same_input_hash": res.same_input_hash,
+                    "config_diffs": len(res.config_diffs),
+                }
+            )
+        )
+        return
     click.echo(
         f"Comparison written to {res.html_path} (JSON: {res.json_path}; "
         f"same_input_hash={res.same_input_hash}, config_diffs={len(res.config_diffs)})."
@@ -216,12 +252,13 @@ def colab_group() -> None:
 @click.argument("config_path", type=click.Path(exists=False))
 @click.option(
     "--stage",
-    type=click.Choice(["preprocessing", "topic_modeling", "classification", "llm", "rag"]),
+    type=click.Choice([name for name, spec in BUILTIN_STEPS.items() if spec.supports_colab]),
     required=True,
     help="Pipeline stage to pack for Colab execution.",
 )
 @click.option("--output-dir", default="colab_bundle", show_default=True)
-def colab_pack_cmd(config_path: str, stage: str, output_dir: str) -> None:
+@click.option("--json", "as_json", is_flag=True, help="Output structured JSON.")
+def colab_pack_cmd(config_path: str, stage: str, output_dir: str, as_json: bool) -> None:
     """Pack redacted config, data snapshot, and nbformat v4.5 notebook for private Colab / colab-mcp."""
     from yamelias.colab.runner import ColabStepRunner
 
@@ -229,8 +266,22 @@ def colab_pack_cmd(config_path: str, stage: str, output_dir: str) -> None:
         runner = ColabStepRunner()
         bundle = runner.pack_step_bundle(config_path, stage=stage, output_dir=output_dir)  # type: ignore[arg-type]
     except YameliasError as exc:
-        click.echo(str(exc), err=True)
-        sys.exit(1)
+        _emit_error(exc, as_json)
+    if as_json:
+        click.echo(
+            json_text(
+                {
+                    "status": "ok",
+                    "stage": bundle.stage,
+                    "bundle_dir": str(bundle.bundle_dir),
+                    "notebook": str(bundle.notebook_path),
+                    "config": str(bundle.config_path),
+                    "manifest": str(bundle.manifest_path),
+                    "snapshot": str(bundle.snapshot_path) if bundle.snapshot_path else None,
+                }
+            )
+        )
+        return
     click.echo(
         f"Packed Colab bundle for '{bundle.stage}' at {bundle.bundle_dir} "
         f"(notebook: {bundle.notebook_path.name}). Open/run it via colab-mcp or Google Colab UI."

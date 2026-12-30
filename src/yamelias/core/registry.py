@@ -1,0 +1,183 @@
+"""Declarative Step Registry describing built-in and custom yamelias steps."""
+
+from __future__ import annotations
+
+from collections.abc import MutableMapping
+from dataclasses import dataclass
+
+from pydantic import BaseModel
+
+from yamelias.core.config import (
+    ClassificationConfig,
+    LLMConfig,
+    PreprocessingConfig,
+    RAGConfig,
+    TopicModelingConfig,
+    WordcloudConfig,
+)
+from yamelias.core.errors import ConfigError
+
+
+@dataclass(frozen=True)
+class PortSpec:
+    """Typed input or output artifact slot for a step."""
+
+    name: str
+    kind: str
+    required: bool = True
+
+
+@dataclass(frozen=True)
+class StepDescriptor:
+    """Single source of truth for a step's config model, ports, extras, and telemetry metadata."""
+
+    name: str
+    config_section: str
+    config_model: type[BaseModel]
+    extras: tuple[str, ...]
+    inputs: tuple[PortSpec, ...]
+    outputs: tuple[PortSpec, ...]
+    supports_colab: bool = True
+    content_column_attr: str | None = "content_column"
+
+
+STEP_ORDER: tuple[str, ...] = (
+    "preprocessing",
+    "wordclouds",
+    "topic_modeling",
+    "classification",
+    "llm",
+    "rag",
+)
+
+BUILTIN_STEPS: dict[str, StepDescriptor] = {
+    "preprocessing": StepDescriptor(
+        name="preprocessing",
+        config_section="preprocessing",
+        config_model=PreprocessingConfig,
+        extras=("preprocessing",),
+        inputs=(PortSpec("files", "file_list"),),
+        outputs=(
+            PortSpec("corpus", "dataset"),
+            PortSpec("settings", "settings"),
+            PortSpec("report", "html_report", required=False),
+        ),
+        content_column_attr=None,
+    ),
+    "wordclouds": StepDescriptor(
+        name="wordclouds",
+        config_section="wordclouds",
+        config_model=WordcloudConfig,
+        extras=("preprocessing",),
+        inputs=(PortSpec("data", "dataset"),),
+        outputs=(
+            PortSpec("images", "image_list"),
+            PortSpec("settings", "settings"),
+            PortSpec("report", "html_report", required=False),
+        ),
+        supports_colab=False,
+        content_column_attr="text_column",
+    ),
+    "topic_modeling": StepDescriptor(
+        name="topic_modeling",
+        config_section="topic_modeling",
+        config_model=TopicModelingConfig,
+        extras=("topic",),
+        inputs=(PortSpec("data", "dataset"),),
+        outputs=(
+            PortSpec("topics", "json"),
+            PortSpec("settings", "settings"),
+            PortSpec("report", "html_report"),
+        ),
+    ),
+    "classification": StepDescriptor(
+        name="classification",
+        config_section="classification",
+        config_model=ClassificationConfig,
+        extras=("classification",),
+        inputs=(
+            PortSpec("data", "dataset"),
+            PortSpec("cleaned_with", "settings", required=False),
+        ),
+        outputs=(
+            PortSpec("models", "model_map"),
+            PortSpec("best_model", "model", required=False),
+            PortSpec("results", "table"),
+            PortSpec("manifest", "manifest"),
+            PortSpec("settings", "settings"),
+            PortSpec("report", "html_report"),
+        ),
+    ),
+    "llm": StepDescriptor(
+        name="llm",
+        config_section="llm",
+        config_model=LLMConfig,
+        extras=("llm",),
+        inputs=(PortSpec("data", "dataset"),),
+        outputs=(
+            PortSpec("adapter", "model_dir", required=False),
+            PortSpec("metrics", "table"),
+            PortSpec("settings", "settings"),
+            PortSpec("report", "html_report"),
+        ),
+    ),
+    "rag": StepDescriptor(
+        name="rag",
+        config_section="rag",
+        config_model=RAGConfig,
+        extras=("rag",),
+        inputs=(PortSpec("data", "dataset"),),
+        outputs=(
+            PortSpec("index", "index_dir", required=False),
+            PortSpec("results", "table"),
+            PortSpec("settings", "settings"),
+            PortSpec("report", "html_report"),
+        ),
+    ),
+}
+
+
+def register_step(
+    spec: StepDescriptor,
+    *,
+    registry: MutableMapping[str, StepDescriptor] | None = None,
+) -> StepDescriptor:
+    """Register a custom step descriptor into ``registry`` (defaults to ``BUILTIN_STEPS``)."""
+    target = BUILTIN_STEPS if registry is None else registry
+    if not spec.name.strip():
+        raise ConfigError(code="YAM-CFG-001", origin="registry", cause="Step name must be non-empty.")
+    if spec.name in target:
+        raise ConfigError(
+            code="YAM-CFG-001",
+            origin=f"registry.{spec.name}",
+            cause=f"Step '{spec.name}' is already registered.",
+        )
+    target[spec.name] = spec
+    return spec
+
+
+def get_step(
+    name: str,
+    *,
+    registry: MutableMapping[str, StepDescriptor] | None = None,
+) -> StepDescriptor:
+    target = BUILTIN_STEPS if registry is None else registry
+    spec = target.get(name)
+    if spec is None:
+        raise ConfigError(
+            code="YAM-CFG-001",
+            origin="registry",
+            cause=f"Unknown step '{name}'.",
+            hint=f"Registered steps: {', '.join(sorted(target))}.",
+        )
+    return spec
+
+
+def list_steps(
+    *,
+    registry: MutableMapping[str, StepDescriptor] | None = None,
+) -> list[StepDescriptor]:
+    target = BUILTIN_STEPS if registry is None else registry
+    ordered = [target[name] for name in STEP_ORDER if name in target]
+    extras = [spec for name, spec in target.items() if name not in STEP_ORDER]
+    return [*ordered, *extras]

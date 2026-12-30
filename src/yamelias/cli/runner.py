@@ -1,8 +1,9 @@
-"""End-to-end and single-stage pipeline orchestrator with lazy imports and bounded concurrency."""
+"""End-to-end and single-stage pipeline orchestrator driven by the Step Registry."""
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime
@@ -15,6 +16,7 @@ from yamelias.core.benchmark import RunBenchmarkTracker, count_corpus_tokens
 from yamelias.core.config import PipelineConfig, RuntimeConfig, load_and_validate_config
 from yamelias.core.manifest import sha256_dataframe, sha256_file, write_manifest
 from yamelias.core.plugins import PluginRegistry
+from yamelias.core.registry import BUILTIN_STEPS
 from yamelias.core.storage import StorageAdapter
 
 StageName = Literal["preprocessing", "topic_modeling", "classification", "llm", "rag", "wordclouds"]
@@ -54,12 +56,7 @@ def _execute_classification_stage(
 
     cls_dir = run_dir / "classification"
     cls_dir.mkdir(parents=True, exist_ok=True)
-    cls_result = run_classification(
-        corpus_df.copy(),
-        cfg.classification,
-        runtime,
-        output_dir=cls_dir,
-    )
+    cls_result = run_classification(corpus_df.copy(), cfg.classification, runtime, output_dir=cls_dir)
     models = cls_result.saved_models()
     ens_res = cls_result.ensemble_result
     speed_columns = ("fit_seconds", "predict_seconds", "predict_docs_per_sec", "predict_ms_per_doc", "model_size_mb")
@@ -123,6 +120,7 @@ def _execute_rag_stage(
     from yamelias.report.rag import render_rag_report
 
     rag_dir = run_dir / "rag"
+    rag_dir.mkdir(parents=True, exist_ok=True)
     rag_result = run_rag_pipeline(
         corpus_df.copy(),
         cfg.rag,
@@ -143,21 +141,16 @@ def _execute_rag_stage(
 
 
 def _execute_wordclouds_stage(
-    corpus_df: pd.DataFrame, cfg: PipelineConfig, run_dir: Path, tracker: RunBenchmarkTracker | None
+    corpus_df: pd.DataFrame,
+    cfg: PipelineConfig,
+    run_dir: Path,
 ) -> dict[str, Any]:
     from yamelias.report.wordclouds import generate_wordclouds, render_wordclouds_report
 
     folder = run_dir / "artifacts" / "wordclouds"
-    column = cfg.wordclouds.text_column
-    if tracker is None:
-        tracking: Any = nullcontext()
-    else:
-        tokens = count_corpus_tokens(corpus_df[column].tolist()) if column in corpus_df.columns else 0
-        tracking = tracker.track("wordclouds", docs=len(corpus_df), corpus_tokens=tokens)
-    with tracking:
-        clouds = generate_wordclouds(
-            corpus_df, cfg.wordclouds, output_dir=folder, random_state=cfg.runtime.random_state
-        )
+    clouds = generate_wordclouds(
+        corpus_df, cfg.wordclouds, output_dir=folder, random_state=cfg.runtime.random_state
+    )
     return {
         "reports": [str(render_wordclouds_report(clouds, folder))] if clouds else [],
         "images": [str(cloud.image_path) for cloud in clouds],
@@ -181,6 +174,159 @@ def _collect_cleaning_metadata(cfg: PipelineConfig) -> dict[str, Any]:
     return meta
 
 
+def _enabled_stages(cfg: PipelineConfig, only_stage: StageName | None) -> set[str]:
+    active = {
+        name
+        for name, spec in BUILTIN_STEPS.items()
+        if (getattr(cfg, spec.config_section).enabled if only_stage is None else only_stage == name)
+    }
+    # Wordclouds also accompany preprocessing/topic_modeling when enabled in the pipeline.
+    if cfg.wordclouds.enabled and only_stage in ("preprocessing", "topic_modeling"):
+        active.add("wordclouds")
+    return active
+
+
+def _run_tracked(
+    stage: str,
+    corpus_df: pd.DataFrame,
+    cfg: PipelineConfig,
+    tracker: RunBenchmarkTracker | None,
+    fn: Callable[[], dict[str, Any]],
+) -> dict[str, Any]:
+    if tracker is None:
+        return fn()
+    spec = BUILTIN_STEPS[stage]
+    section = getattr(cfg, spec.config_section)
+    col = getattr(section, spec.content_column_attr) if spec.content_column_attr else None
+    tokens = count_corpus_tokens(corpus_df[col].tolist()) if col and col in corpus_df.columns else 0
+    with tracker.track(stage, docs=len(corpus_df), corpus_tokens=tokens) as bench_rec:
+        out = fn()
+        if "model_speeds" in out:
+            bench_rec.extra["models_evaluated"] = len(out["model_speeds"])
+        if "hardware_stats" in out:
+            bench_rec.extra.update(out["hardware_stats"])
+        return out
+
+
+def _run_preprocessing_stage(
+    cfg: PipelineConfig,
+    storage: StorageAdapter,
+    registry: PluginRegistry,
+    run_dir: Path,
+    tracker: RunBenchmarkTracker | None,
+    *,
+    detect_language: bool,
+) -> tuple[pd.DataFrame, list[str]]:
+    from yamelias.preprocessing.pipeline import run_preprocessing
+
+    prep_dir = run_dir / "preprocessing"
+    prep_dir.mkdir(parents=True, exist_ok=True)
+    ctx: Any = tracker.track("preprocessing") if tracker is not None else nullcontext()
+    with ctx as bench_rec:
+        corpus_df, profiles = run_preprocessing(
+            cfg.preprocessing,
+            detect_language=detect_language,
+            random_state=cfg.runtime.random_state,
+            plugin_registry=registry,
+            n_jobs=cfg.runtime.n_jobs,
+        )
+        storage.write(corpus_df)
+        if bench_rec is not None:
+            bench_rec.docs_processed = len(corpus_df)
+            if "content" in corpus_df.columns:
+                bench_rec.corpus_tokens = count_corpus_tokens(corpus_df["content"].tolist())
+    reports: list[str] = []
+    if profiles:
+        from yamelias.report.preprocessing import render_preprocessing_report
+
+        reports.append(str(render_preprocessing_report(profiles, prep_dir)))
+    return corpus_df, reports
+
+
+def _record_stage_output(
+    stage: str,
+    out: dict[str, Any],
+    summary: dict[str, Any],
+    artifacts_map: dict[str, str],
+    model_metadata: dict[str, Any],
+    tracker: RunBenchmarkTracker | None,
+) -> None:
+    if "report" in out:
+        summary["reports"].append(out["report"])
+    if "reports" in out:
+        summary["reports"].extend(out["reports"])
+    artifacts_map.update(out.get("artifacts", {}))
+    if stage == "wordclouds":
+        summary["wordclouds"] = out["images"]
+    elif stage == "classification":
+        summary["model_paths"].update(out["model_paths"])
+        model_metadata |= out["prediction_metadata"]
+        if tracker is not None:
+            tracker.set_model_speeds(out.get("model_speeds", []))
+    elif stage == "llm":
+        if out.get("adapter_dir"):
+            summary["llm_adapter_dir"] = out["adapter_dir"]
+        summary["llm_metrics"] = out["metrics"]
+        if out.get("prompt_benchmark") is not None:
+            summary["llm_prompt_benchmark"] = out["prompt_benchmark"]
+    elif stage == "rag":
+        if out.get("index_dir"):
+            summary["rag_index_dir"] = out["index_dir"]
+        summary["rag_metrics"] = out["metrics"]
+
+
+def _execute_corpus_stages(
+    active: set[str],
+    corpus_df: pd.DataFrame,
+    cfg: PipelineConfig,
+    run_dir: Path,
+    tracker: RunBenchmarkTracker | None,
+    summary: dict[str, Any],
+    artifacts_map: dict[str, str],
+    model_metadata: dict[str, Any],
+    *,
+    use_spacy_topic: bool,
+    llm_backend_fn: Any,
+    llm_benchmark_generate_fn: Any,
+    rag_embed_fn: Any,
+    rag_rerank_fn: Any,
+    rag_generate_fn: Any,
+) -> None:
+    handlers: dict[str, Callable[[RuntimeConfig], dict[str, Any]]] = {
+        "wordclouds": lambda _rt: _execute_wordclouds_stage(corpus_df, cfg, run_dir),
+        "topic_modeling": lambda rt: _execute_topic_stage(corpus_df, cfg, rt, run_dir, use_spacy_topic=use_spacy_topic),
+        "classification": lambda rt: _execute_classification_stage(corpus_df, cfg, rt, run_dir),
+        "llm": lambda rt: _execute_llm_stage(
+            corpus_df, cfg, rt, run_dir, backend_fn=llm_backend_fn, benchmark_generate_fn=llm_benchmark_generate_fn
+        ),
+        "rag": lambda rt: _execute_rag_stage(
+            corpus_df, cfg, rt, run_dir, embed_fn=rag_embed_fn, rerank_fn=rag_rerank_fn, generate_fn=rag_generate_fn
+        ),
+    }
+    if "wordclouds" in active:
+        out = _run_tracked("wordclouds", corpus_df, cfg, tracker, lambda: handlers["wordclouds"](cfg.runtime))
+        _record_stage_output("wordclouds", out, summary, artifacts_map, model_metadata, tracker)
+
+    parallel = {"topic_modeling", "classification"} <= active and cfg.runtime.parallel_stages and cfg.runtime.n_jobs >= 2
+    if parallel:
+        half_rt = cfg.runtime.model_copy(update={"n_jobs": max(1, cfg.runtime.n_jobs // 2)})
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futs = {
+                name: pool.submit(_run_tracked, name, corpus_df, cfg, tracker, lambda n=name: handlers[n](half_rt))
+                for name in ("topic_modeling", "classification")
+            }
+            for name in ("topic_modeling", "classification"):
+                _record_stage_output(name, futs[name].result(), summary, artifacts_map, model_metadata, tracker)
+        remaining = ("llm", "rag")
+    else:
+        remaining = ("topic_modeling", "classification", "llm", "rag")
+
+    for name in remaining:
+        if name in active:
+            out = _run_tracked(name, corpus_df, cfg, tracker, lambda n=name: handlers[n](cfg.runtime))
+            _record_stage_output(name, out, summary, artifacts_map, model_metadata, tracker)
+
+
 def run_pipeline(
     config_path: str | Path,
     *,
@@ -196,10 +342,7 @@ def run_pipeline(
     rag_generate_fn: Any = None,
 ) -> dict[str, Any]:
     """Validate and execute enabled stages (or a single ``only_stage``) in ``config_path``."""
-    cfg = load_and_validate_config(
-        config_path,
-        check_files=(only_stage in (None, "preprocessing")),
-    )
+    cfg = load_and_validate_config(config_path, check_files=(only_stage in (None, "preprocessing")))
     registry = plugin_registry if plugin_registry is not None else PluginRegistry()
     if plugin_registry is None:
         registry.load_from_entry_points(cfg.plugins)
@@ -209,16 +352,7 @@ def run_pipeline(
     run_dir = Path(cfg.runtime.experiments_dir) / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    run_prep = cfg.preprocessing.enabled if only_stage is None else (only_stage == "preprocessing")
-    run_topic = cfg.topic_modeling.enabled if only_stage is None else (only_stage == "topic_modeling")
-    run_cls = cfg.classification.enabled if only_stage is None else (only_stage == "classification")
-    run_llm = cfg.llm.enabled if only_stage is None else (only_stage == "llm")
-    run_rag = cfg.rag.enabled if only_stage is None else (only_stage == "rag")
-    # The clouds of an enabled section also come with the steps that show the words of the corpus.
-    run_wc = only_stage == "wordclouds" or (
-        cfg.wordclouds.enabled and only_stage in (None, "preprocessing", "topic_modeling")
-    )
-
+    active = _enabled_stages(cfg, only_stage)
     summary: dict[str, Any] = {
         "run_id": run_id,
         "run_dir": str(run_dir),
@@ -228,197 +362,54 @@ def run_pipeline(
     }
     artifacts_map: dict[str, str] = {}
     model_metadata: dict[str, Any] = {}
-    corpus_df: pd.DataFrame | None = None
     benchmark_enabled = cfg.runtime.benchmark if benchmark is None else bool(benchmark)
     tracker = (
-        RunBenchmarkTracker(
-            run_id=run_id,
-            requested_device=cfg.runtime.device,
-            n_jobs=cfg.runtime.n_jobs,
-        )
+        RunBenchmarkTracker(run_id=run_id, requested_device=cfg.runtime.device, n_jobs=cfg.runtime.n_jobs)
         if benchmark_enabled
         else None
     )
 
-    # Stage 1: Preprocessing
-    if run_prep:
-        from yamelias.preprocessing.pipeline import run_preprocessing
-
-        prep_dir = run_dir / "preprocessing"
-        prep_dir.mkdir(parents=True, exist_ok=True)
-
-        if tracker is not None:
-            with tracker.track("preprocessing") as bench_rec:
-                corpus_df, profiles = run_preprocessing(
-                    cfg.preprocessing,
-                    detect_language=detect_language,
-                    random_state=cfg.runtime.random_state,
-                    plugin_registry=registry,
-                    n_jobs=cfg.runtime.n_jobs,
-                )
-                storage.write(corpus_df)
-                bench_rec.docs_processed = len(corpus_df)
-                if "content" in corpus_df.columns:
-                    bench_rec.corpus_tokens = count_corpus_tokens(corpus_df["content"].tolist())
-        else:
-            corpus_df, profiles = run_preprocessing(
-                cfg.preprocessing,
-                detect_language=detect_language,
-                random_state=cfg.runtime.random_state,
-                plugin_registry=registry,
-                n_jobs=cfg.runtime.n_jobs,
-            )
-            storage.write(corpus_df)
+    corpus_df: pd.DataFrame | None = None
+    if "preprocessing" in active:
+        corpus_df, prep_reports = _run_preprocessing_stage(
+            cfg, storage, registry, run_dir, tracker, detect_language=detect_language
+        )
         summary["corpus_rows"] = len(corpus_df)
+        summary["reports"].extend(prep_reports)
 
-        if profiles:
-            from yamelias.report.preprocessing import render_preprocessing_report
-
-            summary["reports"].append(str(render_preprocessing_report(profiles, prep_dir)))
-
-    if (run_topic or run_cls or run_llm or run_rag or run_wc) and corpus_df is None:
+    if (active - {"preprocessing"}) and corpus_df is None:
         corpus_df = storage.read()
         summary["corpus_rows"] = len(corpus_df)
 
     input_hash = sha256_dataframe(corpus_df) if corpus_df is not None else None
-
-    if run_wc and corpus_df is not None:
-        wc_out = _execute_wordclouds_stage(corpus_df, cfg, run_dir, tracker)
-        summary["reports"].extend(wc_out["reports"])
-        summary["wordclouds"] = wc_out["images"]
-        artifacts_map.update(wc_out["artifacts"])
-
-    def _run_topic_tracked(rt: RuntimeConfig) -> dict[str, Any]:
-        assert corpus_df is not None
-        if tracker is None:
-            return _execute_topic_stage(corpus_df, cfg, rt, run_dir, use_spacy_topic=use_spacy_topic)
-        t_col = cfg.topic_modeling.content_column
-        toks = count_corpus_tokens(corpus_df[t_col].tolist()) if t_col in corpus_df.columns else 0
-        with tracker.track("topic_modeling", docs=len(corpus_df), corpus_tokens=toks):
-            return _execute_topic_stage(corpus_df, cfg, rt, run_dir, use_spacy_topic=use_spacy_topic)
-
-    def _run_cls_tracked(rt: RuntimeConfig) -> dict[str, Any]:
-        assert corpus_df is not None
-        if tracker is None:
-            return _execute_classification_stage(corpus_df, cfg, rt, run_dir)
-        c_col = cfg.classification.content_column
-        toks = count_corpus_tokens(corpus_df[c_col].tolist()) if c_col in corpus_df.columns else 0
-        with tracker.track("classification", docs=len(corpus_df), corpus_tokens=toks) as bench_rec:
-            out = _execute_classification_stage(corpus_df, cfg, rt, run_dir)
-            bench_rec.extra["models_evaluated"] = len(out.get("model_speeds", []))
-            return out
-
-    # Stages 2 & 3: Topic Modeling and Classification (concurrent only when n_jobs >= 2)
-    if (
-        run_topic
-        and run_cls
-        and cfg.runtime.parallel_stages
-        and cfg.runtime.n_jobs >= 2
-        and corpus_df is not None
-    ):
-        per_stage_runtime = cfg.runtime.model_copy(
-            update={"n_jobs": max(1, cfg.runtime.n_jobs // 2)}
+    if corpus_df is not None and (active - {"preprocessing"}):
+        _execute_corpus_stages(
+            active,
+            corpus_df,
+            cfg,
+            run_dir,
+            tracker,
+            summary,
+            artifacts_map,
+            model_metadata,
+            use_spacy_topic=use_spacy_topic,
+            llm_backend_fn=llm_backend_fn,
+            llm_benchmark_generate_fn=llm_benchmark_generate_fn,
+            rag_embed_fn=rag_embed_fn,
+            rag_rerank_fn=rag_rerank_fn,
+            rag_generate_fn=rag_generate_fn,
         )
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            topic_fut = pool.submit(_run_topic_tracked, per_stage_runtime)
-            cls_fut = pool.submit(_run_cls_tracked, per_stage_runtime)
-            topic_out = topic_fut.result()
-            cls_out = cls_fut.result()
-        summary["reports"].extend([topic_out["report"], cls_out["report"]])
-        artifacts_map.update(cls_out["artifacts"])
-        summary["model_paths"].update(cls_out["model_paths"])
-        model_metadata |= cls_out["prediction_metadata"]
-        if tracker is not None:
-            tracker.set_model_speeds(cls_out.get("model_speeds", []))
-    else:
-        if run_topic and corpus_df is not None:
-            topic_out = _run_topic_tracked(cfg.runtime)
-            summary["reports"].append(topic_out["report"])
-        if run_cls and corpus_df is not None:
-            cls_out = _run_cls_tracked(cfg.runtime)
-            summary["reports"].append(cls_out["report"])
-            artifacts_map.update(cls_out["artifacts"])
-            summary["model_paths"].update(cls_out["model_paths"])
-            model_metadata |= cls_out["prediction_metadata"]
-            if tracker is not None:
-                tracker.set_model_speeds(cls_out.get("model_speeds", []))
-
-    # Stage 4: Optional LLM Fine-Tuning (runs sequentially after classical stages to avoid GPU/RAM contention)
-    if run_llm and corpus_df is not None:
-        if tracker is not None:
-            l_col = cfg.llm.content_column
-            toks = count_corpus_tokens(corpus_df[l_col].tolist()) if l_col in corpus_df.columns else 0
-            with tracker.track("llm", docs=len(corpus_df), corpus_tokens=toks) as bench_rec:
-                llm_out = _execute_llm_stage(
-                    corpus_df,
-                    cfg,
-                    cfg.runtime,
-                    run_dir,
-                    backend_fn=llm_backend_fn,
-                    benchmark_generate_fn=llm_benchmark_generate_fn,
-                )
-                bench_rec.extra.update(llm_out.get("hardware_stats", {}))
-        else:
-            llm_out = _execute_llm_stage(
-                corpus_df,
-                cfg,
-                cfg.runtime,
-                run_dir,
-                backend_fn=llm_backend_fn,
-                benchmark_generate_fn=llm_benchmark_generate_fn,
-            )
-        summary["reports"].append(llm_out["report"])
-        artifacts_map.update(llm_out["artifacts"])
-        if llm_out.get("adapter_dir"):
-            summary["llm_adapter_dir"] = llm_out["adapter_dir"]
-        summary["llm_metrics"] = llm_out["metrics"]
-        if llm_out.get("prompt_benchmark") is not None:
-            summary["llm_prompt_benchmark"] = llm_out["prompt_benchmark"]
-
-    # Stage 5: Optional RAG Indexing, Retrieval & Evaluation
-    if run_rag and corpus_df is not None:
-        if tracker is not None:
-            r_col = cfg.rag.content_column
-            toks = count_corpus_tokens(corpus_df[r_col].tolist()) if r_col in corpus_df.columns else 0
-            with tracker.track("rag", docs=len(corpus_df), corpus_tokens=toks) as bench_rec:
-                rag_out = _execute_rag_stage(
-                    corpus_df,
-                    cfg,
-                    cfg.runtime,
-                    run_dir,
-                    embed_fn=rag_embed_fn,
-                    rerank_fn=rag_rerank_fn,
-                    generate_fn=rag_generate_fn,
-                )
-                bench_rec.extra.update(rag_out.get("hardware_stats", {}))
-        else:
-            rag_out = _execute_rag_stage(
-                corpus_df,
-                cfg,
-                cfg.runtime,
-                run_dir,
-                embed_fn=rag_embed_fn,
-                rerank_fn=rag_rerank_fn,
-                generate_fn=rag_generate_fn,
-            )
-        summary["reports"].append(rag_out["report"])
-        artifacts_map.update(rag_out["artifacts"])
-        if rag_out.get("index_dir"):
-            summary["rag_index_dir"] = rag_out["index_dir"]
-        summary["rag_metrics"] = rag_out["metrics"]
 
     if tracker is not None:
         from yamelias.report.benchmark import render_benchmark_report
 
-        bench_dir = run_dir / "benchmark"
         bench_json = tracker.write_json(run_dir / "benchmark.json")
-        bench_html, _ = render_benchmark_report(tracker, bench_dir)
+        bench_html, _ = render_benchmark_report(tracker, run_dir / "benchmark")
         artifacts_map["benchmark:summary"] = sha256_file(bench_json)
         summary["benchmark"] = str(bench_json)
         summary["reports"].append(str(bench_html))
 
     model_metadata |= _collect_cleaning_metadata(cfg)
-
     manifest_path = write_manifest(
         run_dir,
         config=cfg,
