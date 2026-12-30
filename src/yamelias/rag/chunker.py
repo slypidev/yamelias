@@ -145,6 +145,32 @@ def chunk_text(text: str, config: RAGChunkingConfig) -> list[str]:
     return filtered
 
 
+def _chunk_stats(
+    chunks: list[RAGChunk],
+    *,
+    input_documents: int,
+    indexed_documents: int,
+    skipped_empty_documents: int,
+    cfg: RAGConfig,
+) -> dict[str, Any]:
+    word_counts = [c.word_count for c in chunks]
+    char_counts = [c.char_count for c in chunks]
+    return {
+        "input_documents": int(input_documents),
+        "indexed_documents": int(indexed_documents),
+        "skipped_empty_documents": int(skipped_empty_documents),
+        "total_chunks": int(len(chunks)),
+        "avg_chunks_per_doc": round(len(chunks) / max(1, indexed_documents), 2),
+        "avg_chunk_words": round(sum(word_counts) / len(word_counts), 2),
+        "avg_chunk_chars": round(sum(char_counts) / len(char_counts), 2),
+        "max_chunk_words": int(max(word_counts)),
+        "min_chunk_words": int(min(word_counts)),
+        "chunk_strategy": cfg.chunking.strategy,
+        "chunk_size": int(cfg.chunking.chunk_size),
+        "chunk_overlap": int(cfg.chunking.chunk_overlap),
+    }
+
+
 def chunk_corpus(df: pd.DataFrame, cfg: RAGConfig) -> tuple[list[RAGChunk], dict[str, Any]]:
     """Chunk a corpus DataFrame into provenance-tagged ``RAGChunk`` objects."""
     if cfg.content_column not in df.columns:
@@ -176,12 +202,16 @@ def chunk_corpus(df: pd.DataFrame, cfg: RAGConfig) -> tuple[list[RAGChunk], dict
     skipped_empty_docs = 0
     seen_doc_ids: dict[str, int] = {}
 
-    for row_idx, row in work.iterrows():
-        raw_content = row[cfg.content_column]
+    raw_contents = work[cfg.content_column].tolist()
+    raw_titles = work[cfg.title_column].tolist() if has_title else [""] * len(work)
+    raw_labels = work[cfg.label_column].tolist() if has_label else [""] * len(work)
+    raw_ids = work[cfg.id_column].tolist() if has_id else [None] * len(work)
+
+    for row_idx, (raw_content, raw_title, raw_label, raw_id) in enumerate(
+        zip(raw_contents, raw_titles, raw_labels, raw_ids)
+    ):
         content = "" if pd.isna(raw_content) else str(raw_content).strip()
-        raw_title = row[cfg.title_column] if has_title else ""
         title = "" if (not has_title or pd.isna(raw_title)) else str(raw_title).strip()
-        raw_label = row[cfg.label_column] if has_label else ""
         label = "" if (not has_label or pd.isna(raw_label)) else str(raw_label).strip()
 
         if title and content and title.lower() not in content[: len(title) + 12].lower():
@@ -194,7 +224,6 @@ def chunk_corpus(df: pd.DataFrame, cfg: RAGConfig) -> tuple[list[RAGChunk], dict
             skipped_empty_docs += 1
             continue
 
-        raw_id = row[cfg.id_column] if has_id else None
         base_doc_id = (
             str(raw_id).strip()
             if (has_id and raw_id is not None and not pd.isna(raw_id) and str(raw_id).strip())
@@ -227,20 +256,11 @@ def chunk_corpus(df: pd.DataFrame, cfg: RAGConfig) -> tuple[list[RAGChunk], dict
             hint="Verify that rag.content_column contains non-empty text rows.",
         )
 
-    word_counts = [c.word_count for c in chunks]
-    char_counts = [c.char_count for c in chunks]
-    stats = {
-        "input_documents": int(len(work)),
-        "indexed_documents": int(docs_with_chunks),
-        "skipped_empty_documents": int(skipped_empty_docs),
-        "total_chunks": int(len(chunks)),
-        "avg_chunks_per_doc": round(len(chunks) / max(1, docs_with_chunks), 2),
-        "avg_chunk_words": round(sum(word_counts) / len(word_counts), 2),
-        "avg_chunk_chars": round(sum(char_counts) / len(char_counts), 2),
-        "max_chunk_words": int(max(word_counts)),
-        "min_chunk_words": int(min(word_counts)),
-        "chunk_strategy": cfg.chunking.strategy,
-        "chunk_size": int(cfg.chunking.chunk_size),
-        "chunk_overlap": int(cfg.chunking.chunk_overlap),
-    }
+    stats = _chunk_stats(
+        chunks,
+        input_documents=len(work),
+        indexed_documents=docs_with_chunks,
+        skipped_empty_documents=skipped_empty_docs,
+        cfg=cfg,
+    )
     return chunks, stats

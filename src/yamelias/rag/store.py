@@ -197,27 +197,28 @@ class SentenceTransformerChunkEmbedder:
 
 
 class BM25LexicalIndex:
-    """Lightweight Okapi BM25 lexical index over chunk texts (no binary persistence needed)."""
+    """Lightweight Okapi BM25 lexical index over chunk texts with inverted postings."""
 
     def __init__(self, texts: list[str], *, k1: float = 1.5, b: float = 0.75) -> None:
         self.k1 = k1
         self.b = b
         self.n_docs = len(texts)
         self.doc_freqs: list[Counter[str]] = []
+        self.postings: dict[str, list[tuple[int, int]]] = {}
         self.doc_lens: np.ndarray = np.zeros(self.n_docs, dtype=np.float32)
-        df: Counter[str] = Counter()
 
         for idx, text in enumerate(texts):
             toks = tokenize_for_retrieval(text)
             counts = Counter(toks)
             self.doc_freqs.append(counts)
             self.doc_lens[idx] = float(len(toks))
-            df.update(counts.keys())
+            for term, tf in counts.items():
+                self.postings.setdefault(term, []).append((idx, tf))
 
         self.avgdl = float(self.doc_lens.mean()) if self.n_docs > 0 else 0.0
         self.idf: dict[str, float] = {
-            term: math.log(1.0 + (self.n_docs - freq + 0.5) / (freq + 0.5))
-            for term, freq in df.items()
+            term: math.log(1.0 + (self.n_docs - len(docs) + 0.5) / (len(docs) + 0.5))
+            for term, docs in self.postings.items()
         }
 
     def search(self, query: str, top_k: int) -> list[tuple[int, float]]:
@@ -233,10 +234,7 @@ class BM25LexicalIndex:
             idf = self.idf.get(tok)
             if idf is None:
                 continue
-            for idx, freqs in enumerate(self.doc_freqs):
-                tf = freqs.get(tok, 0)
-                if tf <= 0:
-                    continue
+            for idx, tf in self.postings[tok]:
                 denom = tf + self.k1 * (1.0 - self.b + self.b * (float(self.doc_lens[idx]) / avgdl))
                 scores[idx] += idf * ((tf * (self.k1 + 1.0)) / denom)
 
@@ -254,6 +252,26 @@ def _save_csr_no_pickle(path: Path, mat: sparse.csr_matrix) -> None:
         indptr=csr.indptr.astype(np.int32),
         shape=np.asarray(csr.shape, dtype=np.int64),
     )
+
+
+def _chunks_from_dataframe(df: pd.DataFrame) -> list[RAGChunk]:
+    titles = df["title"].tolist() if "title" in df.columns else [""] * len(df)
+    labels = df["label"].tolist() if "label" in df.columns else [""] * len(df)
+    return [
+        RAGChunk(
+            chunk_id=str(cid),
+            doc_id=str(did),
+            chunk_index=int(cidx),
+            title=str(ttl),
+            label=str(lbl),
+            text=str(txt),
+            char_count=int(cc),
+            word_count=int(wc),
+        )
+        for cid, did, cidx, ttl, lbl, txt, cc, wc in zip(
+            df["chunk_id"], df["doc_id"], df["chunk_index"], titles, labels, df["text"], df["char_count"], df["word_count"]
+        )
+    ]
 
 
 def _load_csr_no_pickle(path: Path) -> sparse.csr_matrix:
@@ -580,19 +598,7 @@ class LocalVectorStore:
                 cause=f"Could not read RAG chunks parquet '{chunks_path}': {exc}",
             ) from None
 
-        chunks = [
-            RAGChunk(
-                chunk_id=str(row["chunk_id"]),
-                doc_id=str(row["doc_id"]),
-                chunk_index=int(row["chunk_index"]),
-                title=str(row.get("title", "")),
-                label=str(row.get("label", "")),
-                text=str(row["text"]),
-                char_count=int(row["char_count"]),
-                word_count=int(row["word_count"]),
-            )
-            for _, row in df.iterrows()
-        ]
+        chunks = _chunks_from_dataframe(df)
 
         needs_torch = embed_cfg.backend == "sentence_transformers" and embed_fn is None
         if needs_torch and requested_device != "cpu":

@@ -71,6 +71,7 @@ llm = [
     "accelerate>=1.0",
     "bitsandbytes>=0.44; sys_platform == 'linux'",
     "peft>=0.13",
+    "scikit-learn>=1.6",
     "torch>=2.4",
     "transformers>=4.46",
 ]

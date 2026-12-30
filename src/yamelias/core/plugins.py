@@ -12,9 +12,8 @@ from yamelias.core.errors import PluginError
 
 PLUGIN_ENTRY_POINT_GROUP = "yamelias.plugins"
 
-VALID_PLUGIN_KINDS: frozenset[str] = frozenset(
-    {"step", "preprocessor", "vectorizer", "model", "searcher", "splitter", "storage"}
-)
+# Only plugin kinds actually consumed by the runtime are accepted here.
+VALID_PLUGIN_KINDS: frozenset[str] = frozenset({"preprocessor"})
 
 
 @dataclass(frozen=True)

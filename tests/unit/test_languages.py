@@ -393,6 +393,29 @@ class Settings(unittest.TestCase):
                 load_stopwords("en")
         self.assertEqual(caught.exception.code, "YAM-DAT-009")
 
+    def test_preprocess_check_reports_unreadable_file_before_missing_stopwords(self) -> None:
+        import json
+
+        from click.testing import CliRunner
+
+        from yamelias.cli.preprocess import preprocess_cli
+
+        load_stopwords.cache_clear()
+        _stopword_set.cache_clear()
+        self.addCleanup(load_stopwords.cache_clear)
+        self.addCleanup(_stopword_set.cache_clear)
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            mock.patch("nltk.data.find", side_effect=LookupError),
+            mock.patch("nltk.download", return_value=False),
+        ):
+            bad = Path(folder, "bad.json")
+            bad.write_text("{", encoding="utf-8")
+            result = CliRunner().invoke(preprocess_cli, ["--input", str(bad), "--check", "--json"])
+        self.assertEqual(result.exit_code, 1)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["error"]["code"], "YAM-DAT-001")
+
 
 class TopicModel(unittest.TestCase):
     def setUp(self) -> None:

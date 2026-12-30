@@ -93,6 +93,19 @@ class TestPluginRegistry(unittest.TestCase):
             data = json.loads(mpath.read_text(encoding="utf-8"))
             self.assertEqual(data["plugins"], {"custom_clean": "0.3.0"})
 
+    def test_unwired_plugin_kinds_are_rejected(self):
+        for kind in ("step", "vectorizer", "model", "searcher", "splitter", "storage"):
+            with self.subTest(kind=kind):
+                ep = _FakeEntryPoint(
+                    f"p_{kind}",
+                    "pkg-x",
+                    lambda k=kind: PluginSpec(name=f"p_{k}", kind=k, factory=lambda x: x),
+                )
+                reg = PluginRegistry()
+                with self.assertRaises(PluginError) as ctx:
+                    reg.load_from_entry_points(PluginsConfig(enabled=[f"pkg-x:p_{kind}"]), entry_points=[ep])
+                self.assertEqual(ctx.exception.code, "YAM-PLG-002")
+
     def test_duplicate_plugin_collision_and_load_error_wrapped(self):
         ep1 = _FakeEntryPoint(
             "dup_clean",

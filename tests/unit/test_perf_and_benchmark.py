@@ -148,6 +148,16 @@ class TestPerformanceAndBenchmarkPhase2(unittest.TestCase):
         self.assertEqual(count_corpus_tokens(["one two", None, float("nan"), "three"]), 3)
         self.assertIsNone(build_benchmark_stage_chart([]))
 
+        # Peak RSS must capture mid-stage spikes, not only the end-of-stage sample.
+        samples = iter([100.0, 250.0, 120.0])
+        with mock.patch("yamelias.core.benchmark.current_rss_mb", side_effect=lambda: next(samples, 120.0)):
+            spike_tracker = RunBenchmarkTracker(run_id="spike", requested_device="cpu", n_jobs=1)
+            with spike_tracker.track("spike_stage", docs=10, corpus_tokens=50) as rec:
+                import time
+
+                time.sleep(0.06)
+            self.assertEqual(rec.rss_mb, 250.0)
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             tracker = RunBenchmarkTracker(run_id="unit_run", requested_device="cpu", n_jobs=2)

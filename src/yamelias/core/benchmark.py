@@ -384,6 +384,35 @@ def count_corpus_tokens(texts: Iterable[Any]) -> int:
     return total
 
 
+class _PeakRssSampler:
+    """Poll process RSS in the background so transient mid-stage spikes are captured."""
+
+    def __init__(self, interval_seconds: float = 0.02) -> None:
+        self._interval = interval_seconds
+        self._stop = threading.Event()
+        self.peak_mb: float | None = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _sample(self) -> None:
+        rss = current_rss_mb()
+        if rss is not None and (self.peak_mb is None or rss > self.peak_mb):
+            self.peak_mb = rss
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            self._sample()
+
+    def start(self) -> None:
+        self._sample()
+        self._thread.start()
+
+    def stop(self) -> float | None:
+        self._stop.set()
+        self._thread.join(timeout=1.0)
+        self._sample()
+        return self.peak_mb
+
+
 class RunBenchmarkTracker:
     """Track per-stage timing, corpus throughput, RSS, and optional GPU VRAM."""
 
@@ -420,6 +449,8 @@ class RunBenchmarkTracker:
         )
         if self.hardware.torch_cuda_available and self.hardware.resolved_device == "cuda":
             _reset_cuda_peak_memory()
+        sampler = _PeakRssSampler()
+        sampler.start()
         t0 = time.perf_counter()
         try:
             yield record
@@ -427,7 +458,7 @@ class RunBenchmarkTracker:
             raw_elapsed = time.perf_counter() - t0
             record.wall_seconds = round(raw_elapsed, 4)
             record.finalize_rates(raw_elapsed)
-            record.rss_mb = current_rss_mb()
+            record.rss_mb = sampler.stop()
             if self.hardware.torch_cuda_available and self.hardware.resolved_device == "cuda":
                 record.peak_vram_mb = peak_cuda_vram_mb()
             with self._lock:

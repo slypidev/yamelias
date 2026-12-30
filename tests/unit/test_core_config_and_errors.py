@@ -107,6 +107,17 @@ storage:
         settings = validate_settings(TopicModelingConfig, {"spacy_model": "es_core_news_sm"})
         self.assertEqual(settings.spacy_model, "es_core_news_sm")
 
+    def test_pipeline_example_validates_without_env_vars(self):
+        example = Path(__file__).resolve().parents[2] / "pipeline_example.yml"
+        saved = os.environ.pop("YAMELIAS_DB_PASSWORD", None)
+        try:
+            cfg = load_and_validate_config(example, check_files=False)
+        finally:
+            if saved is not None:
+                os.environ["YAMELIAS_DB_PASSWORD"] = saved
+        self.assertEqual(cfg.storage.backend, "sqlite")
+        self.assertTrue(cfg.preprocessing.enabled)
+
     def test_preflight_rejects_broken_sklearn_and_topic_configs(self):
         broken_configs = [
             # SVC precomputed kernel

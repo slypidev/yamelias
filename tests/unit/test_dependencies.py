@@ -131,6 +131,11 @@ class CheckUpdatesTool(unittest.TestCase):
         names = {check_updates.package_name(req) for req in check_updates.direct_requirements(full=True)}
         self.assertLessEqual(names, set(pins))
 
+    def test_llm_extra_declares_scikit_learn(self) -> None:
+        project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        llm_deps = {check_updates.normalize(Requirement(r).name) for r in project["optional-dependencies"]["llm"]}
+        self.assertIn("scikit-learn", llm_deps)
+
 
 if __name__ == "__main__":
     unittest.main()

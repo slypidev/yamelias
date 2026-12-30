@@ -506,6 +506,21 @@ class TestRAGGeneratorsAndEndToEnd(unittest.TestCase):
             q_res = query_rag_index(summary["rag_index_dir"], "mRNA vaccine efficacy", top_k=2)
             self.assertEqual(q_res.retrieved_chunks[0]["doc_id"], "covid_vaccine")
 
+    def test_bm25_uses_inverted_postings_and_matches_exact_scores(self):
+        from yamelias.rag.store import BM25LexicalIndex
+
+        texts = [
+            "vaccine efficacy clinical trial hospital",
+            "roguelike combat sword dungeon Hades",
+            "vaccine trial safety data clinical",
+        ]
+        bm25 = BM25LexicalIndex(texts)
+        self.assertTrue(hasattr(bm25, "postings"), "BM25LexicalIndex should maintain inverted postings.")
+        self.assertEqual(dict(bm25.postings["vaccine"]), {0: 1, 2: 1})
+        hits = bm25.search("vaccine clinical", top_k=3)
+        self.assertEqual([idx for idx, _ in hits], [0, 2])
+        self.assertAlmostEqual(hits[0][1], hits[1][1], places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

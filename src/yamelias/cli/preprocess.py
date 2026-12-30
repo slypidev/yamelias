@@ -123,15 +123,17 @@ def check_inputs(settings: PreprocessingConfig) -> dict[str, Any]:
     from yamelias.core.io import read_input_file
     from yamelias.preprocessing.pipeline import check_cleaning, select_rows
 
+    # Validate files and columns before loading external language/stopword resources.
+    row_counts = [len(select_rows(read_input_file(entry.file), entry)) for entry in settings.datasets]
     languages = [check_cleaning(entry) for entry in settings.datasets]
     return {
         "datasets": [
             {
                 "file": entry.file,
-                "rows_to_clean": len(select_rows(read_input_file(entry.file), entry)),
+                "rows_to_clean": rows,
                 "language": language,
             }
-            for entry, language in zip(settings.datasets, languages, strict=True)
+            for entry, rows, language in zip(settings.datasets, row_counts, languages, strict=True)
         ]
     }
 
