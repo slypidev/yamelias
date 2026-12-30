@@ -36,6 +36,7 @@ from yamelias.preprocessing.transforms import (
     remove_words,
     stopwords_to_remove,
 )
+from yamelias.report.benchmark import render_benchmark_report
 from yamelias.report.charts import build_benchmark_stage_chart
 from yamelias.report.engine import merge_reports
 
@@ -176,7 +177,7 @@ class TestPerformanceAndBenchmarkPhase2(unittest.TestCase):
                 ]
             )
             bench_json = tracker.write_json(root / "benchmark.json")
-            bench_html, _ = tracker.render_report(root / "bench_report")
+            bench_html, _ = render_benchmark_report(tracker, root / "bench_report")
             data = json.loads(bench_json.read_text(encoding="utf-8"))
             self.assertEqual(data["run_id"], "unit_run")
             self.assertEqual(len(data["stages"]), 1)

@@ -33,7 +33,6 @@ from yamelias.core.hf import disable_hub_kernels_by_default
 from yamelias.core.manifest import sha256_file
 from yamelias.core.words import split_words
 from yamelias.llm.formatting import format_instruction_prompt, truncate_instruction_prompt
-from yamelias.report.engine import ReportEngine
 
 VariantName = Literal["base", "tuned"]
 DeviceMode = Literal["auto", "cpu", "cuda"]
@@ -524,111 +523,6 @@ def run_prompt_benchmark(
     )
 
 
-def render_prompt_benchmark_report(
-    bench_summary: PromptBenchmarkSummary,
-    *,
-    output_dir: str | Path,
-    title: str = "LLM Prompt Benchmark Report",
-) -> tuple[Path, Path]:
-    """Render a standalone interactive HTML + JSON report for a Base-vs-Tuned prompt benchmark."""
-    from yamelias.report.charts import (
-        build_llm_prompt_benchmark_score_chart,
-        build_llm_prompt_benchmark_speed_chart,
-    )
-
-    out_dir = Path(output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    m = bench_summary.summary_metrics
-    rep = ReportEngine(title=title, output_dir=out_dir)
-    rep.add_label("Prompt Benchmark", hide_label_badge=True)
-
-    variants_str = " vs ".join(str(v) for v in m.get("variants_evaluated", []))
-    rep.add_section(
-        "Prompt Benchmark",
-        "Base vs. Fine-Tuned Summary",
-        description=f"Model: {m.get('base_model') or 'n/a'} · Variants: {variants_str} · Prompts: {m.get('prompts_evaluated', 0)}",
-    )
-
-    cards: list[dict[str, Any]] = []
-    if m.get("tuned_pass_rate") is not None and m.get("base_pass_rate") is not None:
-        delta_pr = float(m.get("pass_rate_delta", 0.0))
-        cards.append(
-            {
-                "label": "Pass Rate (Base → Tuned)",
-                "value": f"{float(m['base_pass_rate']) * 100:.1f}% → {float(m['tuned_pass_rate']) * 100:.1f}%",
-                "delta": f"{delta_pr * 100:+.1f} pp",
-                "tone": "pos" if delta_pr >= 0 else "neg",
-            }
-        )
-    elif m.get("tuned_pass_rate") is not None or m.get("base_pass_rate") is not None:
-        pr = m.get("tuned_pass_rate") if m.get("tuned_pass_rate") is not None else m.get("base_pass_rate")
-        cards.append({"label": "Pass Rate", "value": f"{float(pr) * 100:.1f}%", "tone": "pos"})
-
-    if m.get("tuned_mean_score") is not None and m.get("base_mean_score") is not None:
-        delta_s = float(m.get("score_delta", 0.0))
-        cards.append(
-            {
-                "label": "Mean Quality Score",
-                "value": f"{float(m['base_mean_score']):.3f} → {float(m['tuned_mean_score']):.3f}",
-                "delta": f"{delta_s:+.3f}",
-                "tone": "pos" if delta_s >= 0 else "neg",
-            }
-        )
-    elif m.get("tuned_mean_score") is not None or m.get("base_mean_score") is not None:
-        sc = m.get("tuned_mean_score") if m.get("tuned_mean_score") is not None else m.get("base_mean_score")
-        cards.append({"label": "Mean Quality Score", "value": f"{float(sc):.3f}"})
-
-    base_tps = m.get("base_mean_decode_tok_s")
-    tuned_tps = m.get("tuned_mean_decode_tok_s")
-    if base_tps is not None and tuned_tps is not None:
-        cards.append(
-            {
-                "label": "Decode Speed (tok/s)",
-                "value": f"{float(base_tps):.1f} → {float(tuned_tps):.1f}",
-                "delta": "Base → Tuned",
-            }
-        )
-    elif tuned_tps is not None or base_tps is not None:
-        tps = tuned_tps if tuned_tps is not None else base_tps
-        cards.append({"label": "Decode Speed", "value": f"{float(tps):.1f} tok/s"})
-
-    peak_vram = (
-        m["tuned_peak_vram_mb"]
-        if m.get("tuned_peak_vram_mb") is not None
-        else m.get("base_peak_vram_mb")
-    )
-    if peak_vram is not None:
-        cards.append({"label": "Peak GPU VRAM", "value": f"{float(peak_vram):.1f} MB"})
-
-    if cards:
-        rep.add_metrics("Prompt Benchmark", "Base vs. Fine-Tuned Summary", cards)
-
-    comp_df = bench_summary.comparison_df
-    if not comp_df.empty:
-        score_fig = build_llm_prompt_benchmark_score_chart(comp_df)
-        if score_fig is not None:
-            rep.add_section("Prompt Benchmark", "Quality Score Comparison")
-            rep.add_plotly(
-                "Prompt Benchmark",
-                "Quality Score Comparison",
-                score_fig,
-            )
-        speed_fig = build_llm_prompt_benchmark_speed_chart(comp_df)
-        if speed_fig is not None:
-            rep.add_section("Prompt Benchmark", "Decode Throughput Comparison")
-            rep.add_plotly(
-                "Prompt Benchmark",
-                "Decode Throughput Comparison",
-                speed_fig,
-            )
-
-        rep.add_label("Prompt Outputs", hide_label_badge=True)
-        rep.add_section("Prompt Outputs", "Side-by-Side Responses & Checks")
-        rep.add_df_as_table("Prompt Outputs", "Side-by-Side Responses & Checks", comp_df, max_rows=100)
-
-    return rep.render()
-
-
 def load_benchmark_prompts_file(path: str | Path) -> LLMPromptBenchmarkConfig:
     """Load a YAML or JSON prompt benchmark spec file cleanly."""
     p = Path(path)
@@ -682,6 +576,7 @@ def run_standalone_prompt_benchmark(
     hf_token_env: str | None = None,
     max_length: int = 2048,
     generate_fn: BenchmarkGenerateFn | None = None,
+    render_report_fn: Callable[..., tuple[Path, Path]] | None = None,
 ) -> PromptBenchmarkSummary:
     """Load a base CausalLM (plus optional LoRA/QLoRA adapter), run Base-vs-Tuned prompts, and render HTML report."""
     if not base_model.strip():
@@ -708,12 +603,8 @@ def run_standalone_prompt_benchmark(
             )
 
     has_adapter = adapter_dir is not None
-    if adapter_dir is not None and not Path(adapter_dir).is_dir():
-        raise DataError(
-            code="YAM-DAT-008",
-            origin=str(adapter_dir),
-            cause=f"LoRA/QLoRA adapter directory not found: {adapter_dir}",
-        )
+    if has_adapter and not Path(adapter_dir).is_dir():  # type: ignore[arg-type]
+        raise DataError(code="YAM-DAT-008", origin=str(adapter_dir), cause=f"LoRA/QLoRA adapter directory not found: {adapter_dir}")
 
     variants: list[VariantName] = (
         ["base", "tuned"]
@@ -819,7 +710,7 @@ def run_standalone_prompt_benchmark(
         base_model_name=base_model,
         generate_fn=generate_fn,
     )
-    html_p, _ = render_prompt_benchmark_report(summary, output_dir=output_dir)
-    summary.report_path = html_p
-    summary.artifacts["report_html"] = {"path": str(html_p), "sha256": sha256_file(html_p)}
+    if render_report_fn is not None:
+        html_p, _ = render_report_fn(summary, output_dir=output_dir)
+        summary.report_path, summary.artifacts["report_html"] = html_p, {"path": str(html_p), "sha256": sha256_file(html_p)}
     return summary

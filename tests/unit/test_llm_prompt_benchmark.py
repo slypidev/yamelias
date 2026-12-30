@@ -33,6 +33,7 @@ from yamelias.llm.benchmark import (
 )
 from yamelias.llm.formatting import format_instruction_prompt, truncate_instruction_prompt
 from yamelias.report.engine import merge_reports
+from yamelias.report.llm import render_prompt_benchmark_report
 
 
 class _FakeTensor:
@@ -489,6 +490,7 @@ class TestLLMPromptBenchmarkAndSFT(unittest.TestCase):
                 output_dir=root / "standalone_out",
                 adapter_dir=adapter_dir,
                 generate_fn=lambda p, v, s, c: "```python\ndef add(a, b):\n    return a + b\n```",
+                render_report_fn=render_prompt_benchmark_report,
             )
             self.assertIsNotNone(res.report_path)
             self.assertTrue(res.report_path.exists())

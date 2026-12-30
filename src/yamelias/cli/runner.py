@@ -165,6 +165,22 @@ def _execute_wordclouds_stage(
     }
 
 
+def _collect_cleaning_metadata(cfg: PipelineConfig) -> dict[str, Any]:
+    if not cfg.preprocessing.datasets:
+        return {}
+    from yamelias.preprocessing.registry import cleaning_metadata
+
+    by_dataset = {
+        (ds.source_name or Path(ds.file).stem): cleaning_metadata(ds)
+        for ds in cfg.preprocessing.datasets
+    }
+    meta: dict[str, Any] = {"cleaning_configs_by_dataset": by_dataset}
+    first, *others = list(by_dataset.values())
+    if all(other == first for other in others):
+        meta |= first
+    return meta
+
+
 def run_pipeline(
     config_path: str | Path,
     *,
@@ -392,17 +408,16 @@ def run_pipeline(
         summary["rag_metrics"] = rag_out["metrics"]
 
     if tracker is not None:
+        from yamelias.report.benchmark import render_benchmark_report
+
         bench_dir = run_dir / "benchmark"
         bench_json = tracker.write_json(run_dir / "benchmark.json")
-        bench_html, _ = tracker.render_report(bench_dir)
+        bench_html, _ = render_benchmark_report(tracker, bench_dir)
         artifacts_map["benchmark:summary"] = sha256_file(bench_json)
         summary["benchmark"] = str(bench_json)
         summary["reports"].append(str(bench_html))
 
-    if cfg.preprocessing.datasets:
-        from yamelias.preprocessing.registry import cleaning_metadata
-
-        model_metadata |= cleaning_metadata(cfg.preprocessing.datasets[0])
+    model_metadata |= _collect_cleaning_metadata(cfg)
 
     manifest_path = write_manifest(
         run_dir,

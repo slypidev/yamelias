@@ -121,6 +121,7 @@ def compare_runs_cmd(run_a: str, run_b: str, output_dir: str) -> None:
 @click.option("--text-column", default=None, help="Column of --input with the text. By default, the one used in training.")
 @click.option("--title-column", default=None, help='Column of --input with the title. By default, the one used in training; "" for none.')
 @click.option("--output", "output_path", default=None, type=click.Path(exists=False), help="Optional output file path.")
+@click.option("--cleaning-dataset", default=None, help="Dataset source name whose cleaning rules to use when training datasets differed.")
 @click.option("--no-clean", is_flag=True, help="Skip applying the training run's text cleaning config.")
 def predict_cmd(
     model_path: str,
@@ -130,6 +131,7 @@ def predict_cmd(
     text_column: str | None,
     title_column: str | None,
     output_path: str | None,
+    cleaning_dataset: str | None,
     no_clean: bool,
 ) -> None:
     """Run integrity-verified inference (applies training cleaning config by default)."""
@@ -159,6 +161,7 @@ def predict_cmd(
                 model_path=model_path,
                 manifest_path=manifest_path,
                 apply_cleaning=not no_clean,
+                cleaning_dataset=cleaning_dataset,
                 plugin_registry=plugin_registry,
             )
             if output_path:
@@ -176,6 +179,7 @@ def predict_cmd(
                 manifest_path=manifest_path,
                 output_path=output_path,
                 apply_cleaning=not no_clean,
+                cleaning_dataset=cleaning_dataset,
                 plugin_registry=plugin_registry,
             )
             click.echo(f"Predicted {len(df)} rows." + (f" Saved to {output_path}" if output_path else ""))
@@ -339,6 +343,7 @@ def llm_benchmark_cmd(
 
     from yamelias.core.config import LLMBenchmarkPrompt, LLMPromptBenchmarkConfig
     from yamelias.llm.benchmark import load_benchmark_prompts_file, run_standalone_prompt_benchmark
+    from yamelias.report.llm import render_prompt_benchmark_report
 
     if not prompts_file and not inline_prompts:
         click.echo("Provide either --prompts <file.yml> or at least one --prompt '...'.", err=True)
@@ -373,6 +378,7 @@ def llm_benchmark_cmd(
             requested_device=device,  # type: ignore[arg-type]
             hf_token_env=hf_token_env,
             max_length=max_length,
+            render_report_fn=render_prompt_benchmark_report,
         )
     except YameliasError as exc:
         click.echo(str(exc), err=True)
@@ -411,7 +417,7 @@ def benchmark_cmd(n_docs: int, device: str, n_jobs: int, output_dir: str | None)
     """Run a quick hardware & NLP throughput probe on this machine."""
     import json
 
-    from yamelias.core.benchmark import run_hardware_benchmark_probe
+    from yamelias.cli.benchmark import run_hardware_benchmark_probe
 
     result = run_hardware_benchmark_probe(
         n_docs=n_docs,

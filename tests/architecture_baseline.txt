@@ -2,15 +2,9 @@
 
 import classification/predict.py -> yamelias.preprocessing.registry
 import classification/predict.py -> yamelias.preprocessing.transforms
-import core/benchmark.py -> yamelias.preprocessing.transforms
-import core/benchmark.py -> yamelias.report.charts
-import core/benchmark.py -> yamelias.report.engine
-import core/splitting.py -> yamelias.preprocessing.transforms
-import llm/benchmark.py -> yamelias.report.charts
-import llm/benchmark.py -> yamelias.report.engine
 
 long llm/pipeline.py run_llm_finetuning = 351
-long cli/runner.py run_pipeline = 249
+long cli/runner.py run_pipeline = 248
 long classification/pipeline.py run_classification = 174
 long llm/pipeline.py _run_hf_causal_backend = 259
 long colab/runner.py generate_colab_notebook = 218
@@ -22,12 +16,9 @@ long llm/benchmark.py run_prompt_benchmark = 186
 long topic/pipeline.py run_topic_modeling = 159
 long report/comparator.py compare_runs = 173
 long topic/pipeline.py _run_nmf_topic_modeling = 153
-long llm/benchmark.py run_standalone_prompt_benchmark = 152
+long llm/benchmark.py run_standalone_prompt_benchmark = 149
 long llm/pipeline.py _run_hf_encoder_backend = 142
 long core/splitting.py split_train_test_leak_free = 131
 long rag/store.py LocalVectorStore.load = 116
-long core/benchmark.py RunBenchmarkTracker.render_report = 115
 long preprocessing/pipeline.py prepare_dataset = 104
-long core/benchmark.py run_hardware_benchmark_probe = 108
 long rag/generator.py _generate_openai_compatible = 108
-long llm/benchmark.py render_prompt_benchmark_report = 103

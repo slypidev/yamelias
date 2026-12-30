@@ -168,3 +168,78 @@ def _add_failures(report: ReportEngine, failures: pd.DataFrame) -> None:
     else:
         report.add_section(label, "Misclassified Examples")
         report.add_df_as_table(label, "Misclassified Examples", failures, max_rows=100)
+
+
+def _standalone_prompt_cards(metrics: dict[str, Any]) -> list[dict[str, Any]]:
+    cards: list[dict[str, Any]] = []
+    if (rates := _base_and_tuned(metrics, "pass_rate")) is not None:
+        delta_pr = float(metrics.get("pass_rate_delta", 0.0))
+        cards.append(
+            {
+                "label": "Pass Rate (Base → Tuned)",
+                "value": f"{rates[0] * 100:.1f}% → {rates[1] * 100:.1f}%",
+                "delta": f"{delta_pr * 100:+.1f} pp",
+                "tone": "pos" if delta_pr >= 0 else "neg",
+            }
+        )
+    elif (pr := metrics.get("tuned_pass_rate", metrics.get("base_pass_rate"))) is not None:
+        cards.append({"label": "Pass Rate", "value": f"{float(pr) * 100:.1f}%", "tone": "pos"})
+
+    if (scores := _base_and_tuned(metrics, "mean_score")) is not None:
+        delta_s = float(metrics.get("score_delta", 0.0))
+        cards.append(
+            {
+                "label": "Mean Quality Score",
+                "value": f"{scores[0]:.3f} → {scores[1]:.3f}",
+                "delta": f"{delta_s:+.3f}",
+                "tone": "pos" if delta_s >= 0 else "neg",
+            }
+        )
+    elif (sc := metrics.get("tuned_mean_score", metrics.get("base_mean_score"))) is not None:
+        cards.append({"label": "Mean Quality Score", "value": f"{float(sc):.3f}"})
+
+    if (speeds := _base_and_tuned(metrics, "mean_decode_tok_s")) is not None:
+        cards.append({"label": "Decode Speed (tok/s)", "value": f"{speeds[0]:.1f} → {speeds[1]:.1f}", "delta": "Base → Tuned"})
+    elif (tps := metrics.get("tuned_mean_decode_tok_s", metrics.get("base_mean_decode_tok_s"))) is not None:
+        cards.append({"label": "Decode Speed", "value": f"{float(tps):.1f} tok/s"})
+
+    peak_vram = metrics.get("tuned_peak_vram_mb", metrics.get("base_peak_vram_mb"))
+    if peak_vram is not None:
+        cards.append({"label": "Peak GPU VRAM", "value": f"{float(peak_vram):.1f} MB"})
+    return cards
+
+
+def render_prompt_benchmark_report(
+    bench_summary: Any,
+    *,
+    output_dir: str | Path,
+    title: str = "LLM Prompt & Code Benchmark Report",
+) -> tuple[Path, Path]:
+    """Render standalone autoescaped HTML + JSON report for Base-vs-Tuned prompt benchmarks."""
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    m = bench_summary.summary_metrics
+    rep = ReportEngine(title=title, output_dir=out_dir)
+    rep.add_label("Prompt Benchmark", hide_label_badge=True)
+
+    variants_str = " vs ".join(str(v) for v in m.get("variants_evaluated", []))
+    rep.add_section(
+        "Prompt Benchmark",
+        "Base vs. Fine-Tuned Summary",
+        description=f"Model: {m.get('base_model') or 'n/a'} · Variants: {variants_str} · Prompts: {m.get('prompts_evaluated', 0)}",
+    )
+    if cards := _standalone_prompt_cards(m):
+        rep.add_metrics("Prompt Benchmark", "Base vs. Fine-Tuned Summary", cards)
+
+    comp_df = bench_summary.comparison_df
+    if not comp_df.empty:
+        if (score_fig := build_llm_prompt_benchmark_score_chart(comp_df)) is not None:
+            rep.add_section("Prompt Benchmark", "Quality Score Comparison")
+            rep.add_plotly("Prompt Benchmark", "Quality Score Comparison", score_fig)
+        if (speed_fig := build_llm_prompt_benchmark_speed_chart(comp_df)) is not None:
+            rep.add_section("Prompt Benchmark", "Decode Throughput Comparison")
+            rep.add_plotly("Prompt Benchmark", "Decode Throughput Comparison", speed_fig)
+        rep.add_label("Prompt Outputs", hide_label_badge=True)
+        rep.add_section("Prompt Outputs", "Side-by-Side Responses & Checks")
+        rep.add_df_as_table("Prompt Outputs", "Side-by-Side Responses & Checks", comp_df, max_rows=100)
+    return rep.render()

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import re
 import unicodedata
@@ -25,6 +24,7 @@ from yamelias.core.language import (
     straighten_apostrophes,
     word_characters,
 )
+from yamelias.core.words import normalized_text_hash  # noqa: F401
 from yamelias.preprocessing.language import can_detect, matches_language
 
 _LOGGER = logging.getLogger(__name__)
@@ -274,12 +274,6 @@ def is_in_language(text: str, config: DatasetCleaningConfig) -> bool:
 
 def collapse_whitespace(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", text).strip()
-
-
-def normalized_text_hash(title: str | None, content: str | None) -> str:
-    """Return deterministic SHA-256 over normalized title + content for deduplication."""
-    joined = unicodedata.normalize("NFC", collapse_whitespace(f"{title or ''} {content or ''}")).lower()
-    return hashlib.sha256(joined.encode("utf-8")).hexdigest()
 
 
 def clean_text_pipeline(

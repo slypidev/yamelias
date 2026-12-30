@@ -166,6 +166,44 @@ class TestVerifiedPredict(unittest.TestCase):
                 predict_texts([], model_path=run_dir / "does_not_exist.joblib")
             self.assertEqual(ctx.exception.code, "YAM-RUN-006")
 
+    def test_predict_requires_cleaning_dataset_when_training_datasets_differ(self):
+        import json
+
+        from yamelias.core.errors import ConfigError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            model_path, manifest_path = _train_temp_model(run_dir)
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["model_metadata"] = {
+                "label_classes": manifest["model_metadata"]["label_classes"],
+                "cleaning_configs_by_dataset": {
+                    "news_a": {
+                        "cleaning_config": DatasetCleaningConfig(
+                            filter_language=False, lowercase=True, remove_stopwords=False
+                        ).model_dump(mode="json")
+                    },
+                    "news_b": {
+                        "cleaning_config": DatasetCleaningConfig(
+                            filter_language=False, lowercase=False, remove_stopwords=False
+                        ).model_dump(mode="json")
+                    },
+                },
+            }
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            with self.assertRaises(ConfigError) as err_ctx:
+                predict_texts(["doctors hospital vaccine"], model_path=model_path, manifest_path=manifest_path)
+            self.assertIn("cleaning_dataset", err_ctx.exception.hint or err_ctx.exception.cause)
+
+            preds = predict_texts(
+                ["doctors hospital vaccine"],
+                model_path=model_path,
+                manifest_path=manifest_path,
+                cleaning_dataset="news_a",
+            )
+            self.assertEqual(preds["predicted_label"].tolist(), ["real"])
+
 
 if __name__ == "__main__":
     unittest.main()

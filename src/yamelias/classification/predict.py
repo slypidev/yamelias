@@ -52,7 +52,53 @@ def _resolve_manifest_path(model_path: Path, manifest_path: str | Path | None) -
     )
 
 
-def _extract_cleaning_config(manifest: dict[str, Any]) -> DatasetCleaningConfig | None:
+def _resolve_dataset_cleaning_entry(
+    manifest: dict[str, Any],
+    *,
+    cleaning_dataset: str | None = None,
+) -> dict[str, Any] | None:
+    meta = manifest.get("model_metadata") or {}
+    by_ds = meta.get("cleaning_configs_by_dataset")
+    if isinstance(by_ds, dict) and by_ds:
+        if cleaning_dataset is not None:
+            if cleaning_dataset not in by_ds:
+                raise ConfigError(
+                    code="YAM-CFG-012",
+                    origin="--cleaning-dataset",
+                    cause=f"Unknown cleaning dataset '{cleaning_dataset}' in manifest.",
+                    hint=f"Available datasets: {', '.join(sorted(by_ds))}.",
+                )
+            entry = by_ds[cleaning_dataset]
+            return entry if isinstance(entry, dict) else None
+        entries = [v for v in by_ds.values() if isinstance(v, dict)]
+        if entries and all(e == entries[0] for e in entries[1:]):
+            return entries[0]
+        if len(entries) > 1:
+            raise ConfigError(
+                code="YAM-CFG-012",
+                origin="predict",
+                cause="Training datasets used different cleaning rules, so predict cannot guess which one to apply.",
+                hint=f"Pass cleaning_dataset / --cleaning-dataset ({', '.join(sorted(by_ds))}), or use --no-clean.",
+            )
+    elif cleaning_dataset is not None:
+        raise ConfigError(
+            code="YAM-CFG-012",
+            origin="--cleaning-dataset",
+            cause=f"Manifest has no per-dataset cleaning entries for '{cleaning_dataset}'.",
+            hint="Omit --cleaning-dataset for single-dataset or legacy manifests.",
+        )
+    return None
+
+
+def _extract_cleaning_config(
+    manifest: dict[str, Any],
+    *,
+    cleaning_dataset: str | None = None,
+) -> DatasetCleaningConfig | None:
+    resolved = _resolve_dataset_cleaning_entry(manifest, cleaning_dataset=cleaning_dataset)
+    if resolved is not None:
+        raw_clean = resolved.get("cleaning_config")
+        return DatasetCleaningConfig.model_validate(raw_clean) if isinstance(raw_clean, dict) else None
     meta = manifest.get("model_metadata") or {}
     raw_clean = meta.get("cleaning_config")
     if isinstance(raw_clean, dict):
@@ -65,8 +111,18 @@ def _extract_cleaning_config(manifest: dict[str, Any]) -> DatasetCleaningConfig 
     return None
 
 
-def _extract_cleaning_extras(manifest: dict[str, Any]) -> tuple[list[str], list[str]]:
+def _extract_cleaning_extras(
+    manifest: dict[str, Any],
+    *,
+    cleaning_dataset: str | None = None,
+) -> tuple[list[str], list[str]]:
     """Extract persisted ``extra_stopwords`` and required preprocessor plugin names."""
+    resolved = _resolve_dataset_cleaning_entry(manifest, cleaning_dataset=cleaning_dataset)
+    if resolved is not None:
+        return (
+            [str(w) for w in (resolved.get("extra_stopwords") or [])],
+            [str(p) for p in (resolved.get("preprocessor_plugins") or [])],
+        )
     meta = manifest.get("model_metadata") or {}
     extra_sw = [str(w) for w in (meta.get("extra_stopwords") or [])]
     if not extra_sw:
@@ -155,6 +211,8 @@ def load_verified_model_bundle(
     model_path: str | Path,
     *,
     manifest_path: str | Path | None = None,
+    cleaning_dataset: str | None = None,
+    load_cleaning: bool = True,
 ) -> VerifiedModelBundle:
     """Read ``.joblib`` bytes once, verify SHA-256 against ``manifest.json``, and return bundle."""
     m_path = Path(model_path)
@@ -213,8 +271,10 @@ def load_verified_model_bundle(
     model = joblib.load(io.BytesIO(raw_bytes))
     meta = manifest.get("model_metadata") or {}
     label_classes = [str(c) for c in (meta.get("label_classes") or [])]
-    cleaning_cfg = _extract_cleaning_config(manifest)
-    extra_stopwords, required_plugins = _extract_cleaning_extras(manifest)
+    cleaning_cfg = _extract_cleaning_config(manifest, cleaning_dataset=cleaning_dataset) if load_cleaning else None
+    extra_stopwords, required_plugins = (
+        _extract_cleaning_extras(manifest, cleaning_dataset=cleaning_dataset) if load_cleaning else ([], [])
+    )
     text_column, title_column = _extract_text_columns(manifest)
     return VerifiedModelBundle(
         model=model,
@@ -320,11 +380,17 @@ def predict_texts(
     model_path: str | Path,
     manifest_path: str | Path | None = None,
     apply_cleaning: bool = True,
+    cleaning_dataset: str | None = None,
     plugin_registry: PluginRegistry | None = None,
 ) -> pd.DataFrame:
     """Verify model integrity, apply training cleaning config, and predict labels."""
     # Always verify & load model BEFORE checking empty input so bad paths never report false success.
-    bundle = load_verified_model_bundle(model_path, manifest_path=manifest_path)
+    bundle = load_verified_model_bundle(
+        model_path,
+        manifest_path=manifest_path,
+        cleaning_dataset=cleaning_dataset,
+        load_cleaning=apply_cleaning,
+    )
     if apply_cleaning:
         _check_required_preprocessor_plugins(
             bundle.cleaning_config, bundle.required_plugins, plugin_registry
@@ -361,6 +427,7 @@ def predict_file(
     manifest_path: str | Path | None = None,
     output_path: str | Path | None = None,
     apply_cleaning: bool = True,
+    cleaning_dataset: str | None = None,
     plugin_registry: PluginRegistry | None = None,
 ) -> pd.DataFrame:
     """Run verified inference on a CSV/Excel/JSON/Parquet dataset and optionally save predictions.
@@ -368,7 +435,12 @@ def predict_file(
     Without ``text_column`` or ``title_column`` it reads the columns that the model was trained with.
     """
     df = read_input_file(input_path)
-    bundle = load_verified_model_bundle(model_path, manifest_path=manifest_path)
+    bundle = load_verified_model_bundle(
+        model_path,
+        manifest_path=manifest_path,
+        cleaning_dataset=cleaning_dataset,
+        load_cleaning=apply_cleaning,
+    )
     text_column = bundle.text_column if text_column is None else text_column
     if text_column not in df.columns:
         raise DataError(

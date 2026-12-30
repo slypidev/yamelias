@@ -11,7 +11,7 @@ import pandas as pd
 
 from yamelias.core.config import ClassificationConfig, LLMConfig
 from yamelias.core.errors import ConfigError, DataError
-from yamelias.preprocessing.transforms import normalized_text_hash
+from yamelias.core.words import normalized_text_hash
 
 _LOGGER = logging.getLogger(__name__)
 _REPEATED_TEXTS_HINT = (

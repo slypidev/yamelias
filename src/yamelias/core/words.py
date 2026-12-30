@@ -5,6 +5,7 @@ It works for any script that separates its words with spaces, and gives the same
 
 from __future__ import annotations
 
+import hashlib
 import re
 import unicodedata
 from functools import lru_cache
@@ -83,3 +84,12 @@ def has_word(text: str, word: str) -> bool:
 
 def split_sentences(text: str) -> list[str]:
     return [sentence for part in _SENTENCE_END_RE.split(text) if (sentence := part.strip())]
+
+
+_WS_RE = re.compile(r"\s+")
+
+
+def normalized_text_hash(title: str | None, content: str | None) -> str:
+    """Return deterministic SHA-256 over normalized title + content for deduplication."""
+    joined = unicodedata.normalize("NFC", _WS_RE.sub(" ", f"{title or ''} {content or ''}").strip()).lower()
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()
