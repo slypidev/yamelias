@@ -159,7 +159,7 @@ preprocessing:
         date_column: published_at    # Optional timestamp column for temporal splits
         stopwords: []
       prepare:
-        dropna: true
+        dropna: true                 # false keeps rows without a label, title or text cell (the label stays empty)
         drop_duplicates: true
         drop_cols: []
         unmapped_label_policy: error # error (fail loudly) | drop

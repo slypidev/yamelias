@@ -117,13 +117,13 @@ def prepare_dataset(df: pd.DataFrame, entry: DatasetEntryConfig) -> pd.DataFrame
     if prep.dropna:
         work = work.dropna(subset=required_cols).copy()
 
-    # 5. Case-insensitive label mapping with strict unmapped validation (fixes P6).
+    # 5. Case-insensitive label mapping with strict unmapped validation (fixes P6). Without dropna, missing stays missing.
     for col, raw_map in prep.mapping_data.items():
         if col not in work.columns:
             continue
         norm_map = {str(k).strip().lower(): v for k, v in raw_map.items()}
         normalized_series = work[col].astype(str).str.strip().str.lower()
-        unmapped_mask = ~normalized_series.isin(norm_map)
+        unmapped_mask = ~normalized_series.isin(norm_map) & (prep.dropna | work[col].notna())
         if unmapped_mask.any():
             unmapped_vals = sorted(work.loc[unmapped_mask, col].astype(str).unique().tolist())
             if prep.unmapped_label_policy == "error":
@@ -248,7 +248,7 @@ def preprocess_dataset(
     result_dict: dict[str, Any] = {
         "title": cleaned_title,
         "content": cleaned_content,
-        "label": work[label_col].astype(str).tolist(),
+        "label": work[label_col].astype(str).where(work[label_col].notna(), None).tolist(),
         "hashtags": hashtags_list,
         "mentions": mentions_list,
         "source_dataset": [source_name] * len(work),
@@ -326,7 +326,7 @@ def profile_dataset(
     word_counts_series = texts.str.split().str.len()
     word_counts_list = [int(v) for v in word_counts_series.tolist()]
     label_counts = (
-        sample[label_column].astype(str).value_counts().to_dict()
+        sample[label_column].astype(str).where(sample[label_column].notna(), "(no label)").value_counts().to_dict()
         if label_column in sample.columns
         else {}
     )

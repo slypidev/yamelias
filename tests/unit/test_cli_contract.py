@@ -313,6 +313,23 @@ class PreprocessCommand(ContractCase):
             self.assertEqual(error["code"], "YAM-DAT-003")
             self.assertIn("content_text", error["hint"])
 
+    def test_rows_kept_without_a_label_get_none(self) -> None:
+        rows = pd.read_csv("data.csv")
+        rows.loc[[0, 5], "label"] = None
+        rows.to_csv("data.csv", index=False)
+        mapping = "prepare.mapping_data={label: {real: true news, fake: hoax}}"
+        report = ("--set", "config.generate_report=true")
+        for extra in ((), ("--set", mapping), ("--set", mapping, "--set", "prepare.unmapped_label_policy=drop")):
+            args = (*self.QUICK, "--set", "prepare.dropna=false", *extra, *report)
+            result = self.json(preprocess_cli, "--input", "data.csv", *args, "--output-dir", "out")
+            self.assertEqual((result["rows"], result["rows_without_label"]), (12, 2))
+            self.assertEqual(list(result["labels"].values()), [5, 5])
+            self.assertEqual(pd.read_parquet(result["files"]["corpus"])["label"].isna().sum(), 2)
+            self.assertIn("(no label)", Path(result["files"]["report"]).read_text("utf-8"))
+        named = ("--set", "prepare.mapping_data={label: {real: real, fake: fake, nan: unknown}}")
+        result = self.json(preprocess_cli, "--input", "data.csv", *self.QUICK, "--set", "prepare.dropna=false", *named, "--output-dir", "out")
+        self.assertEqual(result["labels"], {"fake": 5, "real": 5, "unknown": 2})
+
     def test_a_report_is_written_when_asked(self) -> None:
         result = self.run_json(
             "--input", "data.csv", *self.QUICK, "--set", "config.generate_report=true", "--output-dir", "out"

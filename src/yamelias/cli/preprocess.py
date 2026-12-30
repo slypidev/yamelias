@@ -140,6 +140,7 @@ def preprocess(settings: PreprocessingConfig, output_dir: str | None, file_forma
     return {
         "rows": len(corpus),
         "labels": corpus["label"].value_counts().sort_index().to_dict(),
+        "rows_without_label": int(corpus["label"].isna().sum()),
         "sources": corpus["source_dataset"].value_counts(sort=False).to_dict(),
         "files": files,
     }
