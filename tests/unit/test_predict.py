@@ -204,6 +204,55 @@ class TestVerifiedPredict(unittest.TestCase):
             )
             self.assertEqual(preds["predicted_label"].tolist(), ["real"])
 
+    def test_collect_cleaning_metadata_disambiguates_duplicate_dataset_names(self):
+        import json
+
+        from yamelias.cli.runner import _collect_cleaning_metadata
+        from yamelias.core.config import DatasetEntryConfig, PipelineConfig, PreprocessingConfig
+        from yamelias.core.errors import ConfigError
+
+        cfg = PipelineConfig(
+            preprocessing=PreprocessingConfig(
+                enabled=True,
+                datasets=[
+                    DatasetEntryConfig(
+                        file="a/train.csv",
+                        config=DatasetCleaningConfig(filter_language=False, lowercase=True, remove_stopwords=False),
+                    ),
+                    DatasetEntryConfig(
+                        file="b/train.csv",
+                        config=DatasetCleaningConfig(filter_language=False, lowercase=False, remove_stopwords=False),
+                    ),
+                ],
+            )
+        )
+        meta = _collect_cleaning_metadata(cfg)
+        by_ds = meta["cleaning_configs_by_dataset"]
+        self.assertEqual(len(by_ds), 2)
+        self.assertNotIn("cleaning_config", meta)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            model_path, manifest_path = _train_temp_model(run_dir)
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["model_metadata"] = {
+                "label_classes": manifest["model_metadata"]["label_classes"],
+                **meta,
+            }
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            with self.assertRaises(ConfigError):
+                predict_texts(["doctors hospital vaccine"], model_path=model_path, manifest_path=manifest_path)
+
+            chosen = next(iter(by_ds))
+            preds = predict_texts(
+                ["doctors hospital vaccine"],
+                model_path=model_path,
+                manifest_path=manifest_path,
+                cleaning_dataset=chosen,
+            )
+            self.assertEqual(preds["predicted_label"].tolist(), ["real"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -87,6 +87,7 @@ def summarize_classification(
     split: SplitBundle,
     out_path: Path,
     adapter_dir: Path,
+    shared_split_details: dict[str, Any] | None = None,
 ) -> LLMRunResult:
     """Turn what the backend returned into metrics and files."""
     label_classes = [str(c) for c in split.label_encoder.classes_.tolist()]
@@ -105,11 +106,17 @@ def summarize_classification(
         **model_size_metrics(raw_out),
         **benchmark_metrics(prompt_benchmark),
     }
-    details = {
+    details: dict[str, Any] = {
         "label_classes": label_classes,
         "prompt": config.prompt.model_dump(mode="json"),
-        "split": config.split.model_dump(mode="json"),
+        "split": (
+            shared_split_details["split"]
+            if shared_split_details and "split" in shared_split_details
+            else config.split.model_dump(mode="json")
+        ),
     }
+    if shared_split_details is not None:
+        details["shared_split"] = shared_split_details
     result = save_run(out_path, adapter_dir, config, metrics, raw_out, prompt_benchmark, details=details)
     matrix = confusion_matrix(split.y_test.tolist(), y_test_pred, labels=list(range(len(label_classes))))
     result.confusion_matrix = [[int(v) for v in row] for row in matrix.tolist()]

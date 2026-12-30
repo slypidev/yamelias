@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -114,6 +116,7 @@ def _execute_llm_stage(
     backend_fn: Any = None,
     benchmark_generate_fn: Any = None,
     precomputed_split: SplitBundle | None = None,
+    shared_split_details: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from yamelias.llm.pipeline import run_llm_finetuning
     from yamelias.report.llm import render_llm_report
@@ -129,6 +132,7 @@ def _execute_llm_stage(
         backend_fn=backend_fn,
         benchmark_generate_fn=benchmark_generate_fn,
         precomputed_split=precomputed_split if use_shared else None,
+        shared_split_details=shared_split_details if use_shared else None,
     )
     return {
         "report": str(render_llm_report(llm_result, cfg.llm, llm_dir)),
@@ -199,10 +203,14 @@ def _collect_cleaning_metadata(cfg: PipelineConfig) -> dict[str, Any]:
         return {}
     from yamelias.preprocessing.registry import cleaning_metadata
 
-    by_dataset = {
-        (ds.source_name or Path(ds.file).stem): cleaning_metadata(ds)
-        for ds in cfg.preprocessing.datasets
-    }
+    raw_names = [ds.source_name or Path(ds.file).stem for ds in cfg.preprocessing.datasets]
+    counts = Counter(raw_names)
+    by_dataset: dict[str, Any] = {}
+    for idx, (ds, base) in enumerate(zip(cfg.preprocessing.datasets, raw_names), start=1):
+        key = base if counts[base] == 1 else f"{base} ({ds.file})"
+        if key in by_dataset:
+            key = f"{base}#{idx}"
+        by_dataset[key] = cleaning_metadata(ds)
     meta: dict[str, Any] = {"cleaning_configs_by_dataset": by_dataset}
     first, *others = list(by_dataset.values())
     if all(other == first for other in others):
@@ -331,14 +339,14 @@ def _prepare_shared_split(
     input_hash: str | None,
     summary: dict[str, Any],
     artifacts_map: dict[str, str],
-) -> SplitBundle | None:
+) -> tuple[SplitBundle | None, dict[str, Any] | None]:
     """Compute and persist one shared train/test split when ``runtime.shared_split`` is enabled."""
     if not cfg.runtime.shared_split or corpus_df is None:
-        return None
+        return None, None
     cls_active = "classification" in active
     llm_cls_active = "llm" in active and cfg.llm.task == "classification" and cfg.llm.data is None
     if not (cls_active or llm_cls_active):
-        return None
+        return None, None
     if cls_active and llm_cls_active:
         cls_cols = (cfg.classification.title_column, cfg.classification.content_column, cfg.classification.label_column)
         llm_cols = (cfg.llm.title_column, cfg.llm.content_column, cfg.llm.label_column)
@@ -349,6 +357,24 @@ def _prepare_shared_split(
                 cause="classification and llm stages use different text or label columns under runtime.shared_split=true.",
                 hint="Match title_column, content_column, and label_column across classification and llm, or disable runtime.shared_split.",
             )
+        if cfg.classification.split != cfg.llm.split:
+            raise ConfigError(
+                code="YAM-CFG-013",
+                origin="runtime.shared_split",
+                cause="classification and llm stages configure different split policies under runtime.shared_split=true.",
+                hint="Align classification.split and llm.split (strategy/date/cutoff), or set runtime.shared_split: false.",
+            )
+        overridden = [
+            f
+            for f in ("test_size", "elements", "balance_scope", "balance_strategy", "min_class_samples")
+            if getattr(cfg.classification, f) != getattr(cfg.llm, f)
+        ]
+        if overridden:
+            logging.getLogger(__name__).warning(
+                "runtime.shared_split=true uses classification's split for llm; overriding llm %s.",
+                ", ".join(overridden),
+            )
+    source_name = "classification" if cls_active else "llm"
     source_cfg = cfg.classification if cls_active else cfg.llm
     split = split_corpus(corpus_df, source_cfg, cfg.runtime.random_state)
     split_path = save_split_artifact(
@@ -357,6 +383,7 @@ def _prepare_shared_split(
         input_hash=input_hash,
         strategy=source_cfg.split.strategy,
         balance_scope=source_cfg.balance_scope,
+        min_class_samples=source_cfg.min_class_samples,
         random_state=cfg.runtime.random_state,
         text_columns={
             "title_column": source_cfg.title_column,
@@ -366,7 +393,17 @@ def _prepare_shared_split(
     )
     artifacts_map["shared_split"] = sha256_file(split_path)
     summary["shared_split"] = str(split_path)
-    return split
+    details = {
+        "source": source_name,
+        "artifact": str(split_path),
+        "split": source_cfg.split.model_dump(mode="json"),
+        "test_size": source_cfg.test_size,
+        "elements": source_cfg.elements,
+        "balance_scope": source_cfg.balance_scope,
+        "balance_strategy": source_cfg.balance_strategy,
+        "min_class_samples": source_cfg.min_class_samples,
+    }
+    return split, details
 
 
 def _execute_corpus_stages(
@@ -382,6 +419,7 @@ def _execute_corpus_stages(
     leaderboard_rows: list[dict[str, Any]],
     *,
     shared_split: SplitBundle | None,
+    shared_split_details: dict[str, Any] | None,
     use_spacy_topic: bool,
     llm_backend_fn: Any,
     llm_benchmark_generate_fn: Any,
@@ -404,6 +442,7 @@ def _execute_corpus_stages(
             backend_fn=llm_backend_fn,
             benchmark_generate_fn=llm_benchmark_generate_fn,
             precomputed_split=shared_split,
+            shared_split_details=shared_split_details,
         ),
         "rag": lambda rt: _execute_rag_stage(
             corpus_df, cfg, rt, run_dir, embed_fn=rag_embed_fn, rerank_fn=rag_rerank_fn, generate_fn=rag_generate_fn
@@ -532,7 +571,9 @@ def run_pipeline(
         summary["corpus_rows"] = len(corpus_df)
 
     input_hash = sha256_dataframe(corpus_df) if corpus_df is not None else model_metadata.get("llm_data_sha256")
-    shared_split = _prepare_shared_split(active, corpus_df, cfg, run_dir, input_hash, summary, artifacts_map)
+    shared_split, shared_split_details = _prepare_shared_split(
+        active, corpus_df, cfg, run_dir, input_hash, summary, artifacts_map
+    )
     if active - {"preprocessing"}:
         _execute_corpus_stages(
             active,
@@ -546,6 +587,7 @@ def run_pipeline(
             model_metadata,
             leaderboard_rows,
             shared_split=shared_split,
+            shared_split_details=shared_split_details,
             use_spacy_topic=use_spacy_topic,
             llm_backend_fn=llm_backend_fn,
             llm_benchmark_generate_fn=llm_benchmark_generate_fn,

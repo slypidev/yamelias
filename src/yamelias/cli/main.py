@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
 from contextlib import redirect_stdout
+from typing import NoReturn
 
 import click
 
 from yamelias.cli.step_command import json_text
 from yamelias.core.config import load_and_validate_config
-from yamelias.core.errors import YameliasError
+from yamelias.core.errors import ConfigError, StepExecutionError, YameliasError
 from yamelias.core.registry import BUILTIN_STEPS, list_steps
 
 
-def _emit_error(exc: YameliasError, as_json: bool) -> None:
+def _emit_error(exc: YameliasError, as_json: bool) -> NoReturn:
     if as_json:
         click.echo(json_text({"status": "error", "error": exc.to_dict()}))
     else:
@@ -21,21 +23,52 @@ def _emit_error(exc: YameliasError, as_json: bool) -> None:
     sys.exit(1)
 
 
+class _JsonCommand(click.Command):
+    """Top-level command that emits structured YAM-CFG-012 JSON on Click usage errors when ``--json`` is set."""
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        as_json = "--json" in args
+        try:
+            return super().parse_args(ctx, args)
+        except click.UsageError as exc:
+            if not as_json:
+                raise
+            hint = f"Use '{ctx.command_path} --help' to inspect valid arguments and options."
+            _emit_error(ConfigError(code="YAM-CFG-012", cause=exc.format_message(), hint=hint), as_json=True)
+
+
+def _run_cli_action[T](stage: str, as_json: bool, work: Callable[[], T]) -> T:
+    try:
+        if as_json:
+            with redirect_stdout(sys.stderr):
+                return work()
+        return work()
+    except YameliasError as exc:
+        _emit_error(exc, as_json)
+    except ModuleNotFoundError as exc:
+        hint = 'Install the required libraries: pip install -e ".[all]" -c requirements.txt'
+        _emit_error(StepExecutionError(code="YAM-RUN-000", stage=stage, cause=str(exc), hint=hint), as_json)
+    except Exception as exc:
+        if not as_json:
+            raise
+        _emit_error(
+            StepExecutionError(code="YAM-RUN-000", stage=stage, cause=f"{type(exc).__name__}: {exc}"),
+            as_json=True,
+        )
+
+
 @click.group()
 def cli() -> None:
     """yamelias: YAML-driven NLP experimentation pipeline."""
 
 
-@cli.command("validate")
+@cli.command("validate", cls=_JsonCommand)
 @click.argument("config_path", type=click.Path(exists=False))
 @click.option("--check-files", is_flag=True, help="Verify that configured dataset files exist.")
 @click.option("--json", "as_json", is_flag=True, help="Output structured JSON.")
 def validate_cmd(config_path: str, check_files: bool, as_json: bool) -> None:
     """Validate a pipeline YAML before executing any stage."""
-    try:
-        cfg = load_and_validate_config(config_path, check_files=check_files)
-    except YameliasError as exc:
-        _emit_error(exc, as_json)
+    cfg = _run_cli_action("validate", as_json, lambda: load_and_validate_config(config_path, check_files=check_files))
 
     enabled = [spec.name for spec in list_steps() if getattr(cfg, spec.config_section).enabled]
     if as_json:
@@ -56,7 +89,7 @@ def validate_cmd(config_path: str, check_files: bool, as_json: bool) -> None:
     )
 
 
-@cli.command("run")
+@cli.command("run", cls=_JsonCommand)
 @click.argument("config_path", type=click.Path(exists=False))
 @click.option(
     "--only",
@@ -76,22 +109,15 @@ def run_cmd(config_path: str, only_stage: str | None, benchmark: bool, as_json: 
     """Validate and execute all enabled pipeline stages (or one stage with --only)."""
     from yamelias.cli.runner import run_pipeline
 
-    try:
-        if as_json:
-            with redirect_stdout(sys.stderr):
-                result = run_pipeline(
-                    config_path,
-                    only_stage=only_stage,  # type: ignore[arg-type]
-                    benchmark=True if benchmark else None,
-                )
-        else:
-            result = run_pipeline(
-                config_path,
-                only_stage=only_stage,  # type: ignore[arg-type]
-                benchmark=True if benchmark else None,
-            )
-    except YameliasError as exc:
-        _emit_error(exc, as_json)
+    result = _run_cli_action(
+        "run",
+        as_json,
+        lambda: run_pipeline(
+            config_path,
+            only_stage=only_stage,  # type: ignore[arg-type]
+            benchmark=True if benchmark else None,
+        ),
+    )
 
     if as_json:
         click.echo(json_text({"status": "ok", **result}))
@@ -117,7 +143,7 @@ def merge_reports_cmd(report_paths: tuple[str, ...], output_dir: str) -> None:
     click.echo(f"Merged report written to {out_path}")
 
 
-@cli.command("compare-runs")
+@cli.command("compare-runs", cls=_JsonCommand)
 @click.argument("run_a", type=click.Path(exists=False))
 @click.argument("run_b", type=click.Path(exists=False))
 @click.option("--output-dir", default="merged_reports", show_default=True)
@@ -126,10 +152,7 @@ def compare_runs_cmd(run_a: str, run_b: str, output_dir: str, as_json: bool) -> 
     """Compare two experiment runs side by side (metrics, config diff, hashes)."""
     from yamelias.report.comparator import compare_runs
 
-    try:
-        res = compare_runs(run_a, run_b, output_dir=output_dir)
-    except YameliasError as exc:
-        _emit_error(exc, as_json)
+    res = _run_cli_action("compare-runs", as_json, lambda: compare_runs(run_a, run_b, output_dir=output_dir))
     if as_json:
         click.echo(
             json_text(
@@ -249,7 +272,7 @@ def colab_group() -> None:
     """Pack pipeline stages into private Google Colab notebooks (for colab-mcp or Colab UI)."""
 
 
-@colab_group.command("pack")
+@colab_group.command("pack", cls=_JsonCommand)
 @click.argument("config_path", type=click.Path(exists=False))
 @click.option(
     "--stage",
@@ -263,11 +286,11 @@ def colab_pack_cmd(config_path: str, stage: str, output_dir: str, as_json: bool)
     """Pack redacted config, data snapshot, and nbformat v4.5 notebook for private Colab / colab-mcp."""
     from yamelias.colab.runner import ColabStepRunner
 
-    try:
-        runner = ColabStepRunner()
-        bundle = runner.pack_step_bundle(config_path, stage=stage, output_dir=output_dir)  # type: ignore[arg-type]
-    except YameliasError as exc:
-        _emit_error(exc, as_json)
+    bundle = _run_cli_action(
+        "colab pack",
+        as_json,
+        lambda: ColabStepRunner().pack_step_bundle(config_path, stage=stage, output_dir=output_dir),  # type: ignore[arg-type]
+    )
     if as_json:
         click.echo(
             json_text(

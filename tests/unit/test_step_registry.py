@@ -151,6 +151,55 @@ class TestStepRegistryAndCliJson(unittest.TestCase):
             self.assertEqual(cmp_payload["status"], "ok")
             self.assertTrue(cmp_payload["same_input_hash"])
 
+    def test_top_level_cli_json_wraps_usage_and_unexpected_errors(self) -> None:
+        runner = CliRunner()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            latin1_path = root / "latin1.yml"
+            latin1_path.write_bytes(b"runtime:\n  experiments_dir: 'caf\xe9'\n")
+            existing_file = root / "blocker_file"
+            existing_file.write_text("not a dir", encoding="utf-8")
+
+            valid_cfg = root / "valid.yml"
+            valid_cfg.write_text(
+                yaml.safe_dump(
+                    {
+                        "runtime": {"experiments_dir": str(root / "exp"), "n_jobs": 1, "device": "cpu"},
+                        "storage": {"backend": "parquet", "path": str(root / "corpus.parquet")},
+                        "preprocessing": {"enabled": False},
+                        "wordclouds": {"enabled": False},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Non-UTF8 YAML -> YAM-RUN-000 JSON on stdout
+            r_latin1 = runner.invoke(cli, ["validate", str(latin1_path), "--json"])
+            self.assertEqual(r_latin1.exit_code, 1)
+            self.assertEqual(json.loads(r_latin1.stdout)["error"]["code"], "YAM-RUN-000")
+
+            # Directory passed as YAML -> YAM-RUN-000 JSON on stdout
+            r_dir = runner.invoke(cli, ["validate", str(root), "--json"])
+            self.assertEqual(r_dir.exit_code, 1)
+            self.assertEqual(json.loads(r_dir.stdout)["error"]["code"], "YAM-RUN-000")
+
+            # Click usage errors -> YAM-CFG-012 JSON on stdout with exit 1
+            r_bad_only = runner.invoke(cli, ["run", str(valid_cfg), "--only", "nope", "--json"])
+            self.assertEqual(r_bad_only.exit_code, 1)
+            self.assertEqual(json.loads(r_bad_only.stdout)["error"]["code"], "YAM-CFG-012")
+
+            r_missing_args = runner.invoke(cli, ["compare-runs", "--json"])
+            self.assertEqual(r_missing_args.exit_code, 1)
+            self.assertEqual(json.loads(r_missing_args.stdout)["error"]["code"], "YAM-CFG-012")
+
+            # Output path is an existing file -> YAM-RUN-000 JSON on stdout
+            r_colab_file = runner.invoke(
+                cli,
+                ["colab", "pack", str(valid_cfg), "--stage", "preprocessing", "--output-dir", str(existing_file), "--json"],
+            )
+            self.assertEqual(r_colab_file.exit_code, 1)
+            self.assertEqual(json.loads(r_colab_file.stdout)["error"]["code"], "YAM-RUN-000")
+
 
 if __name__ == "__main__":
     unittest.main()

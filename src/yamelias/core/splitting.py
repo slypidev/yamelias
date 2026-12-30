@@ -553,6 +553,7 @@ def save_split_artifact(
     input_hash: str | None = None,
     strategy: str = "stratified",
     balance_scope: str = "train_only",
+    min_class_samples: int = 1,
     random_state: int = 42,
     text_columns: dict[str, str | None] | None = None,
 ) -> Path:
@@ -563,6 +564,7 @@ def save_split_artifact(
         "schema_version": "1.0",
         "strategy": strategy,
         "balance_scope": balance_scope,
+        "min_class_samples": int(min_class_samples),
         "random_state": int(random_state),
         "input_hash": input_hash,
         "text_columns": text_columns or {},
@@ -637,7 +639,7 @@ def build_split_from_artifact(
     title_column: str | None,
     content_column: str,
     label_column: str,
-    min_class_samples: int = 1,
+    min_class_samples: int | None = None,
     expected_input_hash: str | None = None,
 ) -> SplitBundle:
     """Reconstruct a leak-checked ``SplitBundle`` from a saved shared split artifact."""
@@ -652,11 +654,24 @@ def build_split_from_artifact(
     if label_column not in df.columns:
         raise DataError(code="YAM-DAT-003", origin=label_column, cause=f"Label column '{label_column}' not found.")
 
+    effective_min = int(artifact.get("min_class_samples", 1)) if min_class_samples is None else int(min_class_samples)
     work, dropped_classes = drop_rare_classes(
         df.copy().reset_index(drop=True),
         label_column=label_column,
-        min_class_samples=min_class_samples,
+        min_class_samples=effective_min,
     )
+    if "dropped_classes" in artifact:
+        expected_dropped = {str(k): int(v) for k, v in (artifact.get("dropped_classes") or {}).items()}
+        if dropped_classes != expected_dropped:
+            raise DataError(
+                code="YAM-DAT-007",
+                origin="shared_split",
+                cause=(
+                    f"Dropped classes {dropped_classes} do not match saved split artifact {expected_dropped} "
+                    f"(min_class_samples={effective_min})."
+                ),
+                hint="Use the same min_class_samples and corpus that created shared_split.json.",
+            )
     idx_train, idx_test = _validate_artifact_indices(artifact, len(work))
     texts = compose_text_series(work, title_column=title_column, content_column=content_column)
     x_train = texts.iloc[idx_train].reset_index(drop=True)

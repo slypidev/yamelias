@@ -212,6 +212,7 @@ def run_llm_finetuning(
     backend_fn: Callable[..., dict[str, Any]] | None = None,
     benchmark_generate_fn: BenchmarkGenerateFn | None = None,
     precomputed_split: SplitBundle | None = None,
+    shared_split_details: dict[str, Any] | None = None,
 ) -> LLMRunResult:
     """Fine-tune an encoder or causal LLM via LoRA/QLoRA (classification or instruction SFT) + optional prompt benchmark."""
     out_path = Path(output_dir)
@@ -240,4 +241,5 @@ def run_llm_finetuning(
         split=plan.split,
         out_path=out_path,
         adapter_dir=adapter_dir,
+        shared_split_details=shared_split_details,
     )

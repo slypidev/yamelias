@@ -369,6 +369,146 @@ class TestLeaderboardAndSharedSplit(unittest.TestCase):
                 run_pipeline(cfg_path)
             self.assertEqual(ctx.exception.code, "YAM-CFG-013")
 
+    def test_shared_split_rejects_mismatched_split_policy_and_records_effective_llm_meta(self) -> None:
+        df = _sample_corpus(rows_per_class=10)
+        df["published_at"] = pd.date_range("2025-01-01", periods=len(df), freq="D").astype(str)
+
+        def fake_llm_backend(*, split: Any, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "y_train_pred": split.y_train.tolist(),
+                "y_test_pred": split.y_test.tolist(),
+                "train_seconds": 0.1,
+                "eval_seconds": 0.02,
+                "train_subword_tokens": 50,
+                "eval_subword_tokens": 20,
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corpus_path = root / "corpus.parquet"
+            df.to_parquet(corpus_path, index=False)
+
+            # Stratified classification + temporal LLM under shared_split must fail fast
+            mismatch_path = root / "mismatch_policy.yml"
+            mismatch_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "runtime": {
+                            "experiments_dir": str(root / "exp"),
+                            "n_jobs": 1,
+                            "device": "cpu",
+                            "shared_split": True,
+                        },
+                        "storage": {"backend": "parquet", "path": str(corpus_path)},
+                        "preprocessing": {"enabled": False},
+                        "wordclouds": {"enabled": False},
+                        "classification": {"enabled": True, "split": {"strategy": "stratified"}},
+                        "llm": {
+                            "enabled": True,
+                            "task": "classification",
+                            "split": {"strategy": "temporal", "date_column": "published_at"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError) as ctx:
+                run_pipeline(mismatch_path, llm_backend_fn=fake_llm_backend)
+            self.assertEqual(ctx.exception.code, "YAM-CFG-013")
+
+            # Aligned strategy with different test_size records effective split in llm_meta.json
+            aligned_path = root / "aligned.yml"
+            aligned_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "runtime": {
+                            "experiments_dir": str(root / "exp2"),
+                            "n_jobs": 1,
+                            "device": "cpu",
+                            "shared_split": True,
+                        },
+                        "storage": {"backend": "parquet", "path": str(corpus_path)},
+                        "preprocessing": {"enabled": False},
+                        "wordclouds": {"enabled": False},
+                        "classification": {
+                            "enabled": True,
+                            "test_size": 0.25,
+                            "balance_strategy": "none",
+                            "cv": {"method": "stratified_kfold", "parameters": {"n_splits": 2, "shuffle": True}},
+                            "search": {"method": "grid", "parameters": {"scoring": "f1_macro"}},
+                            "vectorizers": {"TfidfVectorizer": {"parameters": {"TfidfVectorizer__max_features": [50]}}},
+                            "models": {
+                                "lr": {
+                                    "name": "Logistic Regression",
+                                    "class_name": "LogisticRegression",
+                                    "parameters": {"clf__C": [1.0]},
+                                }
+                            },
+                        },
+                        "llm": {
+                            "enabled": True,
+                            "task": "classification",
+                            "mode": "encoder_classification",
+                            "base_model": "tiny-bert",
+                            "test_size": 0.4,
+                            "balance_strategy": "none",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            summary = run_pipeline(aligned_path, llm_backend_fn=fake_llm_backend)
+            llm_meta = json.loads((Path(summary["run_dir"]) / "llm" / "llm_meta.json").read_text(encoding="utf-8"))
+            self.assertIn("shared_split", llm_meta)
+            self.assertEqual(llm_meta["shared_split"]["source"], "classification")
+            self.assertAlmostEqual(llm_meta["shared_split"]["test_size"], 0.25)
+
+    def test_shared_split_artifact_uses_saved_min_class_samples_and_checks_dropped_classes(self) -> None:
+        df = _sample_corpus(rows_per_class=8)
+        df = pd.concat(
+            [
+                pd.DataFrame(
+                    [{"title": "Rare 0", "content": "Unique satire outlier post zero", "label": "satire", "source_dataset": "s"}]
+                ),
+                df,
+            ],
+            ignore_index=True,
+        )
+        cfg = ClassificationConfig(test_size=0.25, balance_strategy="none", min_class_samples=2)
+        orig = split_corpus(df, cfg, random_state=42)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact_path = save_split_artifact(
+                orig,
+                Path(tmp) / "shared_split.json",
+                strategy=cfg.split.strategy,
+                balance_scope=cfg.balance_scope,
+                min_class_samples=cfg.min_class_samples,
+                random_state=42,
+            )
+            payload = load_split_artifact(artifact_path)
+            # Reload without passing min_class_samples uses saved value and matches exact test rows
+            rebuilt = build_split_from_artifact(
+                df,
+                payload,
+                title_column=cfg.title_column,
+                content_column=cfg.content_column,
+                label_column=cfg.label_column,
+            )
+            self.assertEqual(rebuilt.x_test.tolist(), orig.x_test.tolist())
+
+            # Passing conflicting min_class_samples=1 fails cleanly instead of silently shifting indices
+            with self.assertRaises(DataError) as ctx:
+                build_split_from_artifact(
+                    df,
+                    payload,
+                    title_column=cfg.title_column,
+                    content_column=cfg.content_column,
+                    label_column=cfg.label_column,
+                    min_class_samples=1,
+                )
+            self.assertEqual(ctx.exception.code, "YAM-DAT-007")
+
     def test_compare_runs_consumes_unified_leaderboard_and_cli_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
