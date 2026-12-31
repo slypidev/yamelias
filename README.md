@@ -5,7 +5,7 @@
 <h1 align="center">yamelias</h1>
 
 <p align="center">
-  <strong>YAML-driven, leak-free NLP experimentation pipeline</strong><br/>
+  <strong>Leak-free NLP experiments, from one command or from YAML</strong><br/>
   Preprocessing · Topic Modeling (LDA &amp; NMF) · Classification (Optuna / Halving / Embeddings / Ensembles) · Deep Learning (MLP / TextCNN / BiLSTM / BiGRU) · LLM Fine-Tuning · RAG · Wordclouds · Standalone HTML Reports · Private Colab
 </p>
 
@@ -25,47 +25,116 @@ Everything runs on this computer by default. Workflow jobs can also go to [other
 
 ---
 
-## 2-Minute Local Quickstart (SQLite / Parquet — Zero MySQL Needed)
+## Three ways to use it
 
-**Requirements:** Python **3.12+**.
+All three run the same steps with the same settings. Choose by what you need:
+
+| You want to | Use | Start with |
+| :--- | :--- | :--- |
+| Do one thing, such as cleaning a file or training a classifier | **A step command** | [Only one step](#only-one-step) |
+| Run the built-in stages in order over one corpus | **A pipeline** (`pipeline.yml`) | [A pipeline](#a-pipeline) |
+| Compare variants, reuse finished jobs, or use several machines | **A workflow** (`jobs:`) | [A workflow](#a-workflow) |
+
+You can begin with one command and move to YAML later: each step command saves a `settings.yml` with its options.
+
+**More:** [step commands](#using-one-step-on-its-own) · [every setting](#annotated-yaml-configuration-reference) · [all commands](#cli-quick-reference) · [web page and editor](#watching-runs-in-the-browser) · [several machines](#running-jobs-on-several-machines) · [other languages](#texts-in-other-languages) · [plugins](#extending-with-plugins) · [limits](LIMITS.md)
+
+---
+
+## Quickstart
+
+You need Python **3.12+**. No database or GPU is needed.
 
 ```bash
-# 1. Install yamelias (core + preprocessing + topic + classification)
-# (-c uses the exact versions that were tested; leave it out to get the newest ones)
-pip install -e ".[all]" -c requirements.txt
-python -m spacy download en_core_web_sm
+git clone https://github.com/slypidev/yamelias.git
+cd yamelias
+pip install -e ".[all]" -c requirements.txt    # -c installs the exact versions that were tested
+python -m spacy download en_core_web_sm        # only for topic modeling in English
+```
 
-# Optional extras (install only what you need):
-pip install -e ".[optuna,embeddings]"
-pip install -e ".[llm]"   # LLM fine-tuning and prompt benchmarks
-pip install -e ".[dl]"    # Neural text classifiers with PyTorch
-pip install -e ".[rag]"   # RAG with sentence-transformers and FAISS
+`all` has cleaning, topics, classifiers and word clouds. Add the rest only if you need it:
+
+| Extra | Adds |
+| :--- | :--- |
+| `.[dl]` | Neural classifiers with PyTorch |
+| `.[llm]` | Language model fine-tuning and prompt benchmarks |
+| `.[rag]` | Search by meaning (word search needs no extra) |
+| `.[optuna,embeddings]` | Optuna search and sentence embeddings for classifiers |
+
+The examples use a `data/posts.csv` of yours with the columns `title`, `content_text` and `label`. Other names can be set in the options.
+
+### Only one step
+
+```bash
+yamelias-preprocess --input data/posts.csv --output-dir out/clean
+yamelias-classify --input out/clean/corpus.parquet --cleaned-with out/clean/settings.yml --output-dir out/models
+yamelias predict --model out/models/TfidfVectorizer_lr.joblib --text "A new text"
+```
+
+There is one command for each step. All have `--describe` (every option), `--check` (find problems without running) and `--json` ([details](#using-one-step-on-its-own)).
+
+### A pipeline
+
+Copy [`pipeline_example.yml`](pipeline_example.yml) to `pipeline.yml`, and set your file, columns and labels in it.
+
+```bash
+yamelias validate pipeline.yml --check-files
+yamelias run pipeline.yml
+yamelias run pipeline.yml --only classification    # one stage, with the corpus already prepared
+```
+
+### A workflow
+
+Save this as `workflow.yml`. Each job says which results it needs, so yamelias knows the order:
+
+```yml
+name: my-experiment
+
+jobs:
+  clean:
+    step: preprocessing
+    inputs:
+      files: [data/posts.csv]
+
+  clouds:
+    step: wordclouds
+    inputs:
+      data: {from: clean, output: corpus}
+
+  models:
+    step: classification
+    inputs:
+      data: {from: clean, output: corpus}
+      cleaned_with: {from: clean, output: settings}
+    with:
+      models:
+        logreg: {name: Logistic Regression, class: LogisticRegression, parameters: {clf__C: [0.5, 1, 2]}}
+        svm: {name: SVM, class: LinearSVC, parameters: {clf__C: [0.1, 1]}}
+      vectorizers:
+        TfidfVectorizer: {parameters: {TfidfVectorizer__max_features: [1000, 5000]}}
+
+  search:
+    step: rag
+    matrix: {retrieval.mode: [lexical, hybrid]}    # one job for each value
+    inputs:
+      data: {from: clean, output: corpus}
 ```
 
 ```bash
-# 2. Pre-flight validate your YAML before running heavy compute
-yamelias validate pipeline.yml --check-files
+yamelias run workflow.yml --check    # what would run, and what is already done
+yamelias run workflow.yml            # a second run reuses the jobs that did not change
+yamelias status experiments/my-experiment    # the state of each job (--json adds the full errors)
+yamelias serve workflow.yml          # watch it and edit it in the browser
+```
 
-# 3. Execute all enabled stages (writes manifest.json, models, and HTML/JSON reports)
-yamelias run pipeline.yml
+### Using the results
 
-# 4. Run one stage of the pipeline (preprocessing, topic_modeling, classification, llm, deep_learning, rag or wordclouds)
-yamelias run pipeline.yml --only classification
+Pipelines and workflows save each run in its own folder under `experiments/`.
 
-# Or use one step without any pipeline: see "Using one step on its own"
-yamelias-classify --input posts.csv --set content_column=text --check
-
-# 5. Integrity-verified inference on unseen texts or CSV/JSON/Parquet files
-yamelias predict \
-  --model experiments/run_.../classification/TfidfVectorizer_lr.joblib \
-  --text "Hospital doctors confirmed vaccine trial results"
-
-# 6. Ask questions against a RAG index saved by a run
-yamelias rag query --index experiments/run_.../rag/index --question "What did doctors say about the vaccine?"
-
-# 7. Merge reports or compare two experiment runs side by side
-yamelias-report merge experiments/run_A/classification/report_*.html experiments/run_A/topic_modeling/report_*.html
-yamelias-report compare experiments/run_A experiments/run_B
+```bash
+yamelias rag query --index <rag folder>/index --question "What did doctors say about the vaccine?"
+yamelias-report merge <report1.html> <report2.html>
+yamelias-report compare experiments/run_A experiments/run_B    # two runs of a pipeline
 ```
 
 ---
@@ -91,6 +160,9 @@ To run heavy Optuna, embedding, or multi-model searches on Google Colab **withou
 A misspelled option stops the run and suggests the right name. To share values between sections with YAML anchors, put them in a section whose name starts with `x-`, as in Docker Compose.
 
 Every configuration file is validated by Pydantic v2 (`yamelias validate`) before any stage executes. Literal plaintext passwords are rejected — always use `${ENV_VAR}` placeholders (see `.env.example`).
+
+<details>
+<summary><strong>Show every setting</strong></summary>
 
 ```yaml
 # 1. Runtime & bounded CPU budgeting (prevents nested-thread oversubscription)
@@ -345,15 +417,17 @@ colab:
   drive_root: MyDrive/yamelias       # Optional Google Drive folder for zero-local-disk persistence
 ```
 
+</details>
+
 ---
 
 ## CLI Quick Reference
 
 | Command | Purpose |
 | :--- | :--- |
-| `yamelias validate <config.yml> [--check-files] [--json]` | Validate a legacy pipeline or `jobs:` workflow (including composite templates and allowlisted plugins) before execution. |
-| `yamelias run <config.yml> [--only <stage>] [--check] [--resume <run>] [--no-cache] [--json]` | Run a legacy pipeline or a `jobs:` workflow with Overwatch staging, `.cache/` reuse, and `--resume`. `--check` previews cache hits without running compute. |
-| `yamelias status <run_dir_or_latest.json> [--json]` | Inspect workflow run status, job states, transfers, and errors from `events.jsonl`. |
+| `yamelias validate <config.yml> [--check-files] [--json]` | Validate a pipeline or a `jobs:` workflow (including composite templates and allowlisted plugins) before execution. |
+| `yamelias run <config.yml> [--only <stage>] [--check] [--resume <run>] [--no-cache] [--json]` | Run a pipeline or a `jobs:` workflow with Overwatch staging, `.cache/` reuse, and `--resume`. `--check` previews cache hits without running compute. |
+| `yamelias status <run or workflow folder> [--json]` | Inspect workflow run status, job states, transfers, and errors from `events.jsonl`. |
 | `yamelias serve [<workflow.yml>] [--check] [--json]` | Watch workflows and their runs in the browser, and start, cancel or resume them ([details](#watching-runs-in-the-browser)). |
 | `yamelias step <name> --enable-plugin <sel> [--input slot=path] [--output-dir <dir>]` | Run an allowlisted custom `step` plugin standalone (`--describe`, `--check`, `--set`, `--json`). |
 | `yamelias-preprocess --input <file> --output-dir <dir> [--set option=value]` | Clean and label files without a pipeline ([details](#using-one-step-on-its-own)). |
