@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import copy
+import datetime
 import http.client
 import json
 import os
 import random
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -199,6 +201,16 @@ class ReadTests(EditorCase):
         for text in ("\n".join([*lines, "jobs: {}"]), "jobs: &a {b: *a}"):
             self.write(text)
             self.assertIn("too many", editor.load_editor_document(self.path)["errors"][0]["cause"])
+
+    def test_merge_bombs_are_refused_at_once(self) -> None:
+        lines = ["x-0: &a0 {a: 1, b: 2}"]
+        lines += [f"x-{i}: &a{i} {{<<: [{', '.join([f'*a{i - 1}'] * 8)}]}}" for i in range(1, 13)]
+        self.write("\n".join([*lines, "jobs: {}"]))
+        start = time.perf_counter()
+        error = editor.load_editor_document(self.path)["errors"][0]
+        self.assertLess(time.perf_counter() - start, 1)
+        self.assertEqual(error["code"], "YAM-CFG-005")
+        self.assertIn("too many", error["cause"])
 
 
 class RoundTripTests(EditorCase):
@@ -397,6 +409,172 @@ class RoundTripTests(EditorCase):
                 editor.apply_graph_to_yaml(FLOW, {**self.graph(), **change})
 
 
+class TypeTests(unittest.TestCase):
+    """Editing one value never changes the type of the others."""
+
+    def edit(self, settings: str, change: Any) -> Any:
+        """Change the settings as a browser does, which only knows JSON and writes 1.0 as 1."""
+        text = f"jobs:\n  a:\n    step: classification\n    with:\n{settings}"
+        graph = editor._build_graph(yaml.safe_load(text), Path("flow.yml"), None)
+        graph = json.loads(json.dumps(graph).replace(".0,", ",").replace(".0}", "}").replace(".0]", "]"))
+        change(graph["nodes"][0]["with_config"])
+        return yaml.safe_load(editor.apply_graph_to_yaml(text, graph))["jobs"]["a"]["with"]
+
+    def assert_typed(self, value: Any, expected: Any) -> None:
+        self.assertEqual(repr(value), repr(expected))  # 1 == 1.0, but their texts are different
+
+    def test_number_keys(self) -> None:
+        for source in ("      clf__class_weight: [{0: 1.0, 1: 5.0}]\n", "      clf__class_weight:\n        - 0: 1.0\n          1: 5.0\n"):
+            value = self.edit(source, lambda m: m["clf__class_weight"][0].update({"1": 7.5}))
+            self.assert_typed(value, {"clf__class_weight": [{0: 1.0, 1: 7.5}]})
+            value = self.edit(source, lambda m: m["clf__class_weight"].append("balanced"))
+            self.assert_typed(value, {"clf__class_weight": [{0: 1.0, 1: 5.0}, "balanced"]})
+            value = self.edit(source, lambda m: m["clf__class_weight"].insert(0, {"0": 2, "1": 3}))
+            self.assert_typed(value["clf__class_weight"][1], {0: 1.0, 1: 5.0})
+
+    def test_whole_floats(self) -> None:
+        source = "      clf__max_features: [1.0]\n      n: 1\n"
+        value = self.edit(source, lambda m: m["clf__max_features"].append(0.5))
+        self.assert_typed(value, {"clf__max_features": [1.0, 0.5], "n": 1})
+        value = self.edit(source, lambda m: m["clf__max_features"].insert(0, "sqrt"))
+        self.assert_typed(value, {"clf__max_features": ["sqrt", 1.0], "n": 1})
+        value = self.edit(source, lambda m: m.update(n=1.0))
+        self.assert_typed(value, {"clf__max_features": [1.0], "n": 1.0})
+
+    def test_dates_and_infinity(self) -> None:
+        source = "      k: {day: 2020-01-02, at: 2020-01-02 03:04:05, top: .inf, low: -.inf, text: '2020-01-02', x: 1}\n"
+        day, at = datetime.date(2020, 1, 2), datetime.datetime(2020, 1, 2, 3, 4, 5)
+        kept = {"day": day, "at": at, "top": float("inf"), "low": float("-inf"), "text": "2020-01-02"}
+        value = self.edit(source, lambda m: m["k"].update(x=2))
+        self.assert_typed(value, {"k": {**kept, "x": 2}})
+        # A shared value is written again when only one of its users changes.
+        shared = "      a: &s {day: 2020-01-02, top: .inf, 0: 1.0, x: 1}\n      b: *s\n"
+        value = self.edit(shared, lambda m: m["b"].update(x=2))
+        self.assertEqual(value["a"], {"day": day, "top": float("inf"), 0: 1.0, "x": 1})
+        self.assert_typed(sorted(value["b"].items(), key=str), sorted({"day": day, "top": float("inf"), 0: 1.0, "x": 2}.items(), key=str))
+
+    def test_the_written_text_is_checked_with_its_types(self) -> None:
+        for text, target in (("a: 0", {"a": "0"}), ("a: 1", {"a": 1.0}), ("a: 1", {"a": True}), ("0: 1", {"0": 1}), ("a: '.inf'", {"a": float("inf")})):
+            with self.subTest(text=text, target=target):
+                self.assertFalse(editor._reads_as(text, target))
+                self.assertTrue(editor._reads_as(text, yaml.safe_load(text)))
+
+
+class CommentTests(EditorCase):
+    """Every comment stays with the value that it is about."""
+
+    def edit(self, settings: str, value: Any) -> str:
+        head = "jobs:\n  a:\n    step: llm\n    with:\n"
+        text = editor.apply_graph_to_yaml(head + settings, {"nodes": [{"id": "a", "with_config": value}]})
+        self.assertEqual(yaml.safe_load(text)["jobs"]["a"]["with"], value)
+        self.assertTrue(text.startswith(head))
+        return text.removeprefix(head)
+
+    def test_block_lists(self) -> None:
+        a, b, c = "        - a  # first\n", "        # about b\n        - b  # second\n", "        - {k: c}  # third\n"
+        top = "      l:  # all\n"
+        for items, expected in (
+            (["a", "x", "b", {"k": "c"}], a + "        - x\n" + b + c),
+            (["x", "a", "b", {"k": "c"}], "        - x\n" + a + b + c),
+            ([{"k": "c"}, "a", "b"], c + a + b),
+            (["b", "a", "x", {"k": "c"}], b + a + "        - x\n" + c),
+            ([{"k": "c"}, "b"], c + b),
+            (["a", {"k": "c"}], a + "        # about b\n" + c),
+        ):
+            for newline in ("\n", "\r\n"):
+                with self.subTest(items=items, newline=newline):
+                    head = "jobs:\n  a:\n    step: llm\n    with:\n"
+                    source = (head + top + a + b + c + "      z: 1\n").replace("\n", newline)
+                    graph = {"nodes": [{"id": "a", "with_config": {"l": items, "z": 1}}]}
+                    self.assertEqual(editor.apply_graph_to_yaml(source, graph), (head + top + expected + "      z: 1\n").replace("\n", newline))
+
+    def test_lists_of_wires(self) -> None:
+        source = FLOW.replace("{from: baseline, output: report}", "{from: baseline, output: report}  # classic")
+        source = source.replace("{from: bench, output: report}", "{from: bench, output: report}  # shared")
+        self.write(source)
+        graph = self.graph()
+        reports = node(graph, "all")["inputs"]["reports"]
+        reports.insert(0, reports.pop())
+        lines = ["        - {from: bench, output: report}  # shared", "        - {from: baseline, output: report}  # classic"]
+        self.assertIn("\n".join([*lines, "        - {from: tune, output: report}"]), editor.apply_graph_to_yaml(source, graph))
+
+    def test_flow_maps_and_lists_of_several_lines(self) -> None:
+        one, two, three = "        epochs: 3,  # three\n", "        size: 4,  # fits\n", "        lr: 1  # last\n"
+        source = "      o: {  # options\n" + one + two + three + "      }\n"
+        value = {"epochs": 3, "size": 4, "lr": 1}
+        for change, expected in (
+            ({"epochs": None}, two + three),
+            ({"size": None}, one + three),
+            ({"lr": None}, one + two),
+            ({"epochs": None, "lr": None}, two),
+            ({"size": 5}, one + two.replace("4", "5") + three),
+            ({"size": None, "new": 1}, one + "        lr: 1,  # last\n        new: 1\n"),
+        ):
+            with self.subTest(change=change):
+                new = {key: item for key, item in {**value, **change}.items() if item is not None}
+                self.assertEqual(self.edit(source, {"o": new}), "      o: {  # options\n" + expected + "      }\n")
+        a, b = "        a,  # one\n", "        b  # two\n"
+        source = "      l: [\n" + a + b + "      ]\n"
+        b_first = "        b,  # two\n" + a
+        self.assertEqual(self.edit(source, {"l": ["b", "a"]}), "      l: [\n" + b_first + "      ]\n")
+        self.assertEqual(self.edit(source, {"l": ["a", "x", "b"]}), "      l: [\n" + a + "        x,\n" + b + "      ]\n")
+
+    def test_a_merged_key_can_be_removed(self) -> None:
+        graph = self.graph()
+        del node(graph, "tune")["with_config"]["epochs"]
+        text = editor.apply_graph_to_yaml(FLOW, graph)
+        self.assert_lines(FLOW, text, removed=["      <<: *train"], added=["      learning_rate: 2.0e-05", "      preset: null"])
+        self.assertIn("      batch_size: 4   # fits in 8 GB\n    # keep this one last\n", text)
+        self.assertEqual(comments(text), comments(FLOW))
+        # Without the key of the job, the one of the `<<:` would come back.
+        source = FLOW.replace("      <<: *train\n", "      <<: *train  # base\n      epochs: 9  # more\n")
+        text = editor.apply_graph_to_yaml(source, graph)
+        self.assertEqual(comments(text), [comment for comment in comments(source) if comment != "# more"])
+        self.assertNotIn("epochs", yaml.safe_load(text)["jobs"]["tune"]["with"])
+
+    def test_a_job_can_be_renamed(self) -> None:
+        graph = self.graph()
+        node(graph, "tune").update(id="fine", original_id="tune")
+        expected = FLOW.replace("  tune:\n", "  fine:\n").replace("{from: tune,", "{from: fine,")
+        self.assertEqual(editor.apply_graph_to_yaml(FLOW, graph), expected)
+        # The same when the editor has already updated the wires.
+        for edge in graph["edges"]:
+            for end in ("source", "source_ref", "target"):
+                edge[end] = "fine" if edge[end] == "tune" else edge[end]
+        self.assertEqual(editor.apply_graph_to_yaml(FLOW, graph), expected)
+        # With another change at once, and the results of the job renamed too.
+        node(graph, "fine")["with_config"]["batch_size"] = 8
+        node(graph, "all").update(id="total", original_id="all")
+        text = editor.apply_graph_to_yaml(FLOW, graph)
+        self.assertEqual(text, expected.replace("size: 4 ", "size: 8 ").replace("  all:\n", "  total:\n").replace("from: all", "from: total"))
+        self.write(text)
+        self.assertTrue(editor.load_editor_document(self.path)["valid"])
+
+    def test_a_job_can_take_the_name_of_another(self) -> None:
+        text = "jobs:\n  a:  # A\n    step: llm\n  b:  # B\n    step: rag\n    needs: [a]  # wait\n"
+        swap = {"nodes": [{"id": "b", "original_id": "a"}, {"id": "a", "original_id": "b"}]}
+        swapped = "jobs:\n  b:  # A\n    step: llm\n  a:  # B\n    step: rag\n    needs: [b]  # wait\n"
+        self.assertEqual(editor.apply_graph_to_yaml(text, swap), swapped)
+        replaced = editor.apply_graph_to_yaml(text, {"nodes": [{"id": "b", "original_id": "a"}]})
+        self.assertEqual(replaced, "jobs:\n  b:  # A\n    step: llm\n")
+        for origins in (["ghost", None], ["a", "a"], [1, None]):
+            nodes = [{"id": name, "original_id": origin} for name, origin in zip("xy", origins)]
+            with self.subTest(origins=origins), self.assertRaisesRegex(ConfigError, "used only once"):
+                editor.apply_graph_to_yaml(text, {"nodes": nodes})
+
+    def test_unclear_changes_are_refused(self) -> None:
+        source = "      l:\n        - {k: 1, m: 2}  # one\n        - b\n"
+        with self.assertRaisesRegex(ConfigError, "without risking the rest"):
+            self.edit(source, {"l": ["b", {"k": 1, "m": 3}]})
+        source = "      o: {a: 1,  # one\n        b: 2,\n        # about c\n        c: 3}\n"
+        with self.assertRaisesRegex(ConfigError, "without risking the rest"):
+            self.edit(source, {"o": {"c": 3}})
+
+    def test_a_hash_inside_a_value_is_not_a_comment(self) -> None:
+        text = "a: 'x # no'  # one\nb: |  # two\n  # no\nc: x#no\n# three\nd: [1, # four\n  2]"
+        self.assertEqual([comment for _, comment in editor._comments(text)], ["# one", "# two", "# three", "# four"])
+
+
 class SaveTests(EditorCase):
     def save(self, **given: Any) -> dict[str, Any]:
         revision = editor.compute_yaml_revision(self.path.read_bytes())
@@ -478,9 +656,13 @@ class SaveTests(EditorCase):
         for disk, texts in (
             (FLOW, ["plugins: {enabled: [evil]}\n" + FLOW, "x-p: &p {plugins: {enabled: [evil]}}\n<<: *p\n" + FLOW]),
             (with_plugins, [FLOW, with_plugins.replace("[bad]", "[]"), with_plugins + "plugins: {enabled: [evil]}\n"]),
-            # A broken file still says which plugins it has.
-            (with_plugins + "x-broken: [", [FLOW]),
+            # Nobody can tell which plugins a broken file allows.
+            (with_plugins + "x-broken: [", [FLOW, with_plugins]),
             ("jobs: [\n" + with_plugins, [FLOW]),
+            ('x-note: "\nplugins: {enabled: [evil]}\n"\n' + FLOW + "x-broken: [", ["plugins: {enabled: [evil]}\n" + FLOW, FLOW]),
+            ('"\\x70lugins": {disabled: [bad]}\n' + FLOW + "x-broken: [", [FLOW, "plugins: {enabled: [evil]}\n" + FLOW]),
+            ('"plug\\\n  ins": {disabled: [bad]}\n' + FLOW + "x-broken: [", [FLOW]),
+            (FLOW + "x-broken: [", ["plugins: {}\n" + FLOW]),
         ):
             for text in texts:
                 with self.subTest(disk=disk[:20], text=text[:40]):
@@ -489,10 +671,25 @@ class SaveTests(EditorCase):
                         self.save(yaml_text=text)
                     validate.assert_not_called()  # it would load the plugins
                     self.assertEqual(self.path.read_bytes(), disk.encode())
-        self.write(with_plugins + "x-broken: [")
-        self.assertTrue(self.save(yaml_text=with_plugins)["valid"])
         self.write("x-broken: [\n" + FLOW)
         self.assertTrue(self.save(yaml_text=FLOW)["valid"])
+
+    def test_a_legacy_pipeline_is_never_overwritten(self) -> None:
+        for legacy in ("preprocessing: {datasets: []}  # mine\n", "db: {password: hunter2}\n"):
+            self.write(legacy)
+            for change in ({"yaml_text": FLOW}, {"graph": {"nodes": []}}):
+                with self.subTest(legacy=legacy, change=list(change)):
+                    with self.assertRaises(ConfigError) as caught:
+                        self.save(**change)
+                    self.assertEqual(caught.exception.code, "YAM-CFG-015")
+                    self.assertEqual(self.path.read_bytes(), legacy.encode())
+
+    def test_a_failed_write_leaves_no_temporary_file(self) -> None:
+        self.path.chmod(0o444)
+        self.addCleanup(self.path.chmod, 0o644)
+        with mock.patch.object(editor.os, "replace", side_effect=PermissionError("read-only")), self.assertRaisesRegex(OSError, "read-only"):
+            self.save(yaml_text=FLOW.replace("demo", "mine"))
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["bench.yml", "flow.yml"])
 
 
 class EditorApiTests(MonitorCase):
@@ -597,6 +794,13 @@ class EditorApiTests(MonitorCase):
             "legacy": "preprocessing: {datasets: []}\n",
             "not YAML": "jobs: [",
             "surrogate": "# \ud800\n" + FLOW,
+            "wrong bool": "x-a: !!bool maybe\n" + FLOW,
+            "wrong int": 'x-a: !!int ""\n' + FLOW,
+            "wrong date": "x-a: !!timestamp foo\n" + FLOW,
+            "wrong escape": 'x-a: "\\UFFFFFFFF"\n' + FLOW,
+            "half an emoji": FLOW.replace("name: demo", 'name: "\\ud800"'),
+            "huge hex": f"x-a: 0x{'f' * 5000}\n" + FLOW,
+            "huge int": f"x-a: {'9' * 5000}\n" + FLOW,
         }
         for name, text in changes.items():
             with self.subTest(name=name):

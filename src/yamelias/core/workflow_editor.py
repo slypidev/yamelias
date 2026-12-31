@@ -15,9 +15,11 @@ import math
 import os
 import re
 import shutil
+import stat
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -28,6 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic.errors import PydanticInvalidForJsonSchema
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
+from ruamel.yaml.error import YAMLError as RuamelYAMLError
 from ruamel.yaml.nodes import MappingNode, ScalarNode, SequenceNode
 from ruamel.yaml.representer import RoundTripRepresenter
 from ruamel.yaml.resolver import VersionedResolver
@@ -57,6 +60,7 @@ from yamelias.core.workflow import (
 
 # A short YAML with nested aliases can describe billions of values.
 MAX_VALUES = 200_000
+MAX_NODES = 50_000  # with a copy for each alias
 MAX_DEPTH = 60
 
 # Field of a job in the graph -> its key in the YAML, in the order used to write a new job.
@@ -75,7 +79,7 @@ _JOB_FIELDS: dict[str, str] = {
     "redact_samples": "redact_samples",
 }
 # What the graph shows of a job, but that comes from somewhere else.
-_NODE_INFO = frozenset({"id", "kind", "ports", "composite_summary"})
+_NODE_INFO = frozenset({"id", "original_id", "kind", "ports", "composite_summary"})
 _GRAPH_KEYS = frozenset(
     {"name", "workflow_path", "storage_roots", "save", "runtime", "plugins", "template", "nodes", "edges"}
 )
@@ -199,6 +203,10 @@ def compute_yaml_revision(raw_bytes: bytes) -> str:
     return hashlib.sha256(raw_bytes).hexdigest()
 
 
+def _too_many() -> ConfigError:
+    return ConfigError(code="YAM-CFG-005", origin="workflow", cause="The workflow has too many or too deeply nested values.")
+
+
 def _check_size(value: Any) -> None:
     """Refuse values that would take forever to copy, such as a YAML alias that contains itself."""
     count = 0
@@ -207,7 +215,7 @@ def _check_size(value: Any) -> None:
         item, depth = pending.pop()
         count += 1
         if count > MAX_VALUES or depth > MAX_DEPTH:
-            raise ConfigError(code="YAM-CFG-005", origin="workflow", cause="The workflow has too many or too deeply nested values.")
+            raise _too_many()
         if isinstance(item, dict | list):
             children = item.values() if isinstance(item, dict) else item
             pending.extend((child, depth + 1) for child in children)
@@ -233,26 +241,185 @@ def _plain(value: Any) -> Any:
     return value if value is None or isinstance(value, str | int | float) else str(value)
 
 
-def _same(a: Any, b: Any) -> bool:
-    """Compare plain values. Browsers write 1.0 as 1, but true is never 1."""
-    if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(_same(a[key], b[key]) for key in a)
-    if isinstance(a, list) and isinstance(b, list):
-        return len(a) == len(b) and all(map(_same, a, b))
-    return isinstance(a, bool) == isinstance(b, bool) and bool(a == b)
+def _same(old: Any, new: Any) -> bool:
+    """Compare a plain value of the file with one of a request.
+
+    Browsers write 1.0 as 1, so that is not a change. But 1.0 instead of 1 is, and true is never 1.
+    """
+    if isinstance(old, dict) and isinstance(new, dict):
+        return old.keys() == new.keys() and all(_same(old[key], new[key]) for key in old)
+    if isinstance(old, list) and isinstance(new, list):
+        return len(old) == len(new) and all(map(_same, old, new))
+    if isinstance(old, int) and isinstance(new, float):
+        return False
+    return isinstance(old, bool) == isinstance(new, bool) and bool(old == new)
 
 
-def _parse_yaml(text: str) -> dict[str, Any]:
-    """Read YAML text exactly as `yamelias run` does."""
+def _identical(a: Any, b: Any) -> bool:
+    """Compare two values read from YAML, with the types of everything inside: 1, 1.0, true and "1" are different."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        if len(a) != len(b) or {(type(key), key) for key in a} != {(type(key), key) for key in b}:
+            return False
+        return all(_identical(a[key], b[key]) for key in a)
+    if isinstance(a, list | tuple):
+        return len(a) == len(b) and all(map(_identical, a, b))
+    return bool(a == b) or (isinstance(a, float) and math.isnan(a) and math.isnan(b))
+
+
+def _canonical(value: Any) -> Any:
+    """Return a plain value where 1.0 is 1, to look for the same item in two lists."""
+    if isinstance(value, dict):
+        return {key: _canonical(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_canonical(item) for item in value]
+    return int(value) if isinstance(value, float) and value.is_integer() else value
+
+
+def _alike(old: Any, new: Any) -> int:
+    """Count what two items have in common. Wires from different jobs are different items."""
+    if isinstance(old, dict) and isinstance(new, dict):
+        if old.get("from") != new.get("from"):
+            return 0
+        return sum(1 + (old[key] == new[key]) for key in old if key in new)
+    if isinstance(old, list) and isinstance(new, list):
+        return sum(item in new for item in old)
+    return 0
+
+
+def _align(old: list[Any], new: list[Any], *, loose: bool = False) -> list[int | None]:
+    """Return which old item each new one is: the same value, or one that was changed in its place.
+
+    ``loose`` also finds the changed items when others were added or removed next to them, which is only a guess.
+    """
+    olds, news = _canonical(_plain(old)), _canonical(_plain(new))
+    texts = [[json.dumps(item, sort_keys=True) for item in items] for items in (olds, news)]
+    found: list[int | None] = [None] * len(new)
+    blocks = []
+    for kind, i1, i2, j1, j2 in difflib.SequenceMatcher(None, *texts, autojunk=False).get_opcodes():
+        if kind == "equal":
+            found[j1:j2] = range(i1, i2)
+        else:
+            blocks.append((range(i1, i2), range(j1, j2)))
+    free: dict[str, list[int]] = {}
+    for i in sorted({i for items, _ in blocks for i in items}, reverse=True):
+        free.setdefault(texts[0][i], []).append(i)
+    for j in (j for _, items in blocks for j in items):
+        if free.get(texts[1][j]):
+            found[j] = free[texts[1][j]].pop()  # it was moved
+    left = {i for items in free.values() for i in items}
+
+    def pair_in_place(*, alike: bool) -> None:
+        for before, after in blocks:
+            olds_left, news_left = [i for i in before if i in left], [j for j in after if found[j] is None and j not in guesses]
+            if len(olds_left) != len(news_left):
+                continue
+            for i, j in zip(olds_left, news_left):
+                is_text = not isinstance(olds[i], dict | list) and not isinstance(news[j], dict | list)
+                if not alike or is_text or _alike(olds[i], news[j]):
+                    found[j] = i
+                    left.discard(i)
+
+    guesses: dict[int, int] = {}
+    pair_in_place(alike=True)
+    for j in range(len(new)):
+        if found[j] is None and left:
+            best = max(sorted(left), key=lambda i: _alike(olds[i], news[j]))
+            if _alike(olds[best], news[j]):
+                guesses[j] = best
+                left.discard(best)
+    pair_in_place(alike=False)
+    if loose:
+        for j, i in guesses.items():
+            found[j] = i
+    return found
+
+
+def _overlap(old: Any, new: Any) -> bool:
+    """Return True when a value still has something of the old one."""
+    if isinstance(old, dict) and isinstance(new, dict):
+        return bool(old.keys() & new.keys())
+    if isinstance(old, list) and isinstance(new, list):
+        return any(i is not None for i in _align(old, new, loose=True))
+    return False
+
+
+def _typed(old: Any, new: Any) -> Any:
+    """Give plain values the types of the file. JSON has no dates, infinite numbers or keys that are not text."""
+    if _same(_plain(old), new):
+        return old
+    if isinstance(old, dict) and isinstance(new, dict):
+        names = {str(key): key for key in old}
+        if len(names) != len(old):
+            raise _cannot_write()  # such as `1` and `"1"`: JSON cannot tell which one changed
+        return {names.get(key, key): _typed(old[names[key]], item) if key in names else item for key, item in new.items()}
+    if isinstance(old, list) and isinstance(new, list):
+        sources = _align(old, new, loose=True)
+        return [item if i is None else _typed(old[i], item) for i, item in zip(sources, new)]
+    return new
+
+
+# What PyYAML raises with a wrong value, such as `!!bool maybe`, `!!int ""` or `"\UFFFFFFFF"`.
+_YAML_ERRORS = (
+    yaml.YAMLError,
+    ArithmeticError,
+    AttributeError,
+    LookupError,
+    RecursionError,
+    TypeError,
+    ValueError,
+)
+
+
+def _check_nodes(root: Any) -> None:
+    """Refuse a YAML bomb before reading its values: each alias and each `<<:` counts as a copy of what it repeats."""
+    sizes: dict[int, tuple[int, int]] = {}
+    parents: set[int] = set()
+    pending = [(root, False)]
+    while pending:
+        node, is_counted = pending.pop()
+        if id(node) in sizes:
+            continue
+        children = node.value if isinstance(node, yaml.SequenceNode) else []
+        if isinstance(node, yaml.MappingNode):
+            children = [part for pair in node.value for part in pair]
+        if not is_counted:
+            if id(node) in parents:
+                raise _too_many()  # a value that contains itself
+            parents.add(id(node))
+            pending += [(node, True), *((child, False) for child in children)]
+            continue
+        size = 1 + sum(sizes[id(child)][0] for child in children)
+        depth = 1 + max((sizes[id(child)][1] for child in children), default=-1)
+        if size > MAX_NODES or depth > MAX_DEPTH:
+            raise _too_many()
+        sizes[id(node)] = size, depth
+        parents.remove(id(node))
+
+
+def _load_yaml(text: str) -> dict[str, Any]:
+    """Read YAML text as ``yaml.safe_load`` does, but refusing what would take forever."""
     try:
-        raw = yaml.safe_load(text)
-    except (yaml.YAMLError, ValueError, RecursionError) as exc:
+        loader = yaml.SafeLoader(text)
+        root = loader.get_single_node()
+        if root is not None:
+            _check_nodes(root)
+        raw = None if root is None else loader.construct_document(root)
+        # An answer cannot have a number with thousands of digits or half of an emoji.
+        json.dumps(_plain(raw), ensure_ascii=False).encode("utf-8")
+    except _YAML_ERRORS as exc:
         raise ConfigError(
             code="YAM-CFG-005", origin="workflow", cause=f"Invalid YAML syntax: {exc}", hint="Fix it in the YAML view."
         ) from exc
     if not isinstance(raw, dict):
         raise ConfigError(code="YAM-CFG-001", origin="workflow", cause="The root of a workflow must be a mapping.")
-    _check_size(raw)
+    return raw
+
+
+def _parse_yaml(text: str) -> dict[str, Any]:
+    """Read YAML text exactly as `yamelias run` does."""
+    raw = _load_yaml(text)
     _check_literal_passwords(raw)
     return raw
 
@@ -530,6 +697,84 @@ def _wire(job: dict[str, Any], node: dict[str, Any], key: tuple[Any, ...], *, ad
         del job["inputs"]
 
 
+def _rename_ref(ref: Any, renames: dict[str, str]) -> Any:
+    if not isinstance(ref, str):
+        return ref
+    job, bracket, cell = ref.partition("[")  # `train[lr=0.1]` is one cell of `train`
+    return renames.get(job, job) + bracket + cell
+
+
+def _rename_wires(value: Any, renames: dict[str, str]) -> Any:
+    """Copy a value with every ``{from, output}`` inside it pointing to the new names."""
+    if not renames:
+        return value
+    if isinstance(value, list):
+        return [_rename_wires(item, renames) for item in value]
+    if not isinstance(value, dict):
+        return value
+    is_wire = "from" in value and "output" in value
+    return {key: _rename_ref(item, renames) if is_wire and key == "from" else _rename_wires(item, renames) for key, item in value.items()}
+
+
+def _rename_job_refs(job: Any, renames: dict[str, str]) -> Any:
+    """Point the ``inputs`` and the ``needs`` of a job or a node to the new names."""
+    if not isinstance(job, dict):
+        return job
+    job = {key: _rename_wires(value, renames) if key == "inputs" else value for key, value in job.items()}
+    if "needs" in job:
+        needs = job["needs"]
+        job["needs"] = [_rename_ref(need, renames) for need in needs] if isinstance(needs, list) else _rename_ref(needs, renames)
+    return job
+
+
+def _renames(raw: dict[str, Any], graph: dict[str, Any]) -> dict[str, str]:
+    """Return the jobs with a new name: those whose node says its ``original_id``."""
+    nodes = graph.get("nodes")
+    renames: dict[str, str] = {}
+    origins: set[str] = set()
+    for node in nodes if isinstance(nodes, list) else ():
+        if not isinstance(node, dict) or node.get("original_id") is None or not isinstance(node.get("id"), str):
+            continue
+        origin = node["original_id"]
+        if not isinstance(origin, str) or origin not in raw["jobs"] or origin in origins:
+            raise _bad_graph(f"graph.nodes.{node['id']}.original_id", "It must be the id of a job of the file, used only once.")
+        origins.add(origin)
+        if origin != node["id"]:
+            renames[origin] = node["id"]
+    return renames
+
+
+def _renamed_document(raw: dict[str, Any], renames: dict[str, str]) -> dict[str, Any]:
+    """Return the values of the file as if the jobs already had their new names."""
+    if not renames:
+        return raw
+    taken = set(renames.values())
+    jobs = {
+        renames.get(job_id, job_id): _rename_job_refs(job, renames)
+        for job_id, job in raw["jobs"].items()
+        if job_id in renames or job_id not in taken
+    }
+    return {**{key: _rename_wires(raw[key], renames) if key in ("save", "outputs") else raw[key] for key in raw}, "jobs": jobs}
+
+
+def _renamed_graph(graph: dict[str, Any], renames: dict[str, str]) -> dict[str, Any]:
+    """Update the wires that still use the old name of a job, when no other job has that name now."""
+    nodes = graph.get("nodes")
+    used = {node.get("id") for node in nodes if isinstance(node, dict)} if renames and isinstance(nodes, list) else set()
+    renames = {old: new for old, new in renames.items() if old not in used}
+    if not renames:
+        return graph
+    graph = {key: _rename_wires(value, renames) if key in ("save", "template") else value for key, value in graph.items()}
+    graph["nodes"] = [_rename_job_refs(node, renames) for node in graph["nodes"]]
+    if isinstance(graph.get("edges"), list):
+        ends = ("source", "source_ref", "target")
+        graph["edges"] = [
+            {key: _rename_ref(value, renames) if key in ends else value for key, value in edge.items()} if isinstance(edge, dict) else edge
+            for edge in graph["edges"]
+        ]
+    return graph
+
+
 def _target_jobs(old: dict[str, Any], graph: dict[str, Any]) -> dict[str, Any]:
     """Return the jobs that the YAML must have.
 
@@ -570,7 +815,7 @@ def _target_document(raw: dict[str, Any], graph: dict[str, Any]) -> dict[str, An
     if "plugins" in graph and _plugins({"plugins": graph["plugins"]}) != _plugins(raw):
         raise _plugin_change()
     doc = _plain(raw)
-    if "template" in graph and not _same(graph["template"], _template(doc)):
+    if "template" in graph and not _same(_template(doc), graph["template"]):
         raise _bad_graph("graph.template", "The inputs and outputs of a template can only be changed in the YAML view.")
     target = {**doc, "jobs": _target_jobs(doc["jobs"], graph)}
     if "name" in graph and ("name" in doc or graph["name"] != Path(str(graph.get("workflow_path", ""))).stem):
@@ -583,7 +828,7 @@ def _target_document(raw: dict[str, Any], graph: dict[str, Any]) -> dict[str, An
             if _FIXED_RUNTIME in new and new[_FIXED_RUNTIME] != old.get(_FIXED_RUNTIME):
                 raise _bad_graph(f"graph.runtime.{_FIXED_RUNTIME}", "The folder of the runs can only be changed in the YAML view.")
             new = {**new, **{key: old[key] for key in (_FIXED_RUNTIME,) if key in old}}
-        if _same(new, old):
+        if _same(old, new):
             continue
         if new:
             target[name] = new
@@ -662,22 +907,91 @@ class _Child:
     alias: bool
     start: int
     end: int
-    key: str = ""
+    key: Any = ""
     key_node: Any = None
 
     @property
     def is_merge(self) -> bool:
         return self.key_node is not None and str(self.key_node.tag).endswith(":merge")
 
+    @property
+    def is_block(self) -> bool:
+        return not self.alias and not isinstance(self.node, ScalarNode) and not self.node.flow_style
+
+
+# Start and end of the text of each entry of a mapping or a list, with its key or its dash.
+_Spans = list[tuple[int, int]]
+_Edit = tuple[int, int, str]
+
+_COMMENT = re.compile(r"#[^\r\n]*")
+# What may follow an entry of a `{...}` or `[...]` that has a line for itself.
+_FLOW_TAIL = re.compile(r"[ \t]*(,?)[ \t]*(?:#[^\r\n]*)?(?=\r?\n)")
+_BEFORE_DASH = re.compile(r"(?:\s|#[^\n]*|[&!]\S*)*+")
+
+
+def _cannot_write() -> ConfigError:
+    return ConfigError(
+        code="YAM-CFG-012",
+        origin="graph",
+        cause="This change cannot be written without risking the rest of the file.",
+        hint="Make it in the YAML view.",
+    )
+
+
+def _comments(text: str) -> list[tuple[int, str]]:
+    """Return the position and the text of every comment. A `#` inside a value is not one."""
+    found: list[tuple[int, str]] = []
+    position = 0
+    for token in yaml.scan(text, Loader=yaml.SafeLoader):
+        start, end = token.start_mark.index, token.end_mark.index
+        if end <= position:
+            continue
+        gaps = [(position, start)]
+        if isinstance(token, yaml.ScalarToken) and token.style in ("|", ">"):
+            gaps.append((start, text.find("\n", start, end)))  # `|  # comment`
+        found += [(match.start(), match.group().rstrip()) for gap in gaps for match in _COMMENT.finditer(text, *gap)]
+        position = end
+    return found + [(match.start(), match.group().rstrip()) for match in _COMMENT.finditer(text, position)]
+
+
+def _key_value(key: Any) -> Any:
+    """Return a key with the type that PyYAML gives it: `0`, `"0"` and `false` are different keys."""
+    tag = str(key.tag)
+    if not isinstance(key, ScalarNode):
+        raise _cannot_write()
+    if tag.endswith((":str", ":merge", ":value")):
+        return key.value
+    try:
+        return yaml.SafeLoader("").construct_object(yaml.ScalarNode(tag, key.value))
+    except _YAML_ERRORS as exc:
+        raise _cannot_write() from exc
+
+
+def _merge_sources(merge: Any) -> list[Any]:
+    return merge.value if isinstance(merge, SequenceNode) else [merge]
+
+
+def _inherited_keys(merge: Any) -> set[Any]:
+    """Return the keys that a `<<:` brings."""
+    keys: set[Any] = set()
+    for source in _merge_sources(merge):
+        for key, value in source.value:
+            keys |= _inherited_keys(value) if str(key.tag).endswith(":merge") else {_key_value(key)}
+    return keys
+
 
 class _Patcher:
     """Collect the smallest changes that turn the values of a YAML text into others."""
 
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, renames: dict[str, str]) -> None:
         self.text = text
         self.root = _yaml_engine().compose(text)
-        self.edits: list[tuple[int, int, str]] = []
+        self.renames = renames
+        self.jobs = next(value for key, value in self.root.value if key.value == "jobs") if renames else None
+        self.edits: list[_Edit] = []
+        self.dropped: list[tuple[int, int]] = []  # text of removed values: its comments may go too
         self.expand: set[int] = set()
+        self.comments = _comments(text)
         self._known: dict[int, list[_Child]] = {}
         self.map_indent, self.dash_indent = self._indentation()
 
@@ -734,17 +1048,8 @@ class _Patcher:
         else:
             return _Child(node, False, node.start_mark.index, self._end(node), **key)
         if match is None:
-            raise self._cannot_write()
+            raise _cannot_write()
         return _Child(node, True, match.start(1), match.end(1), **key)
-
-    @staticmethod
-    def _cannot_write() -> ConfigError:
-        return ConfigError(
-            code="YAM-CFG-012",
-            origin="graph",
-            cause="This change cannot be written without risking the rest of the file.",
-            hint="Make it in the YAML view.",
-        )
 
     def _children(self, node: Any) -> list[_Child]:
         if id(node) not in self._known:
@@ -753,15 +1058,30 @@ class _Patcher:
             for item in node.value:
                 if isinstance(node, MappingNode):
                     key, value = item
-                    is_text = key.style or str(key.tag).endswith((":merge", ":str"))
-                    name = str(key.value if is_text else yaml.safe_load(key.value or "null"))
-                    child = self._child(key.end_mark.index, value, key.start_mark.index, key=name, key_node=key)
+                    if key.start_mark.index < position:
+                        raise _cannot_write()  # the key is an alias
+                    child = self._child(key.end_mark.index, value, key.start_mark.index, key=_key_value(key), key_node=key)
                 else:
                     child = self._child(position, item, max(position, start))
                 position = child.end
                 children.append(child)
             self._known[id(node)] = children
         return self._known[id(node)]
+
+    def _spans(self, node: Any, children: list[_Child]) -> _Spans:
+        if isinstance(node, MappingNode):
+            return [(child.key_node.start_mark.index, child.end) for child in children]
+        if node.flow_style:
+            return [(child.start, child.end) for child in children]
+        spans: _Spans = []
+        position = node.start_mark.index
+        for child in children:
+            match = _BEFORE_DASH.match(self.text, position)
+            if match is None or self.text[match.end() : match.end() + 1] != "-":
+                raise _cannot_write()
+            spans.append((match.end(), child.end))
+            position = child.end
+        return spans
 
     def _end(self, node: Any) -> int:
         """Return where the text of a value ends, without the comments and blank lines after it."""
@@ -771,13 +1091,30 @@ class _Patcher:
         return start + len(self.text[start:end].rstrip())
 
     def _line_start(self, position: int) -> int:
-        return self.text.rfind("\n", 0, position) + 1
+        start = self.text.rfind("\n", 0, position) + 1
+        return start + self.text.startswith("\ufeff", start)
 
     def _line_end(self, position: int) -> int:
         end = self.text.find("\n", position)
         if end < 0:
             return len(self.text)
         return end - 1 if self.text[max(end - 1, 0)] == "\r" else end
+
+    def _next_line(self, position: int) -> int:
+        return self.text.find("\n", position) + 1 or len(self.text)
+
+    def _starts_line(self, position: int) -> bool:
+        return not self.text[self._line_start(position) : position].strip(" ")
+
+    def _own_line(self, span: tuple[int, int], *, flow: bool) -> bool:
+        return self._starts_line(span[0]) and (not flow or _FLOW_TAIL.match(self.text, span[1]) is not None)
+
+    def _above(self, position: int) -> int:
+        """Return where the lines of comments just above a line start, or that line."""
+        start = self._line_start(position)
+        while start and self.text[self._line_start(start - 1) : start].lstrip().startswith("#"):
+            start = self._line_start(start - 1)
+        return start
 
     # New text
 
@@ -793,6 +1130,9 @@ class _Patcher:
         first, *rest = self._dump({"k": _styled(value, flow=flow)})
         return "\n".join([first[1:], *(" " * column + line if line else "" for line in rest)])
 
+    def _key_text(self, key: Any) -> str:
+        return self._dump({key: None})[0].removesuffix(": null")
+
     def _item(self, value: Any, column: int, *, flow: bool) -> str:
         """Write an item of a list, whose content starts at ``column``."""
         styled = _styled(value, flow=flow)
@@ -802,155 +1142,296 @@ class _Patcher:
         margin = len(lines[0]) - len(lines[0].lstrip(" "))
         return ("\n" + " " * column).join(line[margin:] for line in lines)
 
-    def _replace(self, start: int, child: _Child, new: str) -> None:
-        """Replace the text from ``start`` to the end of a value, keeping the comments of its first line."""
+    def _replace(self, start: int, child: _Child, new: str, *, survivors: bool) -> None:
+        """Replace the text from ``start`` to the end of a value, keeping the comments of its first line.
+
+        With ``survivors``, the new value still has a part of the old one, so no comment inside may be lost.
+        """
         end = child.end
-        lead = re.search(r"#[^\r\n]*", self.text[start : child.start])
+        is_text = isinstance(child.node, ScalarNode)
+        lead = _COMMENT.search(self.text, start, child.start)
+        if lead is None and not child.alias and (not is_text or child.node.style in ("|", ">")):
+            lead = _COMMENT.search(self.text, child.start, self._line_end(child.start))  # after an anchor, a `|` or a `{`
+            if lead and not is_text and child.node.value and self._children(child.node)[0].start < lead.start():
+                lead = None  # it is about the first value inside
         first, newline, rest = new.partition("\n")
         if lead:
             first += f"  {lead.group()}"
-        if (newline or lead) and self.text[end : self._line_end(end)].strip():
+        if child.is_block:
+            end = self._line_end(end)  # the comment after the last value inside is about that value
+        inner = (child.start, end)
+        if not child.is_block and (newline or lead) and self.text[end : self._line_end(end)].strip():
             if not re.match(r"[ \t]+#", self.text[end:]):
-                raise self._cannot_write()
+                raise _cannot_write()
             first += self.text[end : self._line_end(end)]
             end = self._line_end(end)
+        if not survivors:
+            self.dropped += [(start, lead.start()), (lead.end(), inner[1])] if lead else [inner]
         self.edits.append((start, end, first + newline + rest))
 
-    def _delete_lines(self, start: int, end: int) -> None:
-        newline = self.text.find("\n", end)
-        self.edits.append((self._line_start(start), newline + 1 if newline >= 0 else len(self.text), ""))
+    def _remove(self, spans: _Spans, gone: list[int], *, flow: bool) -> None:
+        """Delete some entries, but never all of them."""
+        kept = [i for i in range(len(spans)) if i not in set(gone)]
+        done = -1
+        for i in gone:
+            start, end = spans[i]
+            if self._own_line(spans[i], flow=flow):
+                self.dropped.append((start, self._line_end(end)))
+                if i > done:
+                    self.edits.append((self._line_start(start), self._next_line(end), ""))
+                continue
+            self.dropped.append((start, end if flow else self._line_end(end)))
+            if i <= done:
+                continue
+            # The entry shares its line, so the next one that stays takes its place.
+            done = next((j for j in kept if j > i), len(spans)) - 1
+            if done + 1 < len(spans):
+                self.edits.append((start, spans[done + 1][0], ""))
+            elif flow and i:
+                before = spans[i - 1][1]
+                self.edits.append((start if "\n" in self.text[before:start] else before, spans[-1][1], ""))
+            else:
+                raise _cannot_write()
+
+    def _insert(self, spans: _Spans, after: int | None, texts: list[str], column: int, *, flow: bool, gap: str = "\n") -> None:
+        """Write new entries after one that stays, or before all of them."""
+        if not texts:
+            return
+        margin = " " * column
+        if after is None:
+            start = spans[0][0]
+            comma = "," if flow else ""
+            if self._own_line(spans[0], flow=flow):
+                top = self._above(start)
+                self.edits.append((top, top, "".join(f"{margin}{text}{comma}\n" for text in texts)))
+            else:
+                self.edits.append((start, start, "".join(f"{text}, " if flow else f"{text}\n{margin}" for text in texts)))
+            return
+        end = spans[after][1]
+        line_end = self._line_end(end)
+        if not flow:
+            self.edits.append((line_end, line_end, "".join(f"{gap}{margin}{text}" for text in texts)))
+        elif self._own_line(spans[after], flow=True):
+            tail = _FLOW_TAIL.match(self.text, end)
+            comma = tail.group(1) if tail else ""
+            if not comma:
+                self.edits.append((end, end, ","))
+            self.edits.append((line_end, line_end, ",".join(f"\n{margin}{text}" for text in texts) + comma))
+        else:
+            self.edits.append((end, end, "".join(f", {text}" for text in texts)))
 
     # Comparing
 
     def sync(self, node: Any, old: Any, new: Any) -> bool:
         """Change ``node`` in place. Return False, without any edit, when its whole text must be written again."""
-        if _same(old, new) and (not self.expand or isinstance(node, ScalarNode)):
+        if _identical(old, new) and (not self.expand or isinstance(node, ScalarNode)):
             return True
-        before = len(self.edits)
+        before = len(self.edits), len(self.dropped)
         done = False
-        if node.value and isinstance(node, MappingNode) and isinstance(new, dict):
+        if node.value and isinstance(node, MappingNode) and isinstance(old, dict) and isinstance(new, dict):
             done = self._sync_map(node, old, new)
-        elif node.value and isinstance(node, SequenceNode) and isinstance(new, list):
+        elif node.value and isinstance(node, SequenceNode) and isinstance(old, list) and isinstance(new, list):
             done = self._sync_list(node, old, new)
         if not done:
-            del self.edits[before:]
+            del self.edits[before[0] :], self.dropped[before[1] :]
         return done
 
     def _keeps(self, child: _Child, old: Any, new: Any) -> bool:
         """Return True when the text of ``child`` is already right, or was changed in place."""
         if child.alias:
-            return _same(old, new) and id(child.node) not in self.expand
+            return _identical(old, new) and id(child.node) not in self.expand
         return self.sync(child.node, old, new)
 
-    def _sync_map(self, node: Any, old: dict[str, Any], new: dict[str, Any]) -> bool:
+    def _expand_merge(self, child: _Child, values: dict[Any, Any], column: int, *, flow: bool) -> None:
+        """Write the values that a `<<:` brings instead of it, without touching the entries next to it."""
+        start, end = child.key_node.start_mark.index, child.end
+        texts = [self._key_text(key) + self._after_key(value, column, flow=flow) for key, value in values.items()]
+        if flow:
+            self.edits.append((start, end, ", ".join(texts)))
+            return
+        comment = _COMMENT.search(self.text, end, self._line_end(end))
+        lines = [comment.group(), *texts] if comment else texts
+        self.edits.append((start, self._line_end(end), f"\n{' ' * column}".join(lines)))
+
+    def _sync_map(self, node: Any, old: dict[Any, Any], new: dict[Any, Any]) -> bool:
         children = self._children(node)
         own = {child.key: child for child in children if not child.is_merge}
-        merges = [child for child in children if child.is_merge]
+        merges = [i for i, child in enumerate(children) if child.is_merge]
         if len(own) + len(merges) != len(children):
             raise _bad_graph("workflow", "The YAML has a repeated key.", "Remove one of them in the YAML view.")
-        for child in merges:
-            sources = child.node.value if isinstance(child.node, SequenceNode) else [child.node]
-            if any(id(source) in self.expand for source in sources):
-                return False
-        if any(key not in own and key not in new for key in old):
-            return False  # it comes from a merge, so it cannot be removed here
-        column = children[0].key_node.start_mark.column
-        kept = []
-        for child in children:
-            if child.is_merge or child.key in new:
-                kept.append(child)
-                if not child.is_merge and not self._keeps(child, old[child.key], new[child.key]):
-                    self._replace(child.key_node.end_mark.index, child, self._after_key(new[child.key], column, flow=node.flow_style))
-                continue
-            start = child.key_node.start_mark.index
-            if node.flow_style or self.text[self._line_start(start) : start].strip("\ufeff "):
-                return False
-            self._delete_lines(start, child.end)
-        if not kept:
+        flow = bool(node.flow_style)
+        renames = self.renames if node is self.jobs else {}
+        taken = set(renames.values())
+        names = {key: renames.get(key, key) for key in own if key in renames or key not in taken}
+        names = {key: name for key, name in names.items() if name in new}
+        # What a `<<:` brings cannot be removed in place, so its values are written here instead.
+        opened = any(id(source) in self.expand for i in merges for source in _merge_sources(children[i].node)) or any(
+            key not in new or key in renames for i in merges for key in _inherited_keys(children[i].node)
+        )
+        inherited = {key: new[key] for key in old if opened and key not in own and key in new and key not in taken}
+        gone = [
+            i
+            for i, child in enumerate(children)
+            if (opened and not (inherited and i == merges[0]) if child.is_merge else child.key not in names)
+        ]
+        if len(gone) == len(children):
             return False
-        added = {key: value for key, value in new.items() if key not in own and not (key in old and _same(old[key], value))}
-        gap = self._gap(kept)
-        for key, value in added.items():
-            name = self._dump({key: None})[0].removesuffix(": null")
-            text = name + self._after_key(value, column, flow=node.flow_style)
-            if node.flow_style:
-                self.edits.append((kept[-1].end, kept[-1].end, f", {text}"))
-            else:
-                end = self._line_end(kept[-1].end)
-                self.edits.append((end, end, f"{gap}{' ' * column}{text}"))
+        spans = self._spans(node, children)
+        column = spans[0][0] - self._line_start(spans[0][0])
+        if flow:
+            first_own = next((start for start, end in spans if self._own_line((start, end), flow=True)), None)
+            column = column if first_own is None else first_own - self._line_start(first_own)
+        self._remove(spans, gone, flow=flow)
+        for i, child in enumerate(children):
+            if i in gone:
+                continue
+            if child.is_merge:
+                if opened:
+                    self._expand_merge(child, inherited, column, flow=flow)
+                continue
+            name, key = names[child.key], child.key_node
+            if name != child.key:
+                self.edits.append((key.start_mark.index, key.end_mark.index, self._key_text(name)))
+            if not self._keeps(child, old[child.key], new[name]):
+                text = self._after_key(new[name], column, flow=flow)
+                self._replace(key.end_mark.index, child, text, survivors=_overlap(old[child.key], new[name]))
+        present = {*names.values(), *inherited}
+        if not opened:
+            present |= {key for key in old if key not in own and key in new and _identical(old[key], new[key])}
+        texts = [self._key_text(key) + self._after_key(value, column, flow=flow) for key, value in new.items() if key not in present]
+        kept = [i for i in range(len(children)) if i not in gone]
+        self._insert(spans, kept[-1], texts, column, flow=flow, gap=self._gap(spans, kept))
         return True
 
-    def _gap(self, kept: list[_Child]) -> str:
+    def _gap(self, spans: _Spans, kept: list[int]) -> str:
         """Return what separates two entries of a block: a blank line if the last ones have it."""
         if len(kept) < 2:
             return "\n"
-        between = self.text[kept[-2].end : kept[-1].key_node.start_mark.index]
+        between = self.text[spans[kept[-2]][1] : spans[kept[-1]][0]]
         return "\n\n" if re.search(r"\n[ \t]*\r?\n", between) else "\n"
 
     def _sync_list(self, node: Any, old: list[Any], new: list[Any]) -> bool:
         children = self._children(node)
-        texts = [[json.dumps(item, sort_keys=True) for item in items] for items in (old, new)]
-        pairs: list[tuple[int, int]] = []
-        added: list[Any] = []
-        for kind, i1, i2, j1, j2 in difflib.SequenceMatcher(None, *texts, autojunk=False).get_opcodes():
-            if i2 - i1 == j2 - j1:
-                pairs.extend(zip(range(i1, i2), range(j1, j2)))
-            elif kind == "insert" and i1 == len(old):
-                added = new[j1:j2]
-            elif kind == "delete" and not node.flow_style:
-                for child in children[i1:i2]:
-                    if self.text[self._line_start(child.start) : child.start].strip() != "-":
-                        return False
-                    self._delete_lines(child.start, child.end)
-            else:
-                return False
-        if not pairs:
+        before = _rename_wires(old, self.renames)  # a renamed job is still the same wire
+        sources = _align(before, new)
+        used = {i for i in sources if i is not None}
+        if not used:
             return False
-        for i, j in pairs:
-            child = children[i]
+        flow = bool(node.flow_style)
+        spans = self._spans(node, children)
+        gone = [i for i in range(len(old)) if i not in used]
+        first = next((start for start, end in spans if self._own_line((start, end), flow=flow)), spans[0][0])
+        column = first - self._line_start(first)
+        changes: dict[int, list[_Edit]] = {}
+        for j, i in enumerate(sources):
+            if i is None:
+                continue
+            child, mark = children[i], len(self.edits)
             if not self._keeps(child, old[i], new[j]):
-                column = child.start - self._line_start(child.start)
+                start = child.start - self._line_start(child.start)
                 space = " " * self.text[: child.start].endswith("-")  # an item without a value ends in its dash
-                self._replace(child.start, child, space + self._item(new[j], column + len(space), flow=node.flow_style))
-        end = children[pairs[-1][0]].end
-        for item in added:
-            if node.flow_style:
-                self.edits.append((end, end, f", {self._item(item, 0, flow=True)}"))
-            else:
-                column = node.start_mark.column
-                self.edits.append((self._line_end(end),) * 2 + (f"\n{' ' * column}- {self._item(item, column + 2, flow=False)}",))
+                text = space + self._item(new[j], start + len(space), flow=flow)
+                self._replace(child.start, child, text, survivors=_overlap(old[i], new[j]))
+            changes[i] = self.edits[mark:]
+        dash = "" if flow else "- "
+        added = {
+            j: dash + self._item(new[j], column + len(dash), flow=flow) for j, i in enumerate(sources) if i is None
+        }
+        # An item that looks changed, and not removed, must not lose its comments.
+        changed = {i for i in _align(before, new, loose=True) if i is not None} - used
+        dropped = len(self.dropped)
+        order = [i for i in sources if i is not None]
+        if order == sorted(order):
+            self._remove(spans, gone, flow=flow)
+            last: int | None = None
+            texts: list[str] = []
+            for j, i in enumerate(sources):
+                if i is None:
+                    texts.append(added[j])
+                    continue
+                self._insert(spans, last, texts, column, flow=flow)
+                last, texts = i, []
+            self._insert(spans, last, texts, column, flow=flow)
+        else:
+            del self.edits[len(self.edits) - sum(map(len, changes.values())) :]
+            self.dropped += [(spans[i][0], spans[i][1] if flow else self._line_end(spans[i][1])) for i in gone]
+            self._reorder(spans, [added[j] if i is None else i for j, i in enumerate(sources)], changes, column, flow=flow)
+        kept_comments = [spans[i] for i in changed]
+        self.dropped[dropped:] = [span for span in self.dropped[dropped:] if all(span[0] != start for start, _ in kept_comments)]
         return True
 
-    def _outside_deleted(self) -> Iterator[tuple[int, int, str]]:
+    def _reorder(
+        self, spans: _Spans, order: list[int | str], changes: dict[int, list[_Edit]], column: int, *, flow: bool
+    ) -> None:
+        """Move the text of the items of a list, each one with its own comments."""
+        margin = " " * column
+        if flow and not all(self._own_line(span, flow=True) for span in spans):
+            parts = [part if isinstance(part, str) else self._slice(*spans[part], changes[part]) for part in order]
+            self.edits.append((spans[0][0], spans[-1][1], ", ".join(parts)))
+            return
+        first = spans[0][0]
+        shares_line = not self._starts_line(first)
+        top = first if shares_line else self._above(first)
+        starts = [top, *(self._next_line(end) for _, end in spans[:-1])]
+        parts = []
+        for part in order:
+            if isinstance(part, str):
+                parts.append(f"{margin}{part}{',' if flow else ''}")
+                continue
+            end = spans[part][1]
+            edits = changes[part]
+            tail = _FLOW_TAIL.match(self.text, end) if flow else None
+            if tail and not tail.group(1):
+                edits = [*edits, (end, end, ",")]
+            text = self._slice(starts[part], self._line_end(end), edits)
+            parts.append(margin + text if shares_line and part == 0 else text)
+        joined = "\n".join(parts)
+        self.edits.append((top, self._line_end(spans[-1][1]), joined.lstrip() if shares_line else joined))
+
+    # Result
+
+    def _outside_deleted(self, edits: list[_Edit]) -> Iterator[_Edit]:
         """Return the edits, moving what goes after a deleted line to the end of the line before it."""
-        deleted = sorted(((start, end) for start, end, text in self.edits if not text), reverse=True)
-        for start, end, text in self.edits:
+        deleted = sorted(((start, end) for start, end, text in edits if not text), reverse=True)
+        for start, end, text in edits:
             if start == end:
                 for first, last in deleted:
-                    if first <= start <= last:
+                    if first < start <= last and first == self._line_start(first):
                         start = end = self._line_end(first - 1)
             yield start, end, text
 
+    def _slice(self, low: int, high: int, edits: list[_Edit]) -> str:
+        """Return a part of the text with its edits."""
+        newline = "\r\n" if "\r\n" in self.text else "\n"
+        parts, position = [], low
+        # The sort is stable, so inner values come first.
+        for start, end, text in sorted(self._outside_deleted(edits), key=lambda edit: edit[:2]):
+            if start < position:
+                raise _cannot_write()
+            parts += [self.text[position:start], text.replace("\r\n", "\n").replace("\n", newline)]
+            position = end
+        result = "".join([*parts, self.text[position:high]])
+        return result.removesuffix("\n").removesuffix("\r") if position > high else result
+
+    def _keeps_comments(self, text: str) -> bool:
+        """Check that only the comments of what was removed are gone."""
+        expected = Counter(
+            comment for position, comment in self.comments if not any(start <= position < end for start, end in self.dropped)
+        )
+        return not expected - Counter(comment for _, comment in _comments(text))
+
     def patched(self, old: Any, new: Any, expand: set[int]) -> str | None:
         """Return the new text. The aliases of the values in ``expand`` are replaced by the value itself."""
-        self.edits, self.expand = [], expand
+        self.edits, self.dropped, self.expand = [], [], expand
         if not self.sync(self.root, old, new):
             return None
-        newline = "\r\n" if "\r\n" in self.text else "\n"
-        parts, position = [], 0
-        for start, end, text in sorted(self._outside_deleted(), key=lambda edit: edit[0]):  # stable: inner values come first
-            if start < position:
-                return None
-            parts += [self.text[position:start], text.replace("\n", newline)]
-            position = end
-        return "".join([*parts, self.text[position:]])
+        text = self._slice(0, len(self.text), self.edits)
+        return text if _reads_as(text, new) and self._keeps_comments(text) else None
 
 
-def _reads_as(text: str | None, target: Any) -> bool:
-    if text is None:
-        return False
+def _reads_as(text: str, target: Any) -> bool:
     try:
-        return _same(_plain(_parse_yaml(text)), target)
+        return _identical(_parse_yaml(text), target)
     except ConfigError:
         return False
 
@@ -959,23 +1440,36 @@ def apply_graph_to_yaml(original_yaml: str, graph: dict[str, Any]) -> str:
     """Write the changes of ``graph`` in the YAML text, leaving everything else as it was.
 
     Comments inside a removed job go with it. Those around it stay, because they may be about something else.
-    The result is read again before returning it: it must have exactly the values of the graph.
+    The result is read again before returning it: it must have exactly the values of the graph, with their types,
+    and every comment of what was not removed.
     """
     _check_size(graph)
     raw = _parse_yaml(original_yaml)
     _require_jobs(raw)
     _check_shape(raw)
-    old, target = _plain(raw), _target_document(raw, graph)
-    if _same(old, target):
+    renames = _renames(raw, graph)
+    base = _renamed_document(raw, renames)
+    target = _typed(base, _target_document(base, _renamed_graph(graph, renames)))
+    if _identical(raw, target):
         return original_yaml
-    patcher = _Patcher(original_yaml)
-    # Changing a value that other jobs reuse with an alias must not change them: they get their own copy.
-    shared = patcher.shared()
+    try:
+        patcher = _Patcher(original_yaml, renames)
+        # Changing a value that other jobs reuse with an alias must not change them: they get their own copy.
+        shared = patcher.shared()
+    except (RuamelYAMLError, *_YAML_ERRORS) as exc:
+        raise _cannot_write() from exc
+    failure: Exception | None = None
     for expand in [set(), *({node} for node in shared[:20]), set(shared)]:
-        text = patcher.patched(old, target, expand)
-        if _reads_as(text, target):
-            return str(text)
-    raise patcher._cannot_write()
+        try:
+            text = patcher.patched(raw, target, expand)
+        except (ConfigError, RuamelYAMLError, *_YAML_ERRORS) as exc:
+            failure = failure or exc
+            continue
+        if text is not None:
+            return text
+    if isinstance(failure, ConfigError):
+        raise failure
+    raise _cannot_write() from failure
 
 
 # The plugin allowlist
@@ -998,24 +1492,20 @@ def _plugin_change() -> WorkflowSecurityError:
     )
 
 
-def _plugins_on_disk(text: str) -> Any:
-    """Return the ``plugins:`` of the file. If the rest is broken, that section must still be clear."""
-    try:
-        return _plugins(_parse_yaml(text))
-    except ConfigError:
-        pass
-    lines = text.splitlines()
-    starts = [i for i, line in enumerate(lines) if re.match(r"\ufeff?plugins\s*:", line)]
-    if len(starts) != sum("plugins" in line for line in lines) or len(starts) > 1:
+# `plugins` can also be written with escapes, such as `"\x70lugins"`, or split with a `\` at the end of a line.
+_MAY_HAVE_PLUGINS = re.compile(r"plugins|\\[xu\r\n\x85\u2028\u2029]", re.IGNORECASE)
+
+
+def _check_plugins(current: str, disk: dict[str, Any] | None, raw: dict[str, Any]) -> None:
+    """Refuse new values with other plugins than the file. ``disk`` is None when the file is broken.
+
+    Nobody can tell which plugins a broken file allows, so it can only be repaired here if it never mentions them.
+    """
+    if disk is None:
+        if "plugins" in raw or _MAY_HAVE_PLUGINS.search(current):
+            raise _plugin_change()
+    elif _plugins(raw) != _plugins(disk):
         raise _plugin_change()
-    if not starts:
-        return _plugins({})
-    rest = lines[starts[0] + 1 :]
-    size = next((i for i, line in enumerate(rest) if line and not re.match(r"[\s#-]", line)), len(rest))
-    try:
-        return _plugins(_parse_yaml("\n".join(lines[starts[0] : starts[0] + 1 + size])))
-    except ConfigError as exc:
-        raise _plugin_change() from exc
 
 
 # Checking and saving
@@ -1026,14 +1516,19 @@ def _candidate(current: str, graph: dict[str, Any] | None, yaml_text: str | None
     if (graph is None) == (yaml_text is None):
         raise ConfigError(code="YAM-CFG-012", origin="request", cause="Give either `graph` or `yaml_text`, and not both.")
     _check_given(yaml_text if graph is None else graph)
+    try:
+        disk = _load_yaml(current)
+    except ConfigError:
+        disk = None
+    if disk is not None:
+        _require_jobs(disk)  # a file of another kind is never replaced
     if graph is not None:
         text = apply_graph_to_yaml(current, graph)
     else:
         text = str(yaml_text)
         if "\r\n" in current and "\r" not in text:
             text = text.replace("\n", "\r\n")  # browsers only keep \n
-    if _plugins(_parse_yaml(text)) != _plugins_on_disk(current):
-        raise _plugin_change()
+    _check_plugins(current, disk, _parse_yaml(text))
     return text
 
 
@@ -1080,7 +1575,9 @@ def _atomic_write_bytes(target: Path, content: bytes) -> None:
                     raise
                 time.sleep(0.005 * (attempt + 1))
     finally:
-        tmp.unlink(missing_ok=True)
+        if tmp.exists():
+            tmp.chmod(stat.S_IREAD | stat.S_IWRITE)  # Windows does not delete read-only files
+            tmp.unlink(missing_ok=True)
 
 
 def save_editor_workflow(
