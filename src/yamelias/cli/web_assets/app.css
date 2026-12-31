@@ -155,10 +155,10 @@ button.link {
 
 #dag { flex: 1; width: 100%; min-height: 0; cursor: grab; touch-action: none; user-select: none; }
 #dag.panning { cursor: grabbing; }
-.edge { fill: none; stroke: var(--edge); stroke-width: 1.75; stroke-linecap: round; opacity: 0.85; transition: opacity 140ms var(--ease), stroke 140ms var(--ease); }
+.edge { fill: none; stroke: var(--edge); stroke-width: 1.75; }
 .edge.order { stroke-dasharray: 5 4; }
-#dag.has-focus .edge:not(.near) { opacity: 0.28; }
-.edge.near { stroke: var(--accent); stroke-width: 2.5; opacity: 1; }
+.faded { opacity: 0.45; }
+.edge.near { stroke: var(--accent); stroke-width: 2.5; }
 .arrow { fill: var(--edge); }
 .arrow.near { fill: var(--accent); }
 .frame { fill: var(--sunken); fill-opacity: 0.55; stroke: var(--line); }

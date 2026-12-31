@@ -7,7 +7,8 @@ const STATE_WORDS = {
   queued: "Queued", pending: "Starting", skipped: "Skipped", waiting: "Not started", unreadable: "Unreadable",
 };
 const NODE = { width: 212, height: 56 };
-const GAP = { rank: 88, lane: 22, frame: 14, title: 28 };
+const GAP = { rank: 112, lane: 22, frame: 14, title: 28 };
+const ARROW = { length: 9, width: 8, stub: 14 };
 
 const state = {
   overview: null, selected: null, run: null, graph: null, job: null, tab: "job",
@@ -429,6 +430,7 @@ function placeItems(items, jumps, vertical) {
       if (item.lane) item[deep] = size;
       const offset = depth + (size - item[deep]) / 2;
       [item.x, item.y] = vertical ? [along, offset] : [offset, along];
+      item.column = { near: depth, far: depth + size };
       centers.set(item.id, along + item[wide] / 2);
       along += item[wide] + GAP.lane;
     }
@@ -468,9 +470,12 @@ function layout(graph, vertical) {
   const boxes = new Map();
   const frames = [];
   const lanes = new Map();
+  const columns = new Map();
   const settle = (items, dx, dy) => {
     for (const item of items) {
       const box = { ...item, x: item.x + dx, y: item.y + dy };
+      const shift = vertical ? dy : dx;
+      columns.set(item.id, { near: item.column.near + shift, far: item.column.far + shift });
       if (item.lane) lanes.set(item.lane, [...(lanes.get(item.lane) || []), box]);
       else if (item.open) {
         frames.push(box);
@@ -481,35 +486,47 @@ function layout(graph, vertical) {
   const root = placeInside(null);
   settle(root.items, 0, 0);
   const visible = (id) => chain(id).find((step) => boxes.has(step));
-  /** Return the lanes between two boxes, which belong to the first ancestors that differ. */
+  /** Return the lanes and the columns between two boxes, which belong to the first ancestors that differ. */
   const between = (from, to) => {
     const [a, b] = [chain(from), chain(to)];
     const level = a.findIndex((id, index) => id !== b[index]);
-    return lanes.get(JSON.stringify([a[level], b[level]])) || [];
+    return {
+      lanes: lanes.get(JSON.stringify([a[level], b[level]])) || [],
+      leave: columns.get(a[level]).far,
+      arrive: columns.get(b[level]).near,
+    };
   };
   return { boxes, frames, visible, between, vertical, width: root.width, height: root.height };
 }
 
-/** Draw a smooth line that leaves the first box, crosses every lane, and arrives at the last box. */
-function curve(stops, vertical, startCross = null, endCross = null) {
+/**
+ * Draw a line from the middle of one box to the middle of another. It only bends in the space between columns,
+ * so all the lines that share an end bend alike, and it is straight where it touches a box.
+ */
+function route(from, to, plan) {
+  const { vertical } = plan;
   const point = (main, cross) => (vertical ? `${cross} ${main}` : `${main} ${cross}`);
-  const sides = stops.map((box, idx) => {
-    const base = vertical
-      ? { near: box.y, far: box.y + box.height, cross: box.x + box.width / 2 }
-      : { near: box.x, far: box.x + box.width, cross: box.y + box.height / 2 };
-    if (idx === 0 && startCross !== null) base.cross = startCross;
-    if (idx === stops.length - 1 && endCross !== null) base.cross = endCross;
-    return base;
-  });
-  let path = `M${point(sides[0].far, sides[0].cross)}`;
-  for (let index = 1; index < sides.length; index += 1) {
-    const [from, to] = [sides[index - 1], sides[index]];
-    const last = index === sides.length - 1;
-    const end = last ? to.near - 6 : to.near;
-    const span = Math.abs(end - from.far);
-    const bend = Math.max(30, span * 0.48);
-    path += `C${point(from.far + bend, from.cross)} ${point(end - bend, to.cross)} ${point(end, to.cross)}`;
-    if (!last) path += `L${point(to.far, to.cross)}`;
+  const side = (box) => (vertical
+    ? { near: box.y, far: box.y + box.height, start: box.x, end: box.x + box.width }
+    : { near: box.x, far: box.x + box.width, start: box.y, end: box.y + box.height });
+  const middle = ({ start, end }) => (start + end) / 2;
+  const boxes = [...plan.boxes.values()].map(side);
+  const free = (near, far, cross) => !boxes.some((box) => box.near < far && box.far > near && box.start <= cross && box.end >= cross);
+  const { lanes, leave, arrive } = plan.between(from, to);
+  const [first, last] = [side(plan.boxes.get(from)), side(plan.boxes.get(to))];
+  // Go straight to the edge of the column, unless another job of the same group is in the way.
+  const out = free(first.far, leave, middle(first)) ? Math.max(leave, first.far + ARROW.stub) : first.far + ARROW.stub;
+  const into = free(arrive, last.near, middle(last)) ? Math.min(arrive, last.near - ARROW.stub) : last.near - ARROW.stub;
+  const stops = [...lanes.map(side), { ...last, near: into }];
+  let [main, cross] = [out, middle(first)];
+  let path = `M${point(first.far, cross)}L${point(main, cross)}`;
+  for (const stop of stops) {
+    const bend = Math.max(30, Math.abs(stop.near - main) / 2);
+    const next = middle(stop);
+    path += `C${point(main + bend, cross)} ${point(stop.near - bend, next)} ${point(stop.near, next)}`;
+    // The arrowhead covers the rest of the way to the box.
+    [main, cross] = [stop === stops.at(-1) ? last.near - ARROW.length + 1 : stop.far, next];
+    path += `L${point(main, cross)}`;
   }
   return path;
 }
@@ -563,36 +580,7 @@ function drawFrameTitle(frame) {
   s("text", { class: "name", x: GAP.frame, y: 19 }, `- ${name}`));
 }
 
-function distributePorts(edges, boxes, vertical) {
-  const center = (box) => (vertical ? box.x + box.width / 2 : box.y + box.height / 2);
-  const spread = (box, idx, count) => {
-    const start = vertical ? box.x : box.y;
-    const size = vertical ? box.width : box.height;
-    if (count <= 1) return start + size / 2;
-    const pad = Math.min(14, size * 0.2);
-    const usable = Math.max(4, size - pad * 2);
-    return start + pad + (usable * idx) / (count - 1);
-  };
-  const outBy = new Map();
-  const inBy = new Map();
-  edges.forEach((edge, idx) => {
-    (outBy.get(edge.from) || outBy.set(edge.from, []).get(edge.from)).push(idx);
-    (inBy.get(edge.to) || inBy.set(edge.to, []).get(edge.to)).push(idx);
-  });
-  const startCross = new Map();
-  const endCross = new Map();
-  for (const [id, list] of outBy) {
-    list.sort((a, b) => center(boxes.get(edges[a].to)) - center(boxes.get(edges[b].to)));
-    list.forEach((edgeIdx, pos) => startCross.set(edgeIdx, spread(boxes.get(id), pos, list.length)));
-  }
-  for (const [id, list] of inBy) {
-    list.sort((a, b) => center(boxes.get(edges[a].from)) - center(boxes.get(edges[b].from)));
-    list.forEach((edgeIdx, pos) => endCross.set(edgeIdx, spread(boxes.get(id), pos, list.length)));
-  }
-  return { startCross, endCross };
-}
-
-function drawEdges(graph, plan) {
+function drawEdges(graph, plan, focus) {
   const drawn = new Map();
   const add = (edge, order) => {
     const from = plan.visible(edge.from_job);
@@ -606,15 +594,13 @@ function drawEdges(graph, plan) {
   };
   graph.edges.forEach((edge) => add(edge, false));
   graph.needs.forEach((edge) => add(edge, true));
-  const list = [...drawn.values()];
-  const { startCross, endCross } = distributePorts(list, plan.boxes, plan.vertical);
-  const items = list.map((item, idx) => ({ ...item, near: [item.from, item.to].includes(state.job), idx }));
-  items.sort((a, b) => Number(a.near) - Number(b.near));
-  return items.map(({ from, to, order, labels, near, idx }) => s("path", {
-    class: `edge${order ? " order" : ""}${near ? " near" : ""}`,
-    d: curve([plan.boxes.get(from), ...plan.between(from, to), plan.boxes.get(to)], plan.vertical, startCross.get(idx), endCross.get(idx)),
-    "marker-end": near ? "url(#arrow-near)" : "url(#arrow)",
-  }, s("title", {}, `${from} to ${to}: ${order ? "order only" : labels.join(", ")}`)));
+  const draw = (near) => [...drawn.values()].filter(({ from, to }) => [from, to].includes(focus) === near)
+    .map(({ from, to, order, labels }) => s("path", {
+      class: `edge${order ? " order" : ""}${near ? " near" : ""}`,
+      d: route(from, to, plan), "marker-end": near ? "url(#arrow-near)" : "url(#arrow)",
+    }, s("title", {}, `${from} to ${to}: ${order ? "order only" : labels.join(", ")}`)));
+  // Fade the other lines as one group: faded one by one, they add up where they overlap.
+  return [s("g", { class: focus ? "faded" : null }, draw(false)), s("g", {}, draw(true))];
 }
 
 let plan = null;
@@ -622,7 +608,6 @@ let plan = null;
 function renderGraph() {
   const { graph } = state;
   const dag = $("dag");
-  dag.classList.toggle("has-focus", Boolean(state.job));
   if (!graph?.nodes.length) {
     plan = null;
     dag.replaceChildren();
@@ -632,11 +617,12 @@ function renderGraph() {
   const [across, down] = [layout(graph, false), layout(graph, true)];
   plan = scaleFor(down) > scaleFor(across) ? down : across;
   const nodes = new Map(graph.nodes.map((node) => [node.job_id, node]));
-  const marker = (id, cls) => s("marker", { id, viewBox: "0 0 8 8", refX: 5, refY: 4, markerWidth: 7, markerHeight: 7, markerUnits: "userSpaceOnUse", orient: "auto" },
-    s("path", { class: cls, d: "M0 1L7 4L0 7Z" }));
+  const marker = (id, kind) => s("marker", {
+    id, refX: 1, refY: ARROW.width / 2, markerWidth: ARROW.length, markerHeight: ARROW.width, markerUnits: "userSpaceOnUse", orient: "auto",
+  }, s("path", { class: kind, d: `M0 0L${ARROW.length} ${ARROW.width / 2}L0 ${ARROW.width}Z` }));
   refill(dag, [
     s("defs", {}, marker("arrow", "arrow"), marker("arrow-near", "arrow near")),
-    s("g", { id: "scene" }, plan.frames.map(drawFrame), drawEdges(graph, plan), plan.frames.map(drawFrameTitle), [...plan.boxes.values()].map((box) => drawNode(box, nodes))),
+    s("g", { id: "scene" }, plan.frames.map(drawFrame), drawEdges(graph, plan, state.job && plan.visible(state.job)), plan.frames.map(drawFrameTitle), [...plan.boxes.values()].map((box) => drawNode(box, nodes))),
   ]);
   applyView();
 }
