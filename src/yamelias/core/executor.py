@@ -32,6 +32,7 @@ class JobSpec:
     attempt: int = 1
     timeout_seconds: float | None = None
     runs_on: str = "local"
+    cache_key: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     entrypoint: list[str] | None = None
 
@@ -51,6 +52,7 @@ class JobResult:
     stdout_log: Path | None = None
     stderr_log: Path | None = None
     manifest_path: Path | None = None
+    leaderboard_rows: list[dict[str, Any]] = field(default_factory=list)
 
 
 class Executor(Protocol):
@@ -121,7 +123,9 @@ def _read_job_result_file(result_path: Path) -> tuple[dict[str, Any] | None, str
     return data, None
 
 
-def _validate_ok_payload(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], Path | None] | str:
+def _validate_ok_payload(
+    payload: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], Path | None, list[dict[str, Any]]] | str:
     outputs = payload.get("outputs")
     if outputs is not None and not isinstance(outputs, dict):
         return f"job_result.json field 'outputs' must be an object, got {type(outputs).__name__}."
@@ -131,7 +135,10 @@ def _validate_ok_payload(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
     manifest_raw = payload.get("manifest_path")
     if manifest_raw is not None and not isinstance(manifest_raw, str):
         return f"job_result.json field 'manifest_path' must be a string, got {type(manifest_raw).__name__}."
-    return dict(outputs or {}), dict(metrics or {}), Path(manifest_raw) if manifest_raw else None
+    lb_raw = payload.get("leaderboard_rows")
+    if lb_raw is not None and (not isinstance(lb_raw, list) or not all(isinstance(r, dict) for r in lb_raw)):
+        return "job_result.json field 'leaderboard_rows' must be a list of objects."
+    return dict(outputs or {}), dict(metrics or {}), Path(manifest_raw) if manifest_raw else None, list(lb_raw or [])
 
 
 def _build_worker_env(extra: dict[str, str]) -> dict[str, str]:
@@ -350,9 +357,14 @@ class LocalProcessExecutor:
         if exit_code == 0 and payload and payload.get("status") == "ok":
             validated = _validate_ok_payload(payload)
             if not isinstance(validated, str):
-                outputs, metrics, manifest = validated
-                self._emit(event_log, "finished", job, data={"duration_seconds": duration, "outputs": outputs})
-                return JobResult(job.job_id, "ok", job.attempt, 0, duration, outputs, metrics, None, stdout_log, stderr_log, manifest)
+                outputs, metrics, manifest, lb_rows = validated
+                fin_data: dict[str, Any] = {"duration_seconds": duration, "outputs": outputs}
+                if job.cache_key:
+                    fin_data["cache_key"] = job.cache_key
+                self._emit(event_log, "finished", job, data=fin_data)
+                return JobResult(
+                    job.job_id, "ok", job.attempt, 0, duration, outputs, metrics, None, stdout_log, stderr_log, manifest, lb_rows
+                )
             validation_error = validated
 
         err = (payload or {}).get("error")

@@ -128,31 +128,70 @@ def validate_cmd(config_path: str, check_files: bool, as_json: bool) -> None:
     "only_stage",
     type=click.Choice([spec.name for spec in list_steps()]),
     default=None,
-    help="Run only a single pipeline stage.",
+    help="Run only a single stage (legacy pipelines only).",
 )
 @click.option(
     "--benchmark",
     is_flag=True,
     default=False,
-    help="Emit hardware & throughput benchmark.json and HTML report for this run.",
+    help="Emit hardware & throughput benchmark.json and HTML report (legacy pipelines).",
 )
+@click.option("--resume", "resume_run_id", default=None, help="Resume a `jobs:` workflow run in place by run_id or path.")
+@click.option("--no-cache", "no_cache", is_flag=True, default=False, help="Disable cross-run `.cache/` lookup for `jobs:` workflows.")
+@click.option("--check", "check_only", is_flag=True, default=False, help="Preview cache hits vs executions without running jobs.")
 @click.option("--json", "as_json", is_flag=True, help="Print run summary as JSON (messages go to stderr).")
-def run_cmd(config_path: str, only_stage: str | None, benchmark: bool, as_json: bool) -> None:
-    """Validate and execute all enabled pipeline stages (or one stage with --only)."""
+def run_cmd(
+    config_path: str,
+    only_stage: str | None,
+    benchmark: bool,
+    resume_run_id: str | None,
+    no_cache: bool,
+    check_only: bool,
+    as_json: bool,
+) -> None:
+    """Validate and execute a legacy pipeline or a `jobs:` workflow."""
     from yamelias.cli.runner import run_pipeline
+    from yamelias.cli.workflow_runner import plan_workflow_run, run_workflow
+    from yamelias.core.config import read_config_file
+    from yamelias.core.workflow import is_workflow_yaml
 
-    result = _run_cli_action(
-        "run",
-        as_json,
-        lambda: run_pipeline(
+    def _dispatch() -> dict[str, object]:
+        raw = read_config_file(config_path)
+        if is_workflow_yaml(raw):
+            if only_stage is not None:
+                raise ConfigError(
+                    code="YAM-CFG-012",
+                    origin="--only",
+                    cause="'--only' is only supported for legacy single-pipeline YAMLs, not 'jobs:' workflows.",
+                    hint="Use '--resume' or standalone step CLIs to re-run individual jobs.",
+                )
+            if check_only:
+                return plan_workflow_run(config_path, resume_run_id=resume_run_id, use_cache=not no_cache)
+            return run_workflow(config_path, resume_run_id=resume_run_id, use_cache=not no_cache)
+        if resume_run_id or no_cache or check_only:
+            raise ConfigError(
+                code="YAM-CFG-012",
+                origin="run",
+                cause="'--resume', '--no-cache', and '--check' require a 'jobs:' workflow YAML.",
+                hint="Use 'yamelias validate' for legacy pipelines or switch to 'jobs:' workflow syntax.",
+            )
+        return run_pipeline(
             config_path,
             only_stage=only_stage,  # type: ignore[arg-type]
             benchmark=True if benchmark else None,
-        ),
-    )
+        )
 
+    result = _run_cli_action("run", as_json, _dispatch)
     if as_json:
         click.echo(json_text({"status": "ok", **result}))
+        return
+    if result.get("mode") == "check":
+        click.echo(f"Workflow '{result['workflow']}' check preview:")
+        for j in result.get("jobs") or []:  # type: ignore[union-attr]
+            click.echo(f"  - {j['job_id']} ({j['step']}): {j['action']} ({j['reason']})")
+        return
+    if result.get("mode") == "workflow":
+        click.echo(f"Workflow '{result['workflow']}' {result['run_id']} [{result['run_status']}]. Manifest: {result['manifest']}")
         return
     click.echo(
         f"Completed {result['run_id']} ({result['corpus_rows']} corpus rows). "
