@@ -350,7 +350,7 @@ class MonitorState:
             "active": active,
             "manifest": {key: manifest[key] for key in _MANIFEST_FIELDS if key in manifest},
             "leaderboard": self._leaderboard(run_dir),
-            "reports": self._reports(run_dir, list(summary["jobs"])),
+            "reports": self._reports(run_dir, summary["jobs"]),
         }
 
     @staticmethod
@@ -364,9 +364,9 @@ class MonitorState:
             return {"columns": list(reader.fieldnames or []), "rows": rows[:MAX_ROWS], "truncated": len(rows) > MAX_ROWS}
 
     @staticmethod
-    def _reports(run_dir: Path, job_ids: list[str]) -> list[dict[str, Any]]:
-        """List the HTML reports inside a run, with the job that wrote each one."""
-        folders = {("jobs", *safe_job_relpath(jid).parts): jid for jid in job_ids}
+    def _reports(run_dir: Path, jobs: dict[str, Any]) -> list[dict[str, Any]]:
+        """List the HTML reports inside a run, placing merged reports first."""
+        folders = {("jobs", *safe_job_relpath(jid).parts): jid for jid in jobs}
         found = []
         for folder, _, files in os.walk(run_dir):
             for name in files:
@@ -378,8 +378,10 @@ class MonitorState:
                 except (OSError, WebError):
                     continue
                 owner = next((jid for key, jid in folders.items() if parts[: len(key)] == key), None)
-                found.append({"path": "/".join(parts), "job_id": owner, "size": size})
-        return sorted(found, key=lambda report: report["path"])[:MAX_ROWS]
+                owner_step = (jobs.get(owner) or {}).get("step") if owner else None
+                merged = owner_step == "merge_reports" or name.lower().startswith("merged_report")
+                found.append({"path": "/".join(parts), "job_id": owner, "size": size, "merged": merged})
+        return sorted(found, key=lambda report: (0 if report["merged"] else 1, report["path"]))[:MAX_ROWS]
 
     def report_path(self, workflow: str, run_id: str, parts: list[str]) -> Path:
         """Return one HTML report inside a run."""

@@ -485,6 +485,14 @@ class ObservabilityTests(MonitorCase):
         self.assertEqual((error["code"], error["origin"], error["hint"]), ("YAM-RUN-000", "bench/train", "Fix it."))
         self.assertEqual(run["leaderboard"]["rows"], [{"job_id": "bench/train", "primary_score": "0.9"}])
         self.assertEqual([(r["path"], r["job_id"]) for r in run["reports"]], [("jobs/bench/train/report.html", "bench/train")])
+        self.assertFalse(run["reports"][0]["merged"])
+        # A merged report always appears first, even when its path sorts after other jobs.
+        merged_dir = self.experiments / "demo" / "runs" / "run_a" / "jobs" / "z_final"
+        merged_dir.mkdir(parents=True, exist_ok=True)
+        (merged_dir / "merged_report_2026.html").write_text("<html>merged</html>", encoding="utf-8")
+        run2 = self.get("/api/runs/demo/run_a")["run"]
+        self.assertEqual([r["path"] for r in run2["reports"]], ["jobs/z_final/merged_report_2026.html", "jobs/bench/train/report.html"])
+        self.assertEqual([r["merged"] for r in run2["reports"]], [True, False])
         self.assertEqual(run["manifest"]["schema_version"], "1.0")
 
     def test_overview_lists_the_newest_first_and_survives_a_broken_run(self) -> None:

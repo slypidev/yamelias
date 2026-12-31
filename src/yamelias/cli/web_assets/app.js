@@ -837,10 +837,15 @@ function leaderboardPanel() {
 function reportsPanel() {
   const reports = state.run?.reports || [];
   if (!reports.length) return [empty("This run has no HTML reports yet.")];
-  return [table(["Report", "Job", "Size"], reports.map((report) => [
-    h("button", { class: "link", type: "button", "data-key": `report:${report.path}`, onclick: () => openReport(report) }, report.path.split("/").pop()),
-    report.job_id ? jobLink(report.job_id) : "", fileSize(report.size),
-  ]))];
+  return [table(["Report", "Job", "Size"], reports.map((report) => {
+    const filename = report.path.split("/").pop();
+    const label = report.merged ? h("strong", {}, filename) : filename;
+    return [
+      h("button", { class: "link", type: "button", "data-key": `report:${report.path}`, onclick: () => openReport(report) }, label),
+      report.job_id ? jobLink(report.job_id) : "",
+      h("span", { class: "mono nowrap" }, fileSize(report.size)),
+    ];
+  }))];
 }
 
 function openReport(report) {

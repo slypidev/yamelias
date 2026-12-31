@@ -82,6 +82,7 @@ h1, h2, h3, p, dl, dd, pre, ul { margin: 0; }
 h1, h2 { font-size: var(--text-heading); line-height: 1.35; font-weight: 650; }
 h3 { font-size: var(--text-body); font-weight: 650; }
 code, pre, .mono { font-family: var(--mono); font-size: var(--text-small); }
+.nowrap { white-space: nowrap; }
 
 button, select, input { font: inherit; color: inherit; }
 button, select, input {
