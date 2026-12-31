@@ -29,7 +29,15 @@ VALID_PLUGIN_KINDS: frozenset[str] = frozenset({"preprocessor", "step"})
 
 # Files that yamelias writes in the folder of a job, so a step cannot use them as outputs.
 _RESERVED_FILES: frozenset[str] = frozenset(
-    {"job_manifest.json", "job_request.json", "job_result.json", "leaderboard_rows.json", "stdout.log", "stderr.log"}
+    {
+        "job_manifest.json",
+        "job_request.json",
+        "job_result.json",
+        "leaderboard_rows.json",
+        "settings.yml",
+        "stdout.log",
+        "stderr.log",
+    }
 )
 
 
@@ -302,6 +310,8 @@ def run_step_plugin(
         result = step.run_fn(ctx)  # type: ignore[misc]
     except YameliasError:
         raise
+    except SystemExit as exc:
+        raise _contract_error(step.name, f"called sys.exit({exc.code!r}) instead of returning a StepRunResult.") from exc
     except Exception as exc:
         raise _contract_error(step.name, f"failed: {type(exc).__name__}: {exc}") from exc
     if not isinstance(result, StepRunResult):

@@ -102,12 +102,26 @@ def _digest_paths(value: Any) -> Any:
 
 
 def _files_in_settings(value: Any, name: str = "with") -> dict[str, str]:
-    """Hash every setting that is the path of a file."""
+    """Hash every setting that points to a local file or a non-ancestor folder."""
     if isinstance(value, dict | list):
         inside = value.items() if isinstance(value, dict) else enumerate(value)
         return {key: sha for part, item in inside for key, sha in _files_in_settings(item, f"{name}.{part}").items()}
+    if not isinstance(value, str):
+        return {}
+    raw = value.strip()
+    if not raw or raw in {".", "..", "/", "\\"}:
+        return {}
     try:
-        return {name: sha256_path(value)} if isinstance(value, str) and Path(value).is_file() else {}
+        path = Path(raw)
+        if path.is_file():
+            return {name: sha256_path(path)}
+        if path.is_dir():
+            resolved = path.resolve()
+            cwd = Path.cwd().resolve()
+            # Never hash the working directory itself or any ancestor/root folder.
+            if resolved != cwd and not cwd.is_relative_to(resolved):
+                return {name: sha256_path(resolved)}
+        return {}
     except (OSError, ValueError):  # a long text is not a path
         return {}
 
@@ -172,6 +186,7 @@ def plan_workflow_run(
                 device_class=device_class,
                 device_sensitive=spec.device_sensitive,
                 redact_samples=job.redact_samples,
+                strip_operational=spec.run_fn is None,
             )
             if (digests is not None and spec.cacheable)
             else None
@@ -369,6 +384,7 @@ def _run_one_job(
             device_class=device_class,
             device_sensitive=spec.device_sensitive,
             redact_samples=job.redact_samples,
+            strip_operational=spec.run_fn is None,
         )
         if spec.cacheable
         else None

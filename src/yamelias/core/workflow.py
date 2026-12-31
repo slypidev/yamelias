@@ -370,11 +370,19 @@ def _expand_step_job(job_id: str, job: JobDefinition, settings: dict[str, Any], 
 
     keys = sorted(job.matrix)
     cell_ids: list[str] = []
+    seen_lower = {existing.lower(): existing for existing in exp.jobs}
     for combo in itertools.product(*(job.matrix[k] for k in keys)):
         params = dict(zip(keys, combo))
         cell_id = f"{scoped}[{','.join(f'{k}={params[k]}' for k in keys)}]"
         if cell_id in exp.jobs:
             raise _config_error(f"{origin}.matrix", f"Matrix expansion produced duplicate cell id '{cell_id}'.")
+        low = cell_id.lower()
+        if low in seen_lower:
+            raise _config_error(
+                f"{origin}.matrix",
+                f"Matrix expansion produced duplicate cell id differing only by case: {seen_lower[low]!r} and {cell_id!r}.",
+            )
+        seen_lower[low] = cell_id
         cell_with = copy.deepcopy(job.with_config)
         for k, v in params.items():
             _set_dotted(cell_with, k, v)

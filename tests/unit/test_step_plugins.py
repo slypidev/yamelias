@@ -57,6 +57,8 @@ class StatsConfig(BaseModel):
     column: str = "content"
     bonus: int = 0
     lexicon: str | None = None
+    benchmark: str = "default"
+    folder: str | None = None
     mode: str = "ok"
 
 
@@ -66,19 +68,35 @@ def run_stats(ctx):
     print("noise on stdout")
     if ctx.config.mode == "crash":
         raise ValueError("bad column")
+    if ctx.config.mode == "exit0":
+        raise SystemExit(0)
     texts = pd.read_parquet(ctx.inputs["data"]) if ctx.inputs["data"].endswith(".parquet") else pd.read_csv(ctx.inputs["data"])
     words = int(texts[ctx.config.column].str.split().str.len().sum()) + ctx.config.bonus
-    pd.DataFrame([{"words": words}]).to_csv(ctx.job_dir / "stats.csv", index=False)
+    extra_text = ""
+    if ctx.config.folder:
+        folder_p = Path(ctx.config.folder)
+        if folder_p.is_dir():
+            extra_text = "|".join(sorted(p.read_text(encoding="utf-8") for p in folder_p.rglob("*") if p.is_file()))
+    pd.DataFrame([{"words": words, "benchmark": ctx.config.benchmark, "folder_text": extra_text}]).to_csv(
+        ctx.job_dir / "stats.csv", index=False
+    )
     sample = "" if ctx.redact_samples else str(texts[ctx.config.column].iloc[0])
     (ctx.job_dir / "report.html").write_text(f"<html><body>{words} {sample}</body></html>", encoding="utf-8")
-    outputs = {"stats": ctx.job_dir / "stats.csv", "report": str(ctx.job_dir / "report.html")}
+    (ctx.job_dir / "custom_manifest.json").write_text('{"owner":"plugin"}\\n', encoding="utf-8")
+    outputs = {
+        "stats": ctx.job_dir / "stats.csv",
+        "report": str(ctx.job_dir / "report.html"),
+        "manifest": ctx.job_dir / "custom_manifest.json",
+    }
     if ctx.config.mode == "missing":
         del outputs["stats"]
     row = {"job_id": "spoofed", "entry_id": "words", "model_id": "stats", "primary_metric": "words", "primary_score": words}
-    return StepRunResult(outputs=outputs, metrics={"words": words}, leaderboard_rows=[row])
+    return StepRunResult(outputs=outputs, metrics={"words": words, "benchmark": ctx.config.benchmark}, leaderboard_rows=[row])
 
 
 def check_stats(ctx):
+    if ctx.config.mode == "exit0":
+        raise SystemExit(0)
     return {"rows": len(pd.read_csv(ctx.inputs["data"]))}
 
 
@@ -89,7 +107,12 @@ def _spec(name, **extra):
         config_model=StatsConfig,
         extras=(),
         inputs=(PortSpec("data", "dataset"),),
-        outputs=(PortSpec("stats", "table"), PortSpec("report", "html_report"), PortSpec("settings", "settings")),
+        outputs=(
+            PortSpec("stats", "table"),
+            PortSpec("report", "html_report"),
+            PortSpec("manifest", "manifest"),
+            PortSpec("settings", "settings"),
+        ),
         run_fn=run_stats,
         check_fn=check_stats,
         **extra,
@@ -331,6 +354,7 @@ class RunStepPluginTests(unittest.TestCase):
 
     def test_broken_results_are_rejected(self) -> None:
         (self.dir / "job_manifest.json").write_text("{}", encoding="utf-8")
+        (self.dir / "settings.yml").write_text("x: 1\n", encoding="utf-8")
         cases = {
             "wrong type": ({"table": "t.csv"}, "YAM-PLG-005"),
             "missing": (StepRunResult(), "YAM-RUN-013"),
@@ -340,13 +364,22 @@ class RunStepPluginTests(unittest.TestCase):
             "not a path": (StepRunResult(outputs={"table": 3}), "YAM-PLG-005"),
             "outside": (StepRunResult(outputs={"table": "../outside.csv"}), "YAM-PLG-005"),
             "whole folder": (StepRunResult(outputs={"table": self.dir}), "YAM-PLG-005"),
-            "reserved file": (StepRunResult(outputs={"table": "job_manifest.json"}), "YAM-PLG-005"),
+            "reserved manifest": (StepRunResult(outputs={"table": "job_manifest.json"}), "YAM-PLG-005"),
+            "reserved settings": (StepRunResult(outputs={"table": "settings.yml"}), "YAM-PLG-005"),
             "bad rows": (StepRunResult(outputs={"table": "t.csv"}, leaderboard_rows=["x"]), "YAM-PLG-005"),  # type: ignore[list-item]
         }
         for case, (returned, code) in cases.items():
             with self.subTest(case), self.assertRaises((PluginError, StepExecutionError)) as ctx:
                 self.run_with(returned)
             self.assertEqual(ctx.exception.code, code, case)
+
+        def _exit0(_: StepRunContext) -> StepRunResult:
+            raise SystemExit(0)
+
+        ctx_exit = StepRunContext(job_id="mine", job_dir=self.dir, config=_Config(), inputs={}, runtime=RuntimeConfig())
+        with self.assertRaises(PluginError) as exit_ctx:
+            run_step_plugin(descriptor(run_fn=_exit0), ctx_exit)
+        self.assertEqual(exit_ctx.exception.code, "YAM-PLG-005")
 
 
 class InstalledPluginCase(unittest.TestCase):
@@ -495,10 +528,13 @@ class StepPluginWorkflowTests(InstalledPluginCase):
 
         job_dir = run_dir / "jobs" / "bench" / "count"
         settings = yaml.safe_load((job_dir / "settings.yml").read_text(encoding="utf-8"))
-        self.assertEqual(settings, {"text_stats": {"column": "content", "bonus": 0, "lexicon": None, "mode": "ok"}})
+        self.assertEqual(
+            settings,
+            {"text_stats": {"column": "content", "bonus": 0, "lexicon": None, "benchmark": "default", "folder": None, "mode": "ok"}},
+        )
         job_manifest = json.loads((job_dir / "job_manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(job_manifest["plugins"], {"step:text_stats": "1.0.0"})
-        self.assertEqual(set(job_manifest["artifacts"]), {"stats", "report", "settings"})
+        self.assertEqual(set(job_manifest["artifacts"]), {"stats", "report", "manifest", "settings"})
         rows = json.loads((job_dir / "leaderboard_rows.json").read_text(encoding="utf-8"))
         self.assertEqual([row["job_id"] for row in rows], ["bench/count"])
 
@@ -529,12 +565,18 @@ class StepPluginWorkflowTests(InstalledPluginCase):
     def test_cache_and_its_invalidation(self) -> None:
         lexicon = self.root / "words.txt"
         lexicon.write_text("one", encoding="utf-8")
-        path = self.workflow({"mine": self.stats_job(**{"with": {"lexicon": str(lexicon)}})})
+        folder = self.root / "extra_dir"
+        folder.mkdir()
+        (folder / "x.txt").write_text("v1", encoding="utf-8")
+        path = self.workflow({"mine": self.stats_job(**{"with": {"lexicon": str(lexicon), "folder": str(folder), "benchmark": "squad"}})})
         self.assertEqual(self.actions(path), {"mine": "execute"})
         first = self.run_ok(path)
         self.assertEqual(self.actions(path), {"mine": "cached"})
         second = self.run_ok(path)
         self.assertEqual((second["jobs"]["mine"]["status"], len(self.runs())), ("cached", 1))
+        # Custom plugin manifest output stays custom_manifest.json on cache hit (not overwritten with job_manifest.json).
+        self.assertEqual(Path(second["jobs"]["mine"]["outputs"]["manifest"]).name, "custom_manifest.json")
+        self.assertEqual(json.loads(Path(second["jobs"]["mine"]["outputs"]["manifest"]).read_text(encoding="utf-8")), {"owner": "plugin"})
         cached_manifest = json.loads((Path(second["run_dir"]) / "jobs" / "mine" / "job_manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(cached_manifest["plugins"], {"step:text_stats": "1.0.0"})
         self.assertTrue(Path(second["leaderboard"]).is_file())
@@ -544,6 +586,22 @@ class StepPluginWorkflowTests(InstalledPluginCase):
         self.run_ok(path, resume_run_id=first["run_id"], use_cache=False)
         self.assertEqual(len(self.runs()), 1)
 
+        # Plugin settings named like operational fields (e.g. benchmark) are scientific and invalidate cache.
+        path_glue = self.workflow(
+            {"mine": self.stats_job(**{"with": {"lexicon": str(lexicon), "folder": str(folder), "benchmark": "glue"}})}
+        )
+        self.assertEqual(self.actions(path_glue), {"mine": "execute"})
+        glue_run = self.run_ok(path_glue)
+        self.assertEqual(pd.read_csv(glue_run["jobs"]["mine"]["outputs"]["stats"])["benchmark"].iloc[0], "glue")
+
+        # Editing a file inside a folder named in a plugin's with: invalidates cache too.
+        (folder / "x.txt").write_text("v2", encoding="utf-8")
+        self.assertEqual(self.actions(path_glue), {"mine": "execute"})
+        v2_run = self.run_ok(path_glue)
+        self.assertEqual(pd.read_csv(v2_run["jobs"]["mine"]["outputs"]["stats"])["folder_text"].iloc[0], "v2")
+
+        # Restore root.yml pointing at squad before version/csv/lexicon checks.
+        path = self.workflow({"mine": self.stats_job(**{"with": {"lexicon": str(lexicon), "folder": str(folder), "benchmark": "squad"}})})
         self.install("1.1.0")
         self.assertEqual(self.actions(path), {"mine": "execute"})
         self.assertEqual(self.actions(path, resume_run_id=first["run_id"]), {"mine": "invalidated"})
@@ -551,7 +609,7 @@ class StepPluginWorkflowTests(InstalledPluginCase):
         self.write_csv(rows=8)
         self.assertEqual(self.actions(path), {"mine": "execute"})
         self.run_ok(path)
-        self.assertEqual(len(self.runs()), 3)
+        self.assertEqual(len(self.runs()), 5)
         # A file named in the settings counts too, because yamelias cannot know what the plugin reads.
         lexicon.write_text("two", encoding="utf-8")
         self.assertEqual(self.actions(path), {"mine": "execute"})
@@ -621,13 +679,23 @@ class StandaloneStepTests(InstalledPluginCase):
         described = self.step(*self.ENABLE, "--describe")
         self.assertIn({"option": "bonus", "type": "int", "default": 0}, described["options"])
         self.assertEqual([port["name"] for port in described["inputs"]], ["data"])
-        self.assertEqual([port["name"] for port in described["outputs"]], ["stats", "report", "settings"])
+        self.assertEqual([port["name"] for port in described["outputs"]], ["stats", "report", "manifest", "settings"])
 
         out = self.root / "out"
         checked = self.step(*self.ENABLE, *self.data(), "--output-dir", str(out), "--check")
         self.assertEqual((checked["status"], checked["check"]), ("ok", {"rows": 6}))
         self.assertFalse(out.exists())
         self.assertEqual(self.runs(), [])
+
+        # sys.exit(0) inside a plugin check or run must produce a structured YAM-PLG-005 error, never silent exit 0.
+        self.assertEqual(
+            self.step(*self.ENABLE, *self.data(), "--set", "mode=exit0", "--check", code=1)["error"]["code"],
+            "YAM-PLG-005",
+        )
+        self.assertEqual(
+            self.step(*self.ENABLE, *self.data(), "--set", "mode=exit0", "--output-dir", str(self.root / "ex"), code=1)["error"]["code"],
+            "YAM-PLG-005",
+        )
 
     def test_runs_alone_and_its_settings_repeat_the_run(self) -> None:
         out = self.root / "out"

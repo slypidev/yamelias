@@ -182,6 +182,12 @@ def _check(spec: StepDescriptor, ctx: StepRunContext) -> Any:
         return spec.check_fn(ctx)
     except YameliasError:
         raise
+    except SystemExit as exc:
+        raise PluginError(
+            code="YAM-PLG-005",
+            origin=f"step:{spec.name}",
+            cause=f"The check of step plugin '{spec.name}' called sys.exit({exc.code!r}).",
+        ) from exc
     except Exception as exc:
         raise PluginError(
             code="YAM-PLG-005",

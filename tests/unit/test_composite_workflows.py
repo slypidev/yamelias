@@ -273,6 +273,16 @@ class CompositeValidationTests(CompositeTestCase):
         self.assertEqual(wf.dependencies["final"], cells)
         self.assertEqual(wf.dependencies["short"], cells[:1])
 
+    def test_matrix_cells_differing_only_by_case_are_rejected(self) -> None:
+        self.assert_rejected(
+            {"train": {"step": "classification", "inputs": {"data": "a.csv"}, "matrix": {"title_column": ["abc", "ABC"]}}},
+            "differing only by case",
+        )
+        template = train_template()
+        template["jobs"]["train"]["matrix"] = {"title_column": ["abc", "ABC"]}
+        write(self.template, template)
+        self.assert_rejected({"clean": clean_job(), "bench": self.bench()}, "differing only by case")
+
     def test_recursive_templates_are_rejected_naming_the_cycle(self) -> None:
         write(self.root / "a.yml", {"jobs": {"b": {"workflow": "sub/b.yml"}}})
         write(self.root / "sub" / "b.yml", {"jobs": {"a": {"workflow": "../a.yml"}}})

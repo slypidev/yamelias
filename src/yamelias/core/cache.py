@@ -172,6 +172,7 @@ def compute_semantic_cache_key(
     device_class: str = "cpu",
     device_sensitive: bool = False,
     redact_samples: bool = False,
+    strip_operational: bool = True,
 ) -> str:
     """Hash scientific inputs into a deterministic 64-char SHA-256 semantic cache key (C4)."""
     libs = {
@@ -183,7 +184,7 @@ def compute_semantic_cache_key(
         "schema": "semantic_cache_v1",
         "step_name": step_name,
         "step_version": step_version,
-        "with": _strip_operational(with_config),
+        "with": _strip_operational(with_config) if strip_operational else with_config,
         "inputs": input_digests,
         "random_state": int(random_state),
         "libs": libs,
@@ -395,6 +396,6 @@ class SemanticCache:
             manifest_payload["plugins"] = dict(entry["plugins"])
         manifest_path = target_dir / "job_manifest.json"
         manifest_path.write_text(json.dumps(manifest_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        if "manifest" in outputs:
+        if (entry.get("outputs_rel") or {}).get("manifest") == "job_manifest.json":
             outputs["manifest"] = str(manifest_path)
         return outputs, dict(entry.get("metrics") or {}), lb_rows
