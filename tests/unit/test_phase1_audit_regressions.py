@@ -453,6 +453,57 @@ class TestPhase1AuditRegressions(unittest.TestCase):
             self.assertTrue(res["saved"]["rep"]["redacted"])
             self.assertNotIn("sample_text_888", dst.read_text(encoding="utf-8").lower())
 
+    def test_r2_topic_worker_preserves_spacy_default_and_rag_reranker_is_hashed(self) -> None:
+        from unittest.mock import patch
+
+        from yamelias.core.cache import extract_with_file_digests
+        from yamelias.topic.pipeline import TopicLabelSummary
+
+        seen_kwargs: dict = {}
+
+        def fake_topic(df, cfg, runtime, **kwargs):
+            seen_kwargs.update(kwargs)
+            return [
+                TopicLabelSummary(
+                    label="real",
+                    best_num_topics=2,
+                    best_coherence=0.5,
+                    best_log_perplexity=-1.0,
+                    best_perplexity=2.7,
+                    trials=[],
+                    top_terms=[(0, "vaccine study")],
+                )
+            ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            corpus_path = root / "corpus.parquet"
+            pd.DataFrame([{"content": "doctor vaccine study", "label": "real"}]).to_parquet(corpus_path, index=False)
+            with (
+                patch("yamelias.topic.pipeline.run_topic_modeling", side_effect=fake_topic),
+                patch("yamelias.report.topic.render_topic_report", return_value=root / "t.html"),
+            ):
+                execute_job_request(
+                    {
+                        "job_id": "topics",
+                        "step": "topic_modeling",
+                        "run_id": "r1",
+                        "attempt": 1,
+                        "job_dir": str(root / "job_topics"),
+                        "with_config": {"__runtime__": {"n_jobs": 1, "device": "cpu"}},
+                        "resolved_inputs": {"data": str(corpus_path)},
+                    }
+                )
+            self.assertNotIn("use_spacy", seen_kwargs)
+
+            reranker_file = root / "reranker.bin"
+            reranker_file.write_bytes(b"v1")
+            d1 = extract_with_file_digests("rag", {"retrieval": {"reranker": {"model_name": str(reranker_file)}}})
+            self.assertIn("with.retrieval.reranker.model_name", d1)
+            reranker_file.write_bytes(b"v2")
+            d2 = extract_with_file_digests("rag", {"retrieval": {"reranker": {"model_name": str(reranker_file)}}})
+            self.assertNotEqual(d1["with.retrieval.reranker.model_name"], d2["with.retrieval.reranker.model_name"])
+
 
 if __name__ == "__main__":
     unittest.main()
