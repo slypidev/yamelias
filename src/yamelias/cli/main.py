@@ -128,6 +128,29 @@ def run_cmd(config_path: str, only_stage: str | None, benchmark: bool, as_json: 
     )
 
 
+@cli.command("status", cls=_JsonCommand)
+@click.argument("target", type=click.Path(exists=False))
+@click.option("--json", "as_json", is_flag=True, help="Output structured run status JSON.")
+def status_cmd(target: str, as_json: bool) -> None:
+    """Inspect workflow run status, job states, transfers, and errors from events.jsonl."""
+    from yamelias.core.events import summarize_run_events
+
+    summary = _run_cli_action("status", as_json, lambda: summarize_run_events(target))
+    if as_json:
+        run_status = summary["status"]
+        click.echo(json_text({"status": "ok", "run_status": run_status, **{k: v for k, v in summary.items() if k != "status"}}))
+        return
+    counts = summary["counts"]
+    click.echo(
+        f"Run {summary['run_id']} [{summary['status']}] "
+        f"(total={counts['total']}, ok={counts['ok']}, cached={counts['cached']}, "
+        f"running={counts['running']}, failed={counts['failed']}, cancelled={counts['cancelled']})"
+    )
+    for job_id, info in summary["jobs"].items():
+        err_code = f" [{info['error'].get('code')}]" if isinstance(info.get("error"), dict) else ""
+        click.echo(f"  - {job_id} ({info.get('step') or '?'}): {info['status']}{err_code}")
+
+
 @cli.command("merge-reports")
 @click.argument("report_paths", nargs=-1, required=True)
 @click.option("--output-dir", default="merged_reports", show_default=True)
