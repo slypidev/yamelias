@@ -252,7 +252,20 @@ llm:
   batch_size: 8
   learning_rate: 0.00002
   precision: auto                    # auto | fp16 | bf16 | fp32
-  lora:                              # Used by the causal modes
+  # preset: balanced                 # starter | balanced | low_vram | max_quality | long_text
+  # update: {method: lora}           # full | freeze | lora | oft
+  optimizer: adamw_torch             # adamw_torch | adamw_bnb_8bit | paged_adamw_8bit | sgd | adafactor
+  lr_scheduler: linear               # linear | cosine | constant | constant_with_warmup | polynomial
+  neftune_noise_alpha: null          # Noise in the embeddings while training, such as 5
+  label_smoothing: 0.0
+  gradient_checkpointing: false      # Less memory, more time
+  use_liger_kernel: false            # Needs `pip install liger-kernel` and a GPU
+  torch_compile: false               # Needs `triton` on a GPU, or a C++ compiler on a CPU
+  early_stopping:
+    enabled: false
+    patience: 3                      # Epochs in a row without improving
+    val_size: 0.1                    # Taken from the training rows, never from the test rows
+  lora:                              # Used when update.method is lora
     r: 16
     alpha: 32
     dropout: 0.05
@@ -425,7 +438,7 @@ The job inspector of `yamelias serve` can also download the bundle and upload th
 - Install it with `pip install google-colab-cli`, and sign in once with `colab usage`.
 - A job starts only if you have compute units left. The run records a cost warning, and what the GPU spends per hour.
 - Each job gets its own runtime, which is closed at the end, also after errors, timeouts, cancellation or Ctrl+C. If closing cannot be confirmed, yamelias warns you: check `colab sessions`.
-- `checkpoint-*` folders that a job writes are copied to `checkpoints/` in its folder every 5 minutes. The `llm` step does not write checkpoints yet.
+- `checkpoint-*` folders that a job writes are copied to `checkpoints/` in its folder every 5 minutes. The `llm` step only writes them, while it trains, with `early_stopping`.
 - Tokens are not sent to Colab, so models that need one do not work there yet.
 - Custom steps from plugins cannot run on Colab.
 
@@ -518,6 +531,39 @@ yamelias-llm --input qa.csv --output-dir tuned-qa --set task=instruction_sft \
 ```
 
 It learns to classify texts, or to answer with `task=instruction_sft`. It writes the trained model in `adapter/`, `llm_metrics.csv` and an HTML report. The first run downloads the base model. Without a GPU, use a small model and few rows. An adapter cannot be trained further: start from its base model.
+
+`llm.update` chooses which weights are trained:
+
+| `update.method` | What it trains | Its options |
+| :--- | :--- | :--- |
+| `lora` (default) | A small adapter | `lora_variant`: `standard`, `dora`, `rslora` or `pissa`. The size is in `llm.lora`. |
+| `oft` | A small adapter that only rotates the weights | `oft_block_size` or `oft_r`, `oft_eps`, `target_modules` |
+| `freeze` | The last layers of the model | `unfreeze_last_n_layers` (2), `trainable_modules` such as `[lm_head]`. A classification head is always trained. |
+| `full` | Every weight | |
+
+- All of them work with `mode: encoder_classification` and `mode: causal_lora`. Despite its name, `causal_lora` only means a model that writes text, not in 4 bits. `causal_qlora` accepts only `lora`, without `pissa`.
+- `full` and `freeze` save a whole model in `adapter/`, not an adapter. A `pissa` adapter is saved as an ordinary LoRA adapter with twice the rank.
+- Without `update`, `lora.enabled` decides, as before: `lora` or `full`. With `full`, `freeze` or `oft`, `lora.enabled` is ignored and saved as `false`.
+
+`llm.preset` fills a group of settings at once. What you write yourself always wins:
+
+```bash
+yamelias-llm --input out/corpus.parquet --output-dir tuned --set preset=low_vram --set epochs=4 --check
+```
+
+| Preset (version `2026-12`) | For |
+| :--- | :--- |
+| `starter` | A quick first run: 500 rows, 1 epoch |
+| `balanced` | One ordinary GPU: 3 epochs, cosine schedule |
+| `low_vram` | The least GPU memory: one row at a time, gradient checkpointing |
+| `max_quality` | More rows and epochs, rsLoRA of rank 32, early stopping |
+| `long_text` | Up to 2048 tokens. The base model must accept them: many encoders stop at 512 |
+
+- The values are in [`llm_presets.py`](src/yamelias/core/llm_presets.py). Those made for LoRA, such as the learning rate, are not used with other methods.
+- The report, `llm_meta.json` and the manifest of a job record the preset, its version and every final value. To keep a version when a newer one appears, set `preset_version`.
+- `settings.yml` holds every value, so it repeats the run even if the preset changes later. For the same reason, changing `preset` there has no effect: start from your own YAML.
+
+With `early_stopping.enabled`, part of the training rows decides when to stop, and the best epoch is kept. `--check` also finds missing libraries, such as `liger-kernel`, `bitsandbytes` or `triton`.
 
 **Train a neural text classifier** (needs `.[dl]`)
 

@@ -5,22 +5,54 @@ from __future__ import annotations
 from typing import Any
 
 from yamelias.core.benchmark import peak_cuda_vram_mb
-from yamelias.llm.benchmark import PromptBenchmarkSummary, run_prompt_benchmark
+from yamelias.llm.benchmark import (
+    PromptBenchmarkSummary,
+    _generate_with_hf_model,
+    run_prompt_benchmark,
+)
 from yamelias.llm.common import (
     TrainingContext,
-    _apply_lora_adapter,
     _benchmark_variants,
     _hf_dtype_kwarg,
     _resolve_precision,
+    apply_update,
     train_model,
 )
 
 TokenRow = dict[str, list[int]]
 
 
+def _benchmark_answer(ctx: TrainingContext, model: Any, tokenizer: Any, prompt: str, variant: Any) -> dict[str, Any]:
+    return _generate_with_hf_model(
+        model,
+        tokenizer,
+        user_prompt=prompt,
+        bench_cfg=ctx.config.prompt_benchmark,
+        variant=variant,
+        torch_mod=ctx.mods["torch"],
+        max_length=ctx.config.max_length,
+        reset_peak_memory=False,
+    )
+
+
+def _answer_before_training(ctx: TrainingContext, model: Any, tokenizer: Any) -> None:
+    """Keep the answers of the original model, if it will not be there after the training.
+
+    With most adapters it is enough to turn them off. The other updates replace the original weights.
+    """
+    config, benchmark = ctx.config, ctx.config.prompt_benchmark
+    replaced = config.update_method in ("full", "freeze") or config.lora_variant == "pissa"
+    if not (replaced and benchmark.enabled and benchmark.compare_base_vs_tuned):
+        return
+    model.to(ctx.device)  # as in the other answers, so that their speeds can be compared
+    for spec in benchmark.prompts:
+        ctx.base_answers[spec.prompt] = _benchmark_answer(ctx, model, tokenizer, spec.prompt, "base")
+    ctx.mods["transformers"].set_seed(int(ctx.runtime.random_state))  # answering can use random numbers
+
+
 def load_generative_model(ctx: TrainingContext) -> tuple[Any, Any]:
-    """Load the tokenizer and the model, with a new LoRA adapter."""
-    config, transformers, peft_mod = ctx.config, ctx.mods["transformers"], ctx.mods["peft"]
+    """Load the tokenizer and the model, ready to train the weights that ``llm.update`` says."""
+    config, transformers = ctx.config, ctx.mods["transformers"]
     _fp16, _bf16, compute_dtype = _resolve_precision(
         config.precision, torch_mod=ctx.mods["torch"], device=ctx.device
     )
@@ -44,10 +76,10 @@ def load_generative_model(ctx: TrainingContext) -> tuple[Any, Any]:
         load_kwargs.update(_hf_dtype_kwarg(transformers, compute_dtype))
 
     model = transformers.AutoModelForCausalLM.from_pretrained(config.base_model, **load_kwargs)
-    if config.mode == "causal_qlora" and hasattr(peft_mod, "prepare_model_for_kbit_training"):
-        model = peft_mod.prepare_model_for_kbit_training(model)
-    model = _apply_lora_adapter(model, config, peft_mod=peft_mod, task_type_name="CAUSAL_LM")
-    return tokenizer, model
+    if config.mode == "causal_qlora" and hasattr(ctx.mods["peft"], "prepare_model_for_kbit_training"):
+        model = ctx.mods["peft"].prepare_model_for_kbit_training(model)
+    _answer_before_training(ctx, model, tokenizer)
+    return tokenizer, apply_update(ctx, model, task_type_name="CAUSAL_LM")
 
 
 def pad_token_id(tokenizer: Any) -> int:
@@ -77,23 +109,27 @@ def collate_rows(batch: list[TokenRow], *, torch: Any, pad_id: int) -> dict[str,
 
 
 def train_on_rows(
-    ctx: TrainingContext, model: Any, rows: list[TokenRow], *, pad_id: int
+    ctx: TrainingContext, model: Any, rows: list[TokenRow], *, pad_id: int, val_rows: list[TokenRow] | None = None
 ) -> tuple[float, list[dict[str, Any]]]:
-    """Train on rows of tokens. Return the seconds and the loss history."""
+    """Train on rows of tokens, stopping early if there are validation rows. Return the seconds and the loss history."""
     torch = ctx.mods["torch"]
 
     class _RowsDataset(torch.utils.data.Dataset):
+        def __init__(self, rows: list[TokenRow]) -> None:
+            self._rows = rows
+
         def __len__(self) -> int:
-            return len(rows)
+            return len(self._rows)
 
         def __getitem__(self, idx: int) -> TokenRow:
-            return rows[idx]
+            return self._rows[idx]
 
     seconds, history, _ = train_model(
         ctx,
         model,
-        _RowsDataset(),
+        _RowsDataset(rows),
         after=lambda _trainer: None,
+        eval_dataset=_RowsDataset(val_rows) if val_rows else None,
         data_collator=lambda batch: collate_rows(batch, torch=torch, pad_id=pad_id),
     )
     return seconds, history
@@ -108,6 +144,12 @@ def benchmark_trained_model(
     peak_vram = peak_cuda_vram_mb() if on_gpu else None
     if not config.prompt_benchmark.enabled:
         return None, peak_vram
+
+    def _answer(prompt: str, variant: Any, _spec: Any, _bench_cfg: Any) -> dict[str, Any]:
+        if variant == "base":
+            return ctx.base_answers[prompt]
+        return _benchmark_answer(ctx, model, tokenizer, prompt, variant)
+
     summary = run_prompt_benchmark(
         config.prompt_benchmark,
         variants=_benchmark_variants(config),
@@ -118,6 +160,7 @@ def benchmark_trained_model(
         max_length=config.max_length,
         base_model_name=config.base_model,
         reset_peak_memory=False,
+        generate_fn=_answer if ctx.base_answers else None,
     )
     peaks = [peak for peak in (peak_vram, peak_cuda_vram_mb() if on_gpu else None) if peak is not None]
     return summary, max(peaks, default=None)

@@ -85,6 +85,10 @@ def llm_cli(
     run_step(STEP, as_json, work)
 
 
+def describe_training(settings: LLMConfig) -> dict[str, Any]:
+    return {**settings.preset_info(), "update": settings.update_method, "lora_variant": settings.lora_variant}
+
+
 def check_input(input_file: str, settings: LLMConfig, runtime: RuntimeConfig) -> dict[str, Any]:
     from yamelias.core.io import read_input_file
     from yamelias.llm.pipeline import plan_llm
@@ -104,8 +108,12 @@ def check_input(input_file: str, settings: LLMConfig, runtime: RuntimeConfig) ->
             "rows_without_label": int(data[settings.label_column].isna().sum()),
         }
     batch = settings.batch_size * settings.gradient_accumulation_steps
+    train -= plan.validation_samples
+    if plan.validation_samples:  # with early stopping, training_steps is the most that can be needed
+        found["validation_rows"] = plan.validation_samples
     return {
         "base_model": settings.base_model,
+        **describe_training(settings),
         "device": plan.device,
         "train_rows": train,
         "test_rows": test,
@@ -125,6 +133,7 @@ def fine_tune(
     result = run_llm_finetuning(read_input_file(input_file), settings, runtime, output_dir=folder)
     return {
         "base_model": settings.base_model,
+        **describe_training(settings),
         "device": result.metrics["device_used"],
         "labels": result.label_classes,
         "too_small": result.dropped_classes,

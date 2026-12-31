@@ -30,7 +30,10 @@ from yamelias.llm.common import (
     _require_llm_deps,
     _resolve_precision,
     _save_adapter,
+    check_switch_libraries,
     finish_prompt_benchmark,
+    oft_config_class,
+    validation_rows,
 )
 from yamelias.llm.encoder import train_encoder
 from yamelias.llm.scoring import summarize_classification
@@ -52,6 +55,10 @@ __all__ = [
 ]
 
 
+def _needs_peft(config: LLMConfig) -> bool:
+    return config.update_method in ("lora", "oft")
+
+
 def _run_hf_encoder_backend(
     split: SplitBundle,
     config: LLMConfig,
@@ -61,7 +68,7 @@ def _run_hf_encoder_backend(
     adapter_dir: Path,
     hf_token: str | None,
 ) -> dict[str, Any]:
-    mods = _require_llm_deps(config.mode, require_peft=config.lora.enabled)
+    mods = _require_llm_deps(config.mode, require_peft=_needs_peft(config))
     return train_encoder(split, TrainingContext(mods, config, runtime, device, adapter_dir, hf_token, _save_adapter))
 
 
@@ -74,7 +81,7 @@ def _run_hf_causal_backend(
     adapter_dir: Path,
     hf_token: str | None,
 ) -> dict[str, Any]:
-    mods = _require_llm_deps(config.mode, require_peft=True)
+    mods = _require_llm_deps(config.mode, require_peft=_needs_peft(config))
     return train_causal_classifier(split, TrainingContext(mods, config, runtime, device, adapter_dir, hf_token, _save_adapter))
 
 
@@ -88,7 +95,7 @@ def _run_hf_instruction_sft_backend(
     adapter_dir: Path,
     hf_token: str | None,
 ) -> dict[str, Any]:
-    mods = _require_llm_deps(config.mode, require_peft=True)
+    mods = _require_llm_deps(config.mode, require_peft=_needs_peft(config))
     ctx = TrainingContext(mods, config, runtime, device, adapter_dir, hf_token, _save_adapter)
     return train_instruction_sft(train_pairs, eval_pairs, ctx)
 
@@ -102,6 +109,7 @@ class LLMPlan:
     split: SplitBundle | None = None  # classification
     train_pairs: list[tuple[str, str]] = field(default_factory=list)  # instruction_sft
     eval_pairs: list[tuple[str, str]] = field(default_factory=list)
+    validation_samples: int = 0  # training rows that only decide when to stop
 
 
 def plan_llm(
@@ -128,10 +136,16 @@ def plan_llm(
     config = config.with_data_columns()
     if config.task == "instruction_sft":
         train_pairs, eval_pairs = _split_instruction_sft_pairs(df, config, runtime)
-        plan = LLMPlan(device, hf_token, train_pairs=train_pairs, eval_pairs=eval_pairs)
+        _fit, held_out = validation_rows([prompt for prompt, _ in train_pairs], config, runtime.random_state)
+        plan = LLMPlan(
+            device, hf_token, train_pairs=train_pairs, eval_pairs=eval_pairs, validation_samples=len(held_out)
+        )
     else:
         split = precomputed_split if precomputed_split is not None else split_corpus(df, config, runtime.random_state)
-        plan = LLMPlan(device, hf_token, split=split)
+        _fit, held_out = validation_rows(
+            split.x_train.tolist(), config, runtime.random_state, split.y_train.tolist()
+        )
+        plan = LLMPlan(device, hf_token, split=split, validation_samples=len(held_out))
     if check_libraries:
         _check_model(plan, config)
     return plan
@@ -146,8 +160,11 @@ def _check_model(plan: LLMPlan, config: LLMConfig) -> None:
             cause="mode='causal_qlora' requires a CUDA-enabled GPU with bitsandbytes.",
             hint="Run on a GPU (e.g., Colab T4/L4/A100) or use mode='causal_lora'.",
         )
-    needs_peft = config.lora.enabled or config.mode != "encoder_classification"
-    transformers = _require_llm_deps(config.mode, require_peft=needs_peft)["transformers"]
+    check_switch_libraries(config, plan.device)
+    mods = _require_llm_deps(config.mode, require_peft=_needs_peft(config))
+    transformers = mods["transformers"]
+    if config.update_method == "oft":
+        oft_config_class(mods["peft"])
     with explain_model_errors(config.base_model, "llm.base_model"):
         original = find_adapted_model(transformers, config.base_model, plan.hf_token)
         if original:

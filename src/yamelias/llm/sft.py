@@ -23,6 +23,8 @@ from yamelias.llm.common import (
     model_size_metrics,
     save_run,
     tokens_per_second,
+    trained_epochs,
+    validation_rows,
 )
 from yamelias.llm.formatting import format_instruction_sft_example, truncate_instruction_prompt
 from yamelias.llm.generative import (
@@ -144,9 +146,18 @@ def train_instruction_sft(train_pairs: list[Pair], eval_pairs: list[Pair], ctx: 
     trainable_params, total_params, trainable_pct = _count_trainable_params(model)
 
     pad_id = pad_token_id(tokenizer)
-    train_rows, train_subword_tokens = _encode_sft_pairs(train_pairs, tokenizer, config)
+    fit, held_out = validation_rows([prompt for prompt, _ in train_pairs], config, int(ctx.runtime.random_state))
+    train_rows, train_subword_tokens = _encode_sft_pairs([train_pairs[i] for i in fit], tokenizer, config)
+    val_rows, _ = _encode_sft_pairs([train_pairs[i] for i in held_out], tokenizer, config)
+    if held_out and not (train_rows and val_rows):
+        raise DataError(
+            code="YAM-DAT-006",
+            origin="llm.early_stopping",
+            cause="Too few training pairs fit in llm.max_length to also validate with some of them.",
+            hint="Increase llm.max_length, use more rows, or set llm.early_stopping.enabled=false.",
+        )
     eval_rows, eval_subword_tokens = _encode_sft_pairs(eval_pairs, tokenizer, config)
-    train_seconds, epoch_history = train_on_rows(ctx, model, train_rows, pad_id=pad_id)
+    train_seconds, epoch_history = train_on_rows(ctx, model, train_rows, pad_id=pad_id, val_rows=val_rows)
 
     # Compute held-out eval loss after training (zero test leakage during training)
     model.eval()
@@ -165,8 +176,9 @@ def train_instruction_sft(train_pairs: list[Pair], eval_pairs: list[Pair], ctx: 
         "epoch_history": epoch_history,
         "train_seconds": round(train_seconds, 4),
         "eval_seconds": round(eval_seconds, 4),
-        "train_subword_tokens": int(round(train_subword_tokens * config.epochs)),
+        "train_subword_tokens": int(round(train_subword_tokens * trained_epochs(config, epoch_history))),
         "eval_subword_tokens": eval_subword_tokens,
+        "validation_samples": len(val_rows),
         "trainable_params": trainable_params,
         "total_params": total_params,
         "trainable_pct": trainable_pct,

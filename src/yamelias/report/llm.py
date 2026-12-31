@@ -39,6 +39,7 @@ def render_llm_report(
         chart = build_interactive_confusion_matrix_chart(matrices, result.label_classes)
         report.add_section(LABEL, "Confusion Matrix")
         report.add_plotly(LABEL, "Confusion Matrix", chart, height=390, title="Held-out Test Confusion Matrix")
+    _add_training_setup(report, config)
     report.add_section(LABEL, "Full Metrics & Config Summary", collapsed=True)
     report.add_table(
         LABEL,
@@ -52,6 +53,32 @@ def render_llm_report(
         _add_failures(report, result.failures_df, redact_samples=redact_samples)
     html_path, _ = report.render()
     return html_path
+
+
+def _add_training_setup(report: ReportEngine, config: LLMConfig) -> None:
+    """Show the preset, the weights that were trained and the switches, with their final values."""
+    title, preset = "Training Setup", config.preset_info()
+    note = "Preset: none"
+    if preset:
+        changed = ", ".join(preset["preset_overrides"])
+        note = f"Preset: {preset['preset']} ({preset['preset_version']})" + (f" · Changed: {changed}" if changed else "")
+    report.add_section(LABEL, title, description=note, collapsed=True)
+    saved = config.model_dump(mode="json")
+    names = (
+        "epochs", "batch_size", "gradient_accumulation_steps", "learning_rate", "max_length", "optimizer", "lr_scheduler",
+        "neftune_noise_alpha", "label_smoothing", "gradient_checkpointing", "use_liger_kernel", "torch_compile",
+    )  # fmt: skip
+    values = {name: saved[name] for name in names}
+    groups = {"update": {"method": config.update_method} | saved.get("update", {}), "early_stopping": saved["early_stopping"]}
+    if config.update_method == "lora":
+        groups["lora"] = saved["lora"]
+    values |= {f"{group}.{name}": value for group, options in groups.items() for name, value in options.items()}
+    report.add_table(
+        LABEL,
+        title,
+        columns=["setting", "value"],
+        rows=[{"setting": name, "value": str(value)} for name, value in values.items()],
+    )
 
 
 def _add_headline(report: ReportEngine, result: Any, config: LLMConfig) -> None:

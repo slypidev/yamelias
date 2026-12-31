@@ -11,7 +11,13 @@ import numpy as np
 
 from yamelias.core.config import LLMConfig
 from yamelias.core.splitting import SplitBundle
-from yamelias.llm.common import TrainingContext, _count_trainable_params, _release_cuda_memory
+from yamelias.llm.common import (
+    TrainingContext,
+    _count_trainable_params,
+    _release_cuda_memory,
+    trained_epochs,
+    validation_rows,
+)
 from yamelias.llm.formatting import (
     format_classification_prompt,
     format_sft_example,
@@ -128,9 +134,14 @@ def train_causal_classifier(split: SplitBundle, ctx: TrainingContext) -> dict[st
     trainable_params, total_params, trainable_pct = _count_trainable_params(model)
 
     prompts = _LabelPrompts(tokenizer, config, label_classes)
-    train_rows = _training_rows(split.x_train.tolist(), split.y_train, prompts)
+    texts = split.x_train.tolist()
+    fit, held_out = validation_rows(texts, config, int(ctx.runtime.random_state), split.y_train.tolist())
+    rows = _training_rows(texts, split.y_train, prompts)
+    train_rows, val_rows = [rows[i] for i in fit], [rows[i] for i in held_out]
     train_subword_tokens = sum(len(row["input_ids"]) for row in train_rows)
-    train_seconds, epoch_history = train_on_rows(ctx, model, train_rows, pad_id=pad_token_id(tokenizer))
+    train_seconds, epoch_history = train_on_rows(
+        ctx, model, train_rows, pad_id=pad_token_id(tokenizer), val_rows=val_rows
+    )
 
     # Greedy batched decoding on test set (and sampled train eval for overfitting check)
     model.eval()
@@ -152,11 +163,12 @@ def train_causal_classifier(split: SplitBundle, ctx: TrainingContext) -> dict[st
         "epoch_history": epoch_history,
         "train_seconds": round(train_seconds, 4),
         "eval_seconds": round(test.seconds, 4),
-        "train_subword_tokens": int(round(train_subword_tokens * config.epochs)),
+        "train_subword_tokens": int(round(train_subword_tokens * trained_epochs(config, epoch_history))),
         "eval_subword_tokens": test.prompt_tokens,
         "decode_subword_tokens": test.generated_tokens,
         "decode_seconds": round(test.seconds, 4),
         "unparsed_predictions": test.labels.count(-1),
+        "validation_samples": len(val_rows),
         "trainable_params": trainable_params,
         "total_params": total_params,
         "trainable_pct": trainable_pct,

@@ -220,7 +220,8 @@ def _run_llm_job(
         "settings": str(settings_path),
         "report": str(report_path),
     }
-    return outputs, result.metrics, lb_rows, {}
+    preset = {name: value for name, value in cfg.preset_info().items() if name != "preset_description"}
+    return outputs, result.metrics, lb_rows, {**preset, "settings": cfg.model_dump(mode="json")}
 
 
 def _run_deep_learning_job(

@@ -24,6 +24,7 @@ from pydantic import (
 
 from yamelias.core.errors import ConfigError
 from yamelias.core.language import DEFAULT_LANGUAGE, get_language, parse_language
+from yamelias.core.llm_presets import changed_values, expand_preset, find_preset
 from yamelias.core.options import validate_settings
 
 _ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
@@ -666,6 +667,11 @@ class ColabConfig(BaseModel):
 LLMMode = Literal["encoder_classification", "causal_lora", "causal_qlora"]
 LLMTask = Literal["classification", "instruction_sft"]
 PrecisionMode = Literal["auto", "fp16", "bf16", "fp32"]
+LLMPresetName = Literal["starter", "balanced", "low_vram", "max_quality", "long_text"]
+LLMUpdateMethod = Literal["full", "freeze", "lora", "oft"]
+LLMLoRAVariant = Literal["standard", "dora", "rslora", "pissa"]
+LLMOptimizer = Literal["adamw_torch", "adamw_bnb_8bit", "paged_adamw_8bit", "sgd", "adafactor"]
+LLMScheduler = Literal["linear", "cosine", "constant", "constant_with_warmup", "polynomial"]
 
 
 class LLMLoRAConfig(BaseModel):
@@ -693,6 +699,69 @@ class LLMQLoRAConfig(BaseModel):
     load_in_4bit: bool = True
     bnb_4bit_quant_type: Literal["nf4", "fp4"] = "nf4"
     bnb_4bit_use_double_quant: bool = True
+
+
+# The method that each option of ``llm.update`` belongs to.
+_UPDATE_OPTION_OWNERS = {
+    "lora_variant": "lora",
+    "unfreeze_last_n_layers": "freeze",
+    "trainable_modules": "freeze",
+    "oft_r": "oft",
+    "oft_block_size": "oft",
+    "oft_eps": "oft",
+    "target_modules": "oft",
+}
+
+
+class LLMUpdateConfig(BaseModel):
+    """Which weights of the base model are trained, and how. The size of LoRA is in ``llm.lora``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    method: LLMUpdateMethod = Field(
+        default="lora",
+        description="full: every weight. freeze: only the last layers. lora and oft: a small adapter.",
+    )
+    lora_variant: LLMLoRAVariant = Field(default="standard", description="lora only.")
+    unfreeze_last_n_layers: int = Field(default=2, ge=0, description="freeze: last transformer blocks to train.")
+    trainable_modules: list[str] = Field(
+        default_factory=list,
+        description="freeze: other modules to train, such as lm_head. The classification head always is.",
+    )
+    oft_r: int | None = Field(default=None, ge=1, description="oft: blocks per layer, instead of oft_block_size.")
+    oft_block_size: int | None = Field(
+        default=None, ge=2, le=4096, description="oft: size of each block, 32 when oft_r is not set. Bigger trains more."
+    )
+    oft_eps: float | None = Field(
+        default=None, gt=0.0, description="oft: limit how far the weights can turn (constrained OFT)."
+    )
+    target_modules: list[str] = Field(
+        default_factory=list, description="oft: layers to adapt, or all the linear ones. For lora, use lora.target_modules."
+    )
+
+    @model_validator(mode="after")
+    def _validate_update(self) -> LLMUpdateConfig:
+        for name, owner in _UPDATE_OPTION_OWNERS.items():
+            default = type(self).model_fields[name].get_default(call_default_factory=True)
+            if owner != self.method and getattr(self, name) != default:
+                hint = " Use llm.lora.target_modules." if name == "target_modules" and self.method == "lora" else ""
+                raise ValueError(f"llm.update.{name} needs llm.update.method='{owner}', not '{self.method}'.{hint}")
+        if self.oft_r is not None and self.oft_block_size is not None:
+            raise ValueError("Set llm.update.oft_r or llm.update.oft_block_size, not both: each one decides the other.")
+        return self
+
+
+class LLMEarlyStoppingConfig(BaseModel):
+    """Stop when the validation rows no longer improve, and keep the weights of the best epoch."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    patience: int = Field(default=3, ge=1, le=1000, description="Epochs in a row without improving before stopping.")
+    threshold: float = Field(default=0.0, ge=0.0, description="Smallest drop of the loss that counts as improving.")
+    val_size: float = Field(
+        default=0.1, gt=0.0, lt=1.0, description="Part of the training rows used to decide, never the test rows."
+    )
 
 
 class LLMPromptConfig(BaseModel):
@@ -821,6 +890,10 @@ class LLMConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     enabled: bool = False
+    preset: LLMPresetName | None = Field(
+        default=None, description="Named group of settings. It only fills the ones that you do not set."
+    )
+    preset_version: str | None = Field(default=None, description="Version of the preset. The last one by default.")
     mode: LLMMode = "encoder_classification"
     task: LLMTask = "classification"
     base_model: str = "distilbert-base-uncased"
@@ -844,12 +917,90 @@ class LLMConfig(BaseModel):
     warmup_ratio: float = Field(default=0.06, ge=0.0, lt=1.0)
     weight_decay: float = Field(default=0.01, ge=0.0, le=1.0)
     precision: PrecisionMode = "auto"
+    optimizer: LLMOptimizer = Field(default="adamw_torch", description="The 8bit ones need bitsandbytes.")
+    lr_scheduler: LLMScheduler = "linear"
+    neftune_noise_alpha: float | None = Field(
+        default=None, gt=0.0, le=50.0, description="Noise added to the embeddings while training, such as 5."
+    )
+    label_smoothing: float = Field(default=0.0, ge=0.0, lt=1.0)
+    gradient_checkpointing: bool = Field(
+        default=False, description="Use less memory, and more time. causal_qlora always does it."
+    )
+    use_liger_kernel: bool = Field(default=False, description="Faster kernels for some models. Needs liger-kernel and a GPU.")
+    torch_compile: bool = Field(default=False, description="Compile the model: a slow start, and faster steps.")
+    early_stopping: LLMEarlyStoppingConfig = Field(default_factory=LLMEarlyStoppingConfig)
+    update: LLMUpdateConfig | None = Field(
+        default=None, description="Which weights are trained. When it is not set, lora.enabled decides: lora or full."
+    )
     lora: LLMLoRAConfig = Field(default_factory=LLMLoRAConfig)
     qlora: LLMQLoRAConfig = Field(default_factory=LLMQLoRAConfig)
     prompt: LLMPromptConfig = Field(default_factory=LLMPromptConfig)
     prompt_benchmark: LLMPromptBenchmarkConfig = Field(default_factory=LLMPromptBenchmarkConfig)
     hf_token_env: str | None = None
     save_adapter: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def _expand_preset(cls, data: Any) -> Any:
+        return expand_preset(data)
+
+    @model_validator(mode="after")
+    def _validate_update_rules(self) -> LLMConfig:
+        """Refuse what cannot be trained, and make ``lora.enabled`` agree with ``update.method``."""
+        if self.update is None:
+            if self.mode == "causal_lora" and not self.lora.enabled:
+                raise ValueError(
+                    "llm.mode='causal_lora' requires llm.lora.enabled=True. "
+                    "To train without LoRA, set llm.update.method to full, freeze or oft."
+                )
+            if self.preset is not None:  # saved settings must hold every value that a preset can fill
+                self.update = LLMUpdateConfig(method=self.update_method)
+            return self
+        method, variant = self.update.method, self.update.lora_variant
+        if method == "lora" and not self.lora.enabled:
+            raise ValueError("llm.update.method='lora' contradicts llm.lora.enabled=False. Change one of them.")
+        if self.mode == "causal_qlora":
+            if method != "lora":
+                raise ValueError(
+                    f"llm.mode='causal_qlora' cannot use llm.update.method='{method}': 4-bit weights cannot be trained. "
+                    "Use llm.mode='causal_lora', which also accepts it, or llm.update.method='lora'."
+                )
+            if variant == "pissa":
+                raise ValueError(
+                    "llm.mode='causal_qlora' cannot use llm.update.lora_variant='pissa': it splits the original weights, "
+                    "and 4-bit ones cannot be split. Use llm.mode='causal_lora' or another variant."
+                )
+        nothing = self.update.unfreeze_last_n_layers == 0 and not self.update.trainable_modules
+        if method == "freeze" and nothing and self.mode != "encoder_classification":
+            raise ValueError(
+                "llm.update.method='freeze' would train nothing. "
+                "Set llm.update.unfreeze_last_n_layers or llm.update.trainable_modules."
+            )
+        if method != "lora" and self.lora.enabled:
+            self.lora = self.lora.model_copy(update={"enabled": False})
+        return self
+
+    @property
+    def update_method(self) -> LLMUpdateMethod:
+        if self.update is not None:
+            return self.update.method
+        return "lora" if self.lora.enabled else "full"
+
+    @property
+    def lora_variant(self) -> LLMLoRAVariant:
+        return self.update.lora_variant if self.update is not None else "standard"
+
+    def preset_info(self) -> dict[str, Any]:
+        """Say which preset filled these settings, and which of its values are not the ones used."""
+        if self.preset is None:
+            return {}
+        known = find_preset(self.preset, self.preset_version)
+        return {
+            "preset": self.preset,
+            "preset_version": self.preset_version,
+            "preset_description": known.description if known else None,
+            "preset_overrides": changed_values(self.preset, self.preset_version, self.model_dump(mode="json")),
+        }
 
     @model_validator(mode="after")
     def _validate_llm_rules(self) -> LLMConfig:
@@ -866,8 +1017,6 @@ class LLMConfig(BaseModel):
                 raise ValueError("llm.mode='causal_qlora' requires llm.lora.enabled=True.")
             if not self.qlora.load_in_4bit:
                 raise ValueError("llm.mode='causal_qlora' requires llm.qlora.load_in_4bit=True.")
-        if self.mode == "causal_lora" and not self.lora.enabled:
-            raise ValueError("llm.mode='causal_lora' requires llm.lora.enabled=True.")
         if self.task == "instruction_sft" and self.mode == "encoder_classification":
             raise ValueError(
                 "llm.task='instruction_sft' requires a causal mode ('causal_lora' or 'causal_qlora')."
@@ -880,10 +1029,11 @@ class LLMConfig(BaseModel):
 
     @model_serializer(mode="wrap")
     def _omit_unused_data(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        """Leave ``data`` out when it is not used, so that saved settings accept ``--set data.file=...``."""
+        """Leave out the groups that are not used, so that saved settings accept ``--set data.file=...``."""
         saved = handler(self)
-        if self.data is None:
-            saved.pop("data", None)
+        for name in ("data", "update", "preset", "preset_version"):
+            if getattr(self, name) is None:
+                saved.pop(name, None)
         return saved
 
     def with_data_columns(self) -> LLMConfig:

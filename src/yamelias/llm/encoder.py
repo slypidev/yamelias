@@ -11,10 +11,12 @@ from yamelias.core.benchmark import peak_cuda_vram_mb
 from yamelias.core.splitting import SplitBundle
 from yamelias.llm.common import (
     TrainingContext,
-    _apply_lora_adapter,
     _count_trainable_params,
     _release_cuda_memory,
+    apply_update,
     train_model,
+    trained_epochs,
+    validation_rows,
 )
 
 
@@ -36,11 +38,7 @@ def _load_encoder(ctx: TrainingContext, label_classes: list[str]) -> tuple[Any, 
     )
     if getattr(model.config, "pad_token_id", None) is None and tokenizer.pad_token_id is not None:
         model.config.pad_token_id = tokenizer.pad_token_id
-    if config.lora.enabled:
-        model = _apply_lora_adapter(
-            model, config, peft_mod=ctx.mods["peft"], task_type_name="SEQ_CLS"
-        )
-    return tokenizer, model
+    return tokenizer, apply_update(ctx, model, task_type_name="SEQ_CLS")
 
 
 def _encoded_dataset(torch: Any, enc: dict[str, Any], labels: np.ndarray) -> Any:
@@ -76,9 +74,11 @@ def train_encoder(split: SplitBundle, ctx: TrainingContext) -> dict[str, Any]:
         tokenizer(texts.tolist(), truncation=True, padding=True, max_length=config.max_length)
         for texts in (split.x_train, split.x_test)
     )
-    train_subword_tokens, test_subword_tokens = (
-        int(sum(sum(mask) for mask in enc["attention_mask"])) for enc in (train_enc, test_enc)
+    fit_rows, val_rows = validation_rows(
+        split.x_train.tolist(), config, int(ctx.runtime.random_state), split.y_train.tolist()
     )
+    train_subword_tokens = int(sum(sum(train_enc["attention_mask"][row]) for row in fit_rows))
+    test_subword_tokens = int(sum(sum(mask) for mask in test_enc["attention_mask"]))
     train_ds = _encoded_dataset(torch, train_enc, split.y_train)
     test_ds = _encoded_dataset(torch, test_enc, split.y_test)
 
@@ -89,7 +89,13 @@ def train_encoder(split: SplitBundle, ctx: TrainingContext) -> dict[str, Any]:
         return y_train_pred, y_test_pred, max(time.perf_counter() - started, 1e-6)
 
     train_seconds, epoch_history, (y_train_pred, y_test_pred, eval_seconds) = train_model(
-        ctx, model, train_ds, after=_predict, include_eval_batch_size=True, processing_class=tokenizer
+        ctx,
+        model,
+        torch.utils.data.Subset(train_ds, fit_rows) if val_rows else train_ds,
+        after=_predict,
+        eval_dataset=torch.utils.data.Subset(train_ds, val_rows) if val_rows else None,
+        include_eval_batch_size=True,
+        processing_class=tokenizer,
     )
 
     if config.save_adapter:
@@ -105,11 +111,12 @@ def train_encoder(split: SplitBundle, ctx: TrainingContext) -> dict[str, Any]:
         "epoch_history": epoch_history,
         "train_seconds": round(train_seconds, 4),
         "eval_seconds": round(eval_seconds, 4),
-        "train_subword_tokens": int(round(train_subword_tokens * config.epochs)),
+        "train_subword_tokens": int(round(train_subword_tokens * trained_epochs(config, epoch_history))),
         "eval_subword_tokens": test_subword_tokens,
         "decode_subword_tokens": 0,
         "decode_seconds": 0.0,
         "unparsed_predictions": 0,
+        "validation_samples": len(val_rows),
         "trainable_params": trainable_params,
         "total_params": total_params,
         "trainable_pct": trainable_pct,

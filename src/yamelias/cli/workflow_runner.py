@@ -53,6 +53,7 @@ from yamelias.core.executor import (
 )
 from yamelias.core.inventory import InventoryConfig, describe_inventory, load_inventory
 from yamelias.core.leaderboard import write_leaderboard_csv
+from yamelias.core.llm_presets import expand_preset
 from yamelias.core.manifest import sha256_file
 from yamelias.core.overwatch import ArtifactOverwatch, StagedInputs
 from yamelias.core.registry import StepDescriptor
@@ -193,6 +194,12 @@ def _job_digests(job: ExpandedJob, spec: StepDescriptor, staged: StagedInputs) -
     return digests
 
 
+def _cache_with_config(job: ExpandedJob) -> dict[str, Any]:
+    if job.step == "llm" and job.with_config.get("preset") is not None:
+        return expand_preset(job.with_config)
+    return job.with_config
+
+
 def _cache_key(
     job: ExpandedJob,
     spec: StepDescriptor,
@@ -210,7 +217,7 @@ def _cache_key(
     return compute_semantic_cache_key(
         step_name=job.step,
         step_version=spec.step_version,
-        with_config=job.with_config,
+        with_config=_cache_with_config(job),
         input_digests=digests,
         random_state=wf.config.runtime.random_state,
         device_class=environment.device_class if environment else device_class,
@@ -226,7 +233,7 @@ def _handover_key(job: ExpandedJob, digests: dict[str, Any], random_state: int) 
     return compute_semantic_cache_key(
         step_name=job.step,
         step_version="handover",
-        with_config=job.with_config,
+        with_config=_cache_with_config(job),
         input_digests=digests,
         random_state=random_state,
         library_versions={},
