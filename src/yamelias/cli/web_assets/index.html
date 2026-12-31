@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>yamelias monitor</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <span class="wordmark">yamelias</span>
+    <label class="picker" id="picker" hidden>
+      <span class="visually-hidden">Workflow and run</span>
+      <select id="run-select"></select>
+    </label>
+    <span class="connection" id="connection" role="status"></span>
+    <div class="actions">
+      <button class="primary" id="run-button" type="button" hidden>Run</button>
+      <button id="resume-button" type="button" hidden>Resume</button>
+      <button id="cancel-button" type="button" hidden>Cancel</button>
+      <button id="theme-button" type="button">Dark</button>
+    </div>
+  </header>
+
+  <div class="message" id="message" role="alert" hidden>
+    <p id="message-text"></p>
+    <button id="message-close" type="button">Dismiss</button>
+  </div>
+
+  <main class="signin" id="signin" hidden>
+    <form id="signin-form">
+      <h1>Sign in to the monitor</h1>
+      <p>Open the link printed in the terminal where the server runs, or paste its token here.</p>
+      <label for="token">Token</label>
+      <input id="token" name="token" type="password" autocomplete="off" spellcheck="false" required>
+      <p class="field-error" id="signin-error" role="alert"></p>
+      <button class="primary" type="submit">Sign in</button>
+    </form>
+  </main>
+
+  <main class="workspace" id="workspace" hidden>
+    <section class="graph" aria-labelledby="graph-title">
+      <div class="graph-head">
+        <div class="graph-name">
+          <h1 id="graph-title"></h1>
+          <p id="graph-summary"></p>
+        </div>
+        <div class="zoom" role="group" aria-label="Zoom">
+          <button id="zoom-out" type="button" aria-label="Zoom out">-</button>
+          <button id="zoom-in" type="button" aria-label="Zoom in">+</button>
+          <button id="zoom-fit" type="button">Fit</button>
+        </div>
+      </div>
+      <p class="notice" id="graph-notice" hidden></p>
+      <svg id="dag" role="group" aria-label="Workflow diagram"></svg>
+      <p class="empty" id="graph-empty" hidden></p>
+      <p class="legend" id="legend">
+        <svg width="28" height="8" aria-hidden="true"><path class="edge" d="M0 4H28"/></svg> Data
+        <svg width="28" height="8" aria-hidden="true"><path class="edge order" d="M0 4H28"/></svg> Order only
+      </p>
+    </section>
+
+    <section class="inspector" aria-label="Inspector">
+      <div class="tabs" id="tabs" role="tablist" aria-label="Run details">
+        <button role="tab" type="button" id="tab-job" data-tab="job" aria-controls="panel">Jobs</button>
+        <button role="tab" type="button" id="tab-transfers" data-tab="transfers" aria-controls="panel">Transfers</button>
+        <button role="tab" type="button" id="tab-logs" data-tab="logs" aria-controls="panel">Logs</button>
+        <button role="tab" type="button" id="tab-leaderboard" data-tab="leaderboard" aria-controls="panel">Leaderboard</button>
+        <button role="tab" type="button" id="tab-reports" data-tab="reports" aria-controls="panel">Reports</button>
+      </div>
+      <div class="panel" id="panel" role="tabpanel" tabindex="0"></div>
+    </section>
+  </main>
+
+  <dialog class="report" id="report" aria-labelledby="report-title">
+    <div class="report-head">
+      <h2 id="report-title"></h2>
+      <button id="report-close" type="button">Close</button>
+    </div>
+    <iframe id="report-frame" sandbox="allow-scripts" referrerpolicy="no-referrer" title="Report"></iframe>
+  </dialog>
+</body>
+</html>

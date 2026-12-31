@@ -314,6 +314,7 @@ colab:
 | `yamelias validate <config.yml> [--check-files] [--json]` | Validate a legacy pipeline or `jobs:` workflow (including composite templates and allowlisted plugins) before execution. |
 | `yamelias run <config.yml> [--only <stage>] [--check] [--resume <run>] [--no-cache] [--json]` | Run a legacy pipeline or a `jobs:` workflow with Overwatch staging, `.cache/` reuse, and `--resume`. `--check` previews cache hits without running compute. |
 | `yamelias status <run_dir_or_latest.json> [--json]` | Inspect workflow run status, job states, transfers, and errors from `events.jsonl`. |
+| `yamelias serve [<workflow.yml>] [--check] [--json]` | Watch workflows and their runs in the browser, and start, cancel or resume them ([details](#watching-runs-in-the-browser)). |
 | `yamelias step <name> --enable-plugin <sel> [--input slot=path] [--output-dir <dir>]` | Run an allowlisted custom `step` plugin standalone (`--describe`, `--check`, `--set`, `--json`). |
 | `yamelias-preprocess --input <file> --output-dir <dir> [--set option=value]` | Clean and label files without a pipeline ([details](#using-one-step-on-its-own)). |
 | `yamelias-topic --input <file> --output-dir <dir> [--set option=value]` | Find the topics of each label without a pipeline ([details](#using-one-step-on-its-own)). |
@@ -329,6 +330,23 @@ colab:
 | `yamelias colab pack <config.yml> --stage <stage>` | Generate redacted config, Parquet snapshot, and nbformat v4.5 notebook for Colab / `colab-mcp`. |
 | `yamelias-report merge <r1.html> <r2.html> ...` *(or `yamelias merge-reports`)* | Merge standalone HTML reports into a sandboxed viewer (`sandbox="allow-scripts"`). |
 | `yamelias-report compare <run_A> <run_B>` *(or `yamelias compare-runs`)* | Compare two runs (metric deltas, redacted config diff, input hashes) as HTML + JSON. |
+
+---
+
+### Watching runs in the browser
+
+```bash
+yamelias serve workflow.yml                    # its diagram and runs, with Run, Resume and Cancel
+yamelias serve --experiments-dir experiments   # only the runs that already exist
+yamelias serve workflow.yml --check --json     # check the settings without starting
+```
+
+It opens a page with the diagram of a `jobs:` workflow, the state of each job as it runs, transfers, logs, errors, the leaderboard and the HTML reports. Nothing else has to be installed. The page never edits YAML files.
+
+- **Signing in:** the command prints a link that signs you in. Programs can send `Authorization: Bearer <token>` to `/api/overview`, `/api/workflow` and `/api/runs/<workflow>/<run_id>`. Set your own token with `--token`.
+- **Who can connect:** only this machine. `--host 0.0.0.0 --allow-lan` opens it to the network. Whoever has the token can then run your workflow, and traffic is not encrypted, so use it only on networks you trust.
+- **Stopping:** Ctrl+C also cancels the runs started from the page. Continue them later with Resume. Runs started in a terminal are shown, but only that terminal can cancel them.
+- **Resuming:** it uses the workflow given to the command, or the copy saved in the run when there is none. That copy does not work for workflows that use templates by a relative path: give the workflow file for those.
 
 ---
 
@@ -502,6 +520,7 @@ Allow-list it under `plugins.enabled: [word_count]` in a `jobs:` workflow (inclu
 - **No plaintext secrets**: literal `password` values in YAML fail pre-flight (`YAM-CFG-003`), and `manifest.json` / Colab bundles always use `redact_config`.
 - **Single-read SHA-256 model integrity**: `yamelias predict` reads `.joblib` bytes once, checks SHA-256 against the trusted `manifest.json` before unpickling from memory (eliminating TOCTOU drift). *Never load a `.joblib` + `manifest.json` pair from an untrusted third party.*
 - **Strict plugin allowlist**: `yamelias plugins list` and `PluginRegistry` never call `EntryPoint.load()` unless the plugin is explicitly allow-listed in `plugins.enabled`.
+- **Closed web monitor**: `yamelias serve` listens only on this machine unless `--allow-lan` is given, needs a token, refuses requests from other sites, never edits files chosen by the browser, and shows reports in a sandbox that cannot reach the server.
 - **XSS-safe standalone reports**: Jinja2 `select_autoescape()` is enabled across all HTML templates, merged iframes run under `sandbox="allow-scripts"` (without `allow-same-origin`), and reports open without a server. Their text, numbers and tables work offline; the interactive charts (Plotly and pyLDAvis) load their scripts from the internet.
 
 ---

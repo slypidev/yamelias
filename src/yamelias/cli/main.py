@@ -236,6 +236,69 @@ def status_cmd(target: str, as_json: bool) -> None:
         click.echo(f"  - {job_id} ({info.get('step') or '?'}): {info['status']}{err_code}")
 
 
+@cli.command("serve", cls=_JsonCommand)
+@click.argument("workflow_path", required=False, type=click.Path(exists=False))
+@click.option(
+    "--experiments-dir",
+    default=None,
+    type=click.Path(exists=False),
+    help="Folder with the runs to show. By default, the one of the workflow, or `experiments`.",
+)
+@click.option("--host", default="127.0.0.1", show_default=True, help="Address to listen on. Others than this machine need --allow-lan.")
+@click.option("--port", default=8765, show_default=True, type=click.IntRange(0, 65535), help="Port to listen on. 0 picks a free one.")
+@click.option("--token", default=None, help="Secret to sign in with. By default, a new random one each time.")
+@click.option("--allow-lan", is_flag=True, help="Let other machines connect. Traffic is not encrypted.")
+@click.option("--no-browser", is_flag=True, help="Do not open the browser.")
+@click.option("--check", "check_only", is_flag=True, help="Check the settings without starting the server.")
+@click.option("--json", "as_json", is_flag=True, help="Output structured JSON.")
+def serve_cmd(
+    workflow_path: str | None,
+    experiments_dir: str | None,
+    host: str,
+    port: int,
+    token: str | None,
+    allow_lan: bool,
+    no_browser: bool,
+    check_only: bool,
+    as_json: bool,
+) -> None:
+    """Watch workflows and their runs in the browser, and start, cancel or resume them.
+
+    WORKFLOW_PATH is a `jobs:` YAML. Without it, only the runs that already exist are shown.
+    """
+    import webbrowser
+
+    from yamelias.cli.web_server import MonitorServer, resolve_serve_config
+
+    config = _run_cli_action(
+        "serve",
+        as_json,
+        lambda: resolve_serve_config(
+            workflow_path, experiments_dir=experiments_dir, host=host, port=port, token=token, allow_lan=allow_lan
+        ),
+    )
+    if check_only:
+        if as_json:
+            click.echo(json_text({"status": "ok", "mode": "check", **config.to_dict()}))
+        else:
+            click.echo("\n".join(["Valid server settings:", *(f"  {name}: {value}" for name, value in config.to_dict().items())]))
+        return
+    server = _run_cli_action("serve", as_json, lambda: MonitorServer(config, token=token))
+    if as_json:
+        ready = {"status": "ok", "mode": "serve", **config.to_dict(), "port": server.server_port}
+        click.echo(json_text({**ready, "url": server.url, "login_url": server.login_url}))
+    else:
+        click.echo(f"Web monitor: {server.url}\nSign in with this link: {server.login_url}\nPress Ctrl+C to stop. Runs started here stop too.")
+    if not no_browser:
+        webbrowser.open(server.login_url)
+    try:
+        server.serve_forever(poll_interval=0.2)
+    except KeyboardInterrupt:
+        click.echo("Stopping the server and the runs it started.", err=True)
+    finally:
+        server.close()
+
+
 @cli.command("merge-reports")
 @click.argument("report_paths", nargs=-1, required=True)
 @click.option("--output-dir", default="merged_reports", show_default=True)

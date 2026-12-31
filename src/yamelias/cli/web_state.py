@@ -1,0 +1,532 @@
+"""What the web monitor can see and do: runs on disk, the workflow DAG, and the runs it started itself."""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import re
+import threading
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from yamelias.cli.workflow_runner import _load_resume_state, _load_runnable_workflow, run_workflow
+from yamelias.core.cache import runs_root, safe_job_relpath
+from yamelias.core.errors import DataError, StepExecutionError, YameliasError
+from yamelias.core.events import EventLog, summarize_run_events
+from yamelias.core.executor import LocalProcessExecutor
+from yamelias.core.workflow import ValidatedWorkflow, load_and_validate_workflow
+
+MAX_LOG_BYTES = 64 * 1024
+MAX_ROWS = 500
+MAX_RUNS = 200
+REPORT_SUFFIXES = (".html", ".htm")
+_SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_UNSAFE_CHARS = frozenset('/\\:\x00')
+_FINAL_EVENTS = frozenset({"run_finished", "run_failed", "run_cancelled"})
+_MANIFEST_FIELDS = ("schema_version", "status", "plugins", "execution_order", "composite_groups", "composite_outputs", "saved", "artifacts")
+
+
+class WebError(YameliasError):
+    """A request the monitor refuses, with the HTTP status to answer."""
+
+    stage = "serve"
+
+    def __init__(self, http_status: int, code: str, cause: str, *, origin: str | None = None, hint: str | None = None) -> None:
+        super().__init__(code, cause, origin=origin, hint=hint)
+        self.http_status = http_status
+
+
+def _not_found(what: str) -> WebError:
+    return WebError(404, "YAM-DAT-007", f"{what} was not found.")
+
+
+def resolve_inside(root: Path, *parts: str) -> Path:
+    """Join untrusted path segments to ``root``. Links are followed first, so none can lead outside."""
+    refused = WebError(403, "YAM-SEC-004", "The requested path is outside the folder it belongs to.")
+    if not parts or any(part.strip() in {"", ".", ".."} or _UNSAFE_CHARS & set(part) for part in parts):
+        raise refused
+    try:
+        base = root.resolve()
+        target = base.joinpath(*parts).resolve()
+    except (OSError, ValueError) as exc:
+        raise refused from exc
+    if target == base or not target.is_relative_to(base):
+        raise refused
+    return target
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _summarize(run_dir: Path) -> dict[str, Any]:
+    """Summarize a run. Its last line may still be half written, so a failed read is tried again."""
+    for _ in range(3):
+        try:
+            return summarize_run_events(run_dir)
+        except DataError:
+            time.sleep(0.05)
+    return summarize_run_events(run_dir)
+
+
+def _tail(path: Path) -> dict[str, Any]:
+    """Return the end of a log, which may be huge or still growing."""
+    if not path.is_file():
+        return {"text": "", "size": 0, "truncated": False}
+    with path.open("rb") as fh:
+        size = fh.seek(0, os.SEEK_END)
+        start = max(0, size - MAX_LOG_BYTES)
+        fh.seek(start)
+        text = fh.read(MAX_LOG_BYTES).decode("utf-8", errors="replace")
+    return {"text": text, "size": size, "truncated": start > 0}
+
+
+def _tainted_jobs(wf: ValidatedWorkflow) -> set[str]:
+    """Return the jobs that read private data, directly or through the output of another job."""
+    tainted = {jid for jid, job in wf.jobs.items() if job.private}
+    for jid in wf.execution_order:
+        if any(edge["to"] == jid and edge["from"] in tainted for edge in wf.edges):
+            tainted.add(jid)
+    return tainted
+
+
+def _composite_parent(job_id: str, groups: dict[str, Any]) -> str | None:
+    """Return the innermost `workflow:` job that contains ``job_id``."""
+    return max((cid for cid, inside in groups.items() if job_id in inside), key=len, default=None)
+
+
+def workflow_graph(wf: ValidatedWorkflow) -> dict[str, Any]:
+    """Describe a validated workflow as nodes and edges."""
+    tainted = _tainted_jobs(wf)
+    data = {(edge["from"], edge["to"]) for edge in wf.edges}
+    return {
+        "name": wf.name,
+        "nodes": [
+            {
+                "job_id": jid,
+                "step": wf.jobs[jid].step,
+                "template_id": wf.jobs[jid].template_id,
+                "composite_parent": _composite_parent(jid, wf.composite_groups),
+                "runs_on": wf.jobs[jid].runs_on,
+                "private": wf.jobs[jid].private,
+                "tainted": jid in tainted,
+                "redact_samples": wf.jobs[jid].redact_samples,
+            }
+            for jid in wf.execution_order
+        ],
+        "edges": [
+            {"from_job": e["from"], "output": e["output"], "to_job": e["to"], "input": e["input"]} for e in wf.edges
+        ],
+        "needs": [
+            {"from_job": up, "to_job": jid}
+            for jid in wf.execution_order
+            for up in wf.dependencies[jid]
+            if (up, jid) not in data
+        ],
+        "composite_groups": wf.composite_groups,
+        "composite_outputs": wf.composite_outputs,
+        "matrix_groups": wf.matrix_groups,
+        "save_targets": {
+            name: {"from_job": rule.from_job, "output": rule.output, "to": rule.to} for name, rule in wf.save_rules.items()
+        },
+        "plugins": wf.active_plugins,
+        "is_template": bool(wf.config.inputs),
+    }
+
+
+def _recorded_graph(name: str, run_dir: Path) -> dict[str, Any]:
+    """Rebuild what is known of a DAG from the files of a run, when its YAML can no longer be validated."""
+    summary = _summarize(run_dir)
+    manifest = _read_json(resolve_inside(run_dir, "manifest.json"))
+    recorded = {**(manifest.get("jobs") or {}), **summary["jobs"]}
+    groups = manifest.get("composite_groups") or {}
+    order = [jid for jid in manifest.get("execution_order") or [] if jid in recorded]
+    return {
+        "name": name,
+        "nodes": [
+            {
+                "job_id": jid,
+                "step": recorded[jid].get("step"),
+                "template_id": jid,
+                "composite_parent": _composite_parent(jid, groups),
+                "runs_on": None,
+                "private": None,
+                "tainted": (manifest.get("jobs") or {}).get(jid, {}).get("tainted"),
+                "redact_samples": None,
+            }
+            for jid in dict.fromkeys([*order, *recorded])
+        ],
+        "edges": [
+            {"from_job": t["from_job"], "output": t["output"], "to_job": t["to_job"], "input": None}
+            for t in summary["transfers"]
+            if t["from_job"] in recorded
+        ],
+        "needs": [],
+        "composite_groups": groups,
+        "composite_outputs": manifest.get("composite_outputs") or {},
+        "matrix_groups": {},
+        "save_targets": {},
+        "plugins": manifest.get("plugins") or {},
+        "is_template": False,
+    }
+
+
+@dataclass
+class ManagedRun:
+    """A run that this server started, so it can cancel it."""
+
+    workflow: str
+    run_id: str
+    run_dir: Path
+    workflow_path: Path
+    use_cache: bool = True
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    executor: LocalProcessExecutor = field(default_factory=LocalProcessExecutor)
+    thread: threading.Thread | None = None
+
+
+class MonitorState:
+    """Reads the runs under one experiments folder and controls those started here."""
+
+    def __init__(self, experiments_dir: Path, workflow_path: Path | None = None, workflow_name: str | None = None) -> None:
+        self.experiments_dir = experiments_dir.resolve()
+        self.workflow_path = workflow_path.resolve() if workflow_path else None
+        self.workflow_name = workflow_name
+        self._lock = threading.Lock()
+        self._active: dict[Path, ManagedRun] = {}
+        self._closed = False
+        self._summaries: dict[Path, tuple[tuple[int, int], dict[str, Any]]] = {}
+
+    # Finding runs
+
+    def run_dir(self, workflow: str, run_id: str) -> Path:
+        """Return the folder of a run, checking that both names stay inside the experiments folder."""
+        for name in (workflow, run_id):
+            if not _SAFE_NAME.fullmatch(name) or ".." in name:
+                raise WebError(403, "YAM-SEC-004", "Workflow and run names cannot contain paths.")
+        path = resolve_inside(resolve_inside(self.experiments_dir, workflow, "runs"), run_id)
+        if not resolve_inside(path, "events.jsonl").is_file():
+            raise _not_found(f"Run '{run_id}' of workflow '{workflow}'")
+        return path
+
+    def _brief(self, run_dir: Path) -> dict[str, Any]:
+        """Return the summary of one run for the list. Unchanged runs are not read again."""
+        events = resolve_inside(run_dir, "events.jsonl")
+        stat = events.stat()
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        cached = self._summaries.get(run_dir)
+        if cached is None or cached[0] != stamp:
+            brief: dict[str, Any] = {"run_id": run_dir.name, "updated": stat.st_mtime}
+            try:
+                summary = _summarize(run_dir)
+                brief |= {key: summary[key] for key in ("status", "started_at", "finished_at", "counts")}
+            except YameliasError as exc:
+                brief |= {"status": "unreadable", "started_at": None, "finished_at": None, "counts": {}, "error": exc.to_dict()}
+            cached = (stamp, brief)
+            self._summaries[run_dir] = cached
+        return {**cached[1], "active": self.is_active(run_dir)}
+
+    def _workflow_runs(self, name: str) -> dict[str, Any] | None:
+        """List the runs of one workflow folder, newest first. Return None when it is not a workflow."""
+        try:
+            runs = resolve_inside(self.experiments_dir, name, "runs")
+            folders = list(runs.iterdir()) if runs.is_dir() else []
+        except (OSError, WebError):
+            return None
+        found = []
+        for folder in folders:
+            try:
+                found.append(self._brief(self.run_dir(name, folder.name)))
+            except (OSError, WebError):  # not a run, a link that leads outside, or deleted just now
+                continue
+        if not found:
+            return None
+        found.sort(key=lambda run: (run["started_at"] or "", run["updated"]), reverse=True)
+        latest = None
+        try:
+            latest = _read_json(resolve_inside(self.experiments_dir, name, "latest.json")).get("run_id")
+        except WebError:
+            pass
+        return {"name": name, "latest_run_id": latest, "total_runs": len(found), "runs": found[:MAX_RUNS]}
+
+    def overview(self) -> dict[str, Any]:
+        """List the configured workflow and every run found on disk."""
+        names = []
+        if self.experiments_dir.is_dir():
+            names = sorted(d.name for d in self.experiments_dir.iterdir() if d.is_dir() and _SAFE_NAME.fullmatch(d.name))
+        with self._lock:
+            active = [{"workflow": run.workflow, "run_id": run.run_id} for run in self._active.values()]
+        configured = {"name": self.workflow_name, "path": str(self.workflow_path)} if self.workflow_path else None
+        return {
+            "experiments_dir": str(self.experiments_dir),
+            "configured_workflow": configured,
+            "workflows": [found for name in names if (found := self._workflow_runs(name))],
+            "active_runs": active,
+        }
+
+    # Reading one run
+
+    def graph(self, workflow: str | None = None, run_id: str | None = None) -> dict[str, Any]:
+        """Return the DAG of the configured workflow, or the one a run used."""
+        if workflow is None or run_id is None:
+            if self.workflow_path is None:
+                raise WebError(
+                    404, "YAM-CFG-004", "No workflow YAML was given to this server.", hint="Start it with `yamelias serve <workflow.yml>`."
+                )
+            wf = load_and_validate_workflow(self.workflow_path)
+            self.workflow_name = wf.name
+            return {**workflow_graph(wf), "source": "workflow", "notice": None}
+        run_dir = self.run_dir(workflow, run_id)
+        try:
+            return {**workflow_graph(self._run_snapshot(run_dir)), "source": "run", "notice": None}
+        except YameliasError:
+            # The copy inside the run cannot find templates given by a relative path.
+            pass
+        current = self._configured_graph_for(workflow, run_dir)
+        if current is not None:
+            notice = "Drawn from the current YAML, which may have changed since this run."
+            return {**current, "source": "workflow", "notice": notice}
+        notice = "Rebuilt from the recorded events: the copy of the workflow inside this run cannot be validated on its own."
+        return {**_recorded_graph(workflow, run_dir), "source": "events", "notice": notice}
+
+    def _configured_graph_for(self, workflow: str, run_dir: Path) -> dict[str, Any] | None:
+        """Return the DAG of the configured workflow if it still has every job of this run."""
+        if self.workflow_path is None:
+            return None
+        try:
+            wf = load_and_validate_workflow(self.workflow_path)
+        except YameliasError:
+            return None
+        same = wf.name == workflow and set(_summarize(run_dir)["jobs"]) <= set(wf.jobs)
+        return workflow_graph(wf) if same else None
+
+    @staticmethod
+    def _run_snapshot(run_dir: Path) -> ValidatedWorkflow:
+        return load_and_validate_workflow(resolve_inside(run_dir, "workflow.resolved.yml"))
+
+    def run_detail(self, workflow: str, run_id: str) -> dict[str, Any]:
+        """Return everything the inspector shows about one run, except its logs."""
+        run_dir = self.run_dir(workflow, run_id)
+        active = self.is_active(run_dir)
+        summary = _summarize(run_dir)
+        manifest = _read_json(resolve_inside(run_dir, "manifest.json"))
+        states = manifest.get("jobs") or {}
+        if summary["status"] not in {"running", "pending"}:
+            # Skipped jobs have no events: only the manifest knows about them.
+            for jid, state in states.items():
+                if state.get("status") == "skipped" and jid not in summary["jobs"]:
+                    summary["jobs"][jid] = {"job_id": jid, **state}
+                    summary["counts"]["skipped"] = summary["counts"].get("skipped", 0) + 1
+        for transfer in summary["transfers"]:
+            transfer["tainted"] = states.get(transfer["from_job"], {}).get("tainted")
+        return {
+            **summary,
+            "workflow": workflow,
+            "run_id": run_dir.name,
+            "active": active,
+            "manifest": {key: manifest[key] for key in _MANIFEST_FIELDS if key in manifest},
+            "leaderboard": self._leaderboard(run_dir),
+            "reports": self._reports(run_dir, list(summary["jobs"])),
+        }
+
+    @staticmethod
+    def _leaderboard(run_dir: Path) -> dict[str, Any]:
+        path = resolve_inside(run_dir, "leaderboard.csv")
+        if not path.is_file():
+            return {"columns": [], "rows": [], "truncated": False}
+        with path.open(encoding="utf-8", newline="") as fh:
+            reader = csv.DictReader(fh)
+            rows = [row for _, row in zip(range(MAX_ROWS + 1), reader)]
+            return {"columns": list(reader.fieldnames or []), "rows": rows[:MAX_ROWS], "truncated": len(rows) > MAX_ROWS}
+
+    @staticmethod
+    def _reports(run_dir: Path, job_ids: list[str]) -> list[dict[str, Any]]:
+        """List the HTML reports inside a run, with the job that wrote each one."""
+        folders = {("jobs", *safe_job_relpath(jid).parts): jid for jid in job_ids}
+        found = []
+        for folder, _, files in os.walk(run_dir):
+            for name in files:
+                parts = (Path(folder) / name).relative_to(run_dir).parts
+                if not name.lower().endswith(REPORT_SUFFIXES):
+                    continue
+                try:
+                    size = resolve_inside(run_dir, *parts).stat().st_size
+                except (OSError, WebError):
+                    continue
+                owner = next((jid for key, jid in folders.items() if parts[: len(key)] == key), None)
+                found.append({"path": "/".join(parts), "job_id": owner, "size": size})
+        return sorted(found, key=lambda report: report["path"])[:MAX_ROWS]
+
+    def report_path(self, workflow: str, run_id: str, parts: list[str]) -> Path:
+        """Return one HTML report inside a run."""
+        path = resolve_inside(self.run_dir(workflow, run_id), *parts)
+        if path.suffix.lower() not in REPORT_SUFFIXES or not path.is_file():
+            raise _not_found("That report")
+        return path
+
+    def job_logs(self, workflow: str, run_id: str, job_id: str) -> dict[str, Any]:
+        """Return the end of the logs of one job, which are empty until it starts."""
+        run_dir = self.run_dir(workflow, run_id)
+        try:
+            relative = safe_job_relpath(job_id)
+        except YameliasError as exc:
+            raise WebError(403, "YAM-SEC-004", "That job id is not a safe path.") from exc
+        job_dir = resolve_inside(run_dir, "jobs", *relative.parts)
+        if not job_dir.is_dir() and job_id not in _summarize(run_dir)["jobs"]:
+            raise _not_found(f"Job '{job_id}'")
+        return {
+            "job_id": job_id,
+            "stdout": _tail(resolve_inside(job_dir, "stdout.log")),
+            "stderr": _tail(resolve_inside(job_dir, "stderr.log")),
+        }
+
+    def follow(
+        self, workflow: str, run_id: str, *, stopped: Callable[[float], bool], poll: float = 0.25
+    ) -> Iterator[tuple[str, dict[str, Any]] | None]:
+        """Yield a snapshot, then each new event, then ``end``. Yield None when nothing happened.
+
+        ``stopped(seconds)`` waits that long and tells whether the server is closing.
+        """
+        run_dir = self.run_dir(workflow, run_id)
+        events = resolve_inside(run_dir, "events.jsonl")
+        # Read the size first: an event written meanwhile is then sent twice instead of lost.
+        offset = events.stat().st_size
+        snapshot = self.run_detail(workflow, run_id)
+        yield "snapshot", snapshot
+        finished = snapshot["status"] not in {"running", "pending"}
+        while True:
+            # Ask before reading: a run that stops being active has already written its last event.
+            active = self.is_active(run_dir)
+            with events.open("rb") as fh:
+                if events.stat().st_size < offset:
+                    offset = 0
+                fh.seek(offset)
+                complete, newline, _ = fh.read().rpartition(b"\n")
+            offset += len(complete) + len(newline)
+            lines = [line for line in complete.split(b"\n") if line.strip()]
+            for line in lines:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                finished = event.get("event") in _FINAL_EVENTS
+                yield "run_event", event
+            if finished and not active:
+                yield "end", {"run_id": run_dir.name}
+                return
+            if not lines:
+                yield None
+            if stopped(poll):
+                return
+
+    # Starting and stopping runs
+
+    def is_active(self, run_dir: Path) -> bool:
+        with self._lock:
+            return run_dir in self._active
+
+    def _check_owned(self, wf: ValidatedWorkflow, runs: Path) -> None:
+        """Refuse a workflow whose results would go somewhere else than ``runs``."""
+        if runs_root(wf.config.runtime.experiments_dir, wf.name).resolve() != runs:
+            raise WebError(
+                409,
+                "YAM-CFG-012",
+                f"Workflow '{wf.name}' does not write its runs to '{runs}'.",
+                hint="Check `name:` and `runtime.experiments_dir` in the YAML, then restart the server.",
+            )
+
+    def start_run(self, *, use_cache: bool = True) -> dict[str, Any]:
+        """Start a new run of the configured workflow in the background."""
+        if self.workflow_path is None:
+            raise WebError(
+                409, "YAM-CFG-004", "No workflow YAML was given to this server.", hint="Start it with `yamelias serve <workflow.yml>`."
+            )
+        wf = _load_runnable_workflow(self.workflow_path, check_files=False)
+        self.workflow_name = wf.name
+        self._check_owned(wf, resolve_inside(self.experiments_dir, wf.name, "runs"))
+        run_dir = _load_resume_state(wf, None)[0].resolve()
+        # Creating the run here gives its id at once. The runner then fills it as if it resumed an empty run.
+        run_dir.mkdir(parents=True)
+        (run_dir / "events.jsonl").touch()
+        return self._launch(ManagedRun(wf.name, run_dir.name, run_dir, self.workflow_path, use_cache))
+
+    def resume_run(self, workflow: str, run_id: str, *, force: bool = False) -> dict[str, Any]:
+        """Resume a run in the background, with the configured workflow or the copy inside the run."""
+        run_dir = self.run_dir(workflow, run_id)
+        if self.is_active(run_dir):
+            raise self._already_running(run_id)
+        if not force and _summarize(run_dir)["status"] == "running":
+            raise WebError(
+                409,
+                "YAM-RUN-018",
+                f"Run '{run_id}' has not finished, and this server did not start it.",
+                hint="Another process may be running it. If that process has stopped, resume with `force`.",
+            )
+        path = self.workflow_path or resolve_inside(run_dir, "workflow.resolved.yml")
+        self._check_owned(_load_runnable_workflow(path, check_files=False), run_dir.parent)
+        return self._launch(ManagedRun(workflow, run_dir.name, run_dir, path))
+
+    @staticmethod
+    def _already_running(run_id: str) -> WebError:
+        return WebError(409, "YAM-RUN-017", f"Run '{run_id}' is already running in this server.")
+
+    def _launch(self, run: ManagedRun) -> dict[str, Any]:
+        with self._lock:
+            if self._closed:
+                raise WebError(503, "YAM-RUN-017", "The server is closing.")
+            if run.run_dir in self._active:
+                raise self._already_running(run.run_id)
+            run.thread = threading.Thread(target=self._work, args=(run,), name=f"yamelias-{run.run_id}", daemon=True)
+            self._active[run.run_dir] = run
+            run.thread.start()
+        return {"workflow": run.workflow, "run_id": run.run_id}
+
+    def _work(self, run: ManagedRun) -> None:
+        try:
+            run_workflow(
+                run.workflow_path,
+                resume_run_id=str(run.run_dir),
+                use_cache=run.use_cache,
+                executor=run.executor,
+                cancel_event=run.cancel_event,
+            )
+        except (Exception, SystemExit) as exc:
+            # Nobody waits for this thread: without this event the run would look alive forever.
+            if not isinstance(exc, YameliasError):
+                exc = StepExecutionError(code="YAM-RUN-000", stage="serve", cause=f"{type(exc).__name__}: {exc}")
+            EventLog(run.run_dir / "events.jsonl", run_id=run.run_id).emit("run_failed", status="failed", error=exc.to_dict())
+        finally:
+            with self._lock:
+                self._active.pop(run.run_dir, None)
+
+    def cancel_run(self, workflow: str, run_id: str) -> dict[str, Any]:
+        """Ask a run started by this server to stop."""
+        run_dir = self.run_dir(workflow, run_id)
+        with self._lock:
+            run = self._active.get(run_dir)
+        if run is None:
+            raise WebError(409, "YAM-RUN-017", f"Run '{run_id}' is not running in this server, so it cannot be cancelled here.")
+        run.cancel_event.set()
+        run.executor.cancel_all()
+        return {"workflow": workflow, "run_id": run_dir.name, "cancelling": True}
+
+    def close(self, timeout: float = 15.0) -> None:
+        """Cancel the runs started here and wait for them, so that no job is left without its runner."""
+        with self._lock:
+            self._closed = True
+            runs = list(self._active.values())
+        for run in runs:
+            run.cancel_event.set()
+            run.executor.cancel_all()
+        deadline = time.monotonic() + timeout
+        for run in runs:
+            if run.thread is not None:
+                run.thread.join(max(0.0, deadline - time.monotonic()))

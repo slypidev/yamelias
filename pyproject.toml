@@ -106,6 +106,7 @@ include = ["yamelias*"]
 
 [tool.setuptools.package-data]
 "yamelias.report" = ["templates/*.j2"]
+"yamelias.cli" = ["web_assets/*"]
 "yamelias.core" = ["sql/*.sql", "languages.yml"]
 
 [tool.pytest.ini_options]
