@@ -208,6 +208,11 @@ def extract_with_file_digests(step_name: str, with_config: dict[str, Any]) -> di
                 mn = sub.get("model_name")
                 if isinstance(mn, str) and mn.strip() and Path(mn).exists():
                     digests[f"with.{sec}.model_name"] = sha256_path(mn)
+        retrieval = with_config.get("retrieval")
+        if isinstance(retrieval, dict) and isinstance(retrieval.get("reranker"), dict):
+            rr_mn = retrieval["reranker"].get("model_name")
+            if isinstance(rr_mn, str) and rr_mn.strip() and Path(rr_mn).exists():
+                digests["with.retrieval.reranker.model_name"] = sha256_path(rr_mn)
     return digests
 
 

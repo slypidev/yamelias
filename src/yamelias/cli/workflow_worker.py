@@ -166,7 +166,7 @@ def _run_topic_job(
 
     df = read_input_file(inputs["data"])
     cfg = validate_settings(TopicModelingConfig, {"enabled": True, **with_cfg})
-    summaries = run_topic_modeling(df, cfg, runtime, use_spacy=False, render_pyldavis=True)
+    summaries = run_topic_modeling(df, cfg, runtime, render_pyldavis=True)
     report_path = render_topic_report(summaries, job_dir)
     topics_path = job_dir / "topics.json"
     serialized = [

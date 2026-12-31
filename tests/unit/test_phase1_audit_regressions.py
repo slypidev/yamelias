@@ -404,6 +404,55 @@ class TestPhase1AuditRegressions(unittest.TestCase):
             r_text = runner.invoke(cli, ["run", str(wf_fail)])
             self.assertEqual(r_text.exit_code, 1)
 
+    def test_r1_non_private_redacted_merged_report_saves_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path = _write_csv(root / "public_posts.csv", n_per_class=4, secret="SAMPLE_TEXT_888")
+            exp_dir = root / "experiments"
+            out_dir = root / "saved_out"
+
+            wf_path = root / "non_private_redacted_merge.yml"
+            wf_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "name": "redacted_merge_ok",
+                        "runtime": {"experiments_dir": str(exp_dir), "n_jobs": 1, "device": "cpu"},
+                        "storage_roots": {"pub": {"path": str(out_dir), "allow_private": False}},
+                        "jobs": {
+                            "clean": {
+                                "step": "preprocessing",
+                                "redact_samples": True,
+                                "inputs": {"files": [str(csv_path)]},
+                                "with": {
+                                    "config": {
+                                        "filter_language": False,
+                                        "remove_stopwords": False,
+                                        "fix_contractions": False,
+                                        "prepare_dataset": False,
+                                        "generate_report": True,
+                                    }
+                                },
+                            },
+                            "merged": {
+                                "step": "merge_reports",
+                                "inputs": {"reports": [{"from": "clean", "output": "report"}]},
+                            },
+                        },
+                        "save": {
+                            "rep": {"from": "merged", "output": "report", "to": "pub", "redact_samples": True}
+                        },
+                    },
+                    sort_keys=False,
+                ),
+                encoding="utf-8",
+            )
+            res = run_workflow(wf_path)
+            self.assertEqual(res["run_status"], "ok")
+            dst = Path(res["saved"]["rep"]["destination"])
+            self.assertTrue(dst.is_file())
+            self.assertTrue(res["saved"]["rep"]["redacted"])
+            self.assertNotIn("sample_text_888", dst.read_text(encoding="utf-8").lower())
+
 
 if __name__ == "__main__":
     unittest.main()

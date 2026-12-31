@@ -373,8 +373,12 @@ def _is_report_redacted(
     redacted_reports: set[str],
 ) -> bool:
     if job.step == "merge_reports":
-        tainted_deps = [d for d in wf.dependencies[job.job_id] if d in tainted_jobs]
-        return bool(tainted_deps) and all(d in redacted_reports for d in tainted_deps)
+        deps = wf.dependencies[job.job_id]
+        if not deps:
+            return False
+        tainted_deps = [d for d in deps if d in tainted_jobs]
+        checked = tainted_deps if tainted_deps else deps
+        return all(d in redacted_reports for d in checked)
     return bool(job.redact_samples and steps[job.step].supports_redaction)
 
 
