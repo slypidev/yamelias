@@ -26,10 +26,6 @@ class TestColabRunner(unittest.TestCase):
             ColabConfig(repo_url="http://github.com/slypidev/yamelias.git")
         with self.assertRaises(ValidationError):
             ColabConfig(branch="--upload-pack=evil")
-        for token in ("sk-SECRET_VALUE_999", "ghp_SECRETVALUE99999"):
-            with self.assertRaises(ValidationError) as caught:
-                ColabConfig(token_secret_name=token)
-            self.assertNotIn("SECRET", caught.exception.errors()[0]["msg"])
         with self.assertRaises(ValidationError):
             ColabConfig(branch="main;rm -rf /")
         with self.assertRaises(ValidationError):
@@ -65,7 +61,6 @@ class TestColabRunner(unittest.TestCase):
                             "branch": "main",
                             "accelerator": "gpu",
                             "extras": ["optuna", "embeddings"],
-                            "token_secret_name": "YAMELIAS_GH_TOKEN",
                         },
                         "classification": {"enabled": True},
                     }
@@ -94,7 +89,7 @@ class TestColabRunner(unittest.TestCase):
             assert bundle.snapshot_path is not None
             self.assertTrue(bundle.snapshot_path.is_file())
 
-            # Notebook must be valid nbformat 4 with cleared outputs, ephemeral GIT_ASKPASS, and disabled credential.helper
+            # Notebook must be valid nbformat 4 with cleared outputs, and clone the public repo without a token
             nb = json.loads(bundle.notebook_path.read_text(encoding="utf-8"))
             self.assertEqual(nb["nbformat"], 4)
             self.assertEqual(nb["metadata"].get("accelerator"), "GPU")
@@ -104,9 +99,12 @@ class TestColabRunner(unittest.TestCase):
                 self.assertEqual(cell["outputs"], [])
                 self.assertIsNone(cell["execution_count"])
             joined_src = "\n".join("".join(c["source"]) for c in code_cells)
-            self.assertIn("GIT_ASKPASS", joined_src)
-            self.assertIn("credential.helper=", joined_src)
-            self.assertNotIn(".git-credentials", joined_src)
+            self.assertIn("'clone', '--depth', '1', '--branch', BRANCH, REPO_URL", joined_src)
+            whole_notebook = json.dumps(nb)
+            for word in ("getpass", "GIT_ASKPASS", "PAT", "GH_TOKEN", ".git-credentials"):
+                self.assertNotIn(word, whole_notebook)
+            for cell in code_cells:
+                compile("".join(cell["source"]), "cell", "exec")
 
     def test_pack_non_preprocessing_fails_loudly_when_storage_missing_and_cli_pack_succeeds_with_corpus(self):
         with tempfile.TemporaryDirectory() as tmp:

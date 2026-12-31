@@ -73,10 +73,7 @@ def generate_colab_notebook(
     """Generate a clean, output-cleared nbformat v4.5 notebook for private Colab / colab-mcp execution.
 
     Security invariants:
-    - Never embeds credentials or GitHub PATs in notebook source or URLs.
-    - Reads a fine-grained read-only PAT at runtime from Colab Secrets or ``getpass`` and passes it
-      via an ephemeral ``GIT_ASKPASS`` script with ``-c credential.helper=`` disabled, deleting the
-      temp directory immediately after ``git clone``.
+    - Never embeds credentials in notebook source or URLs. The repository is public, so cloning needs none.
     - Clears all cell outputs so notebooks saved to Google Drive cannot leak sensitive data.
     """
     extras = list(colab_config.extras)
@@ -92,8 +89,6 @@ def generate_colab_notebook(
     intro_lines = [
         f"# yamelias — Private Colab Runner (`{stage}`)",
         "",
-        "- Store a **fine-grained read-only** GitHub PAT in Colab Secrets under "
-        f"`{colab_config.token_secret_name}` (or enter it interactively when prompted).",
         (
             f"- Upload `{bundled_config_name}`"
             + (f" and `{snapshot_name}`" if snapshot_name else "")
@@ -133,43 +128,19 @@ def generate_colab_notebook(
         cells.append(_code_cell(drive_lines))
 
     clone_lines = [
-        "import getpass, os, stat, subprocess, tempfile",
+        "import os, subprocess",
         "from pathlib import Path",
         "",
         f"REPO_URL = {colab_config.repo_url!r}",
         f"BRANCH = {colab_config.branch!r}",
-        f"SECRET_NAME = {colab_config.token_secret_name!r}",
         "REPO_DIR = Path('/content/yamelias')",
         "",
-        "def _get_pat() -> str:",
-        "    try:",
-        "        from google.colab import userdata",
-        "        tok = userdata.get(SECRET_NAME)",
-        "        if tok:",
-        "            return str(tok).strip()",
-        "    except Exception:",
-        "        pass",
-        "    return getpass.getpass(f'Enter fine-grained read-only PAT ({SECRET_NAME}): ').strip()",
-        "",
         "if not REPO_DIR.exists():",
-        "    token = _get_pat()",
-        "    with tempfile.TemporaryDirectory() as tmpdir:",
-        "        askpass = Path(tmpdir) / 'askpass.sh'",
-        "        askpass.write_text('#!/bin/sh\\nprintf \"%s\\n\" \"$YAMELIAS_GIT_PAT\"\\n', encoding='utf-8')",
-        "        os.chmod(askpass, stat.S_IRWXU)",
-        "        env = dict(os.environ)",
-        "        env['GIT_ASKPASS'] = str(askpass)",
-        "        env['GIT_TERMINAL_PROMPT'] = '0'",
-        "        env['YAMELIAS_GIT_PAT'] = token",
-        "        try:",
-        "            subprocess.run(",
-        "                ['git', '-c', 'credential.helper=', 'clone', '--depth', '1', '--branch', BRANCH, REPO_URL, str(REPO_DIR)],",
-        "                env=env,",
-        "                check=True,",
-        "            )",
-        "        finally:",
-        "            env.pop('YAMELIAS_GIT_PAT', None)",
-        "            del token",
+        "    subprocess.run(",
+        "        ['git', 'clone', '--depth', '1', '--branch', BRANCH, REPO_URL, str(REPO_DIR)],",
+        "        env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'},  # fail instead of waiting for a password",
+        "        check=True,",
+        "    )",
         "",
         f"subprocess.run(['pip', 'install', '-q', '-e', {install_target!r}], cwd=str(REPO_DIR), check=True)",
     ]

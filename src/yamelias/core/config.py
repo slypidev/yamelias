@@ -625,7 +625,6 @@ class ColabConfig(BaseModel):
     branch: str = "main"
     accelerator: Literal["cpu", "gpu", "tpu"] = "gpu"
     extras: list[str] = Field(default_factory=lambda: ["optuna", "embeddings"])
-    token_secret_name: str = "YAMELIAS_GH_TOKEN"
     drive_root: str | None = None
 
     @model_validator(mode="after")
@@ -639,9 +638,6 @@ class ColabConfig(BaseModel):
             raise ValueError("colab.repo_url must not contain embedded credentials or tokens.")
         if not _COLAB_REF_RE.fullmatch(self.branch) or self.branch.startswith("-") or ".." in self.branch:
             raise ValueError(f"Unsafe git branch name '{self.branch}' in colab.branch.")
-        self.token_secret_name = _validate_env_var_name(
-            self.token_secret_name, field_path="colab.token_secret_name", example="YAMELIAS_GH_TOKEN"
-        )
         for extra in self.extras:
             if not _COLAB_EXTRA_RE.fullmatch(extra):
                 raise ValueError(f"Invalid extra name '{extra}' in colab.extras.")
