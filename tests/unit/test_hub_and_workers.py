@@ -849,12 +849,32 @@ class CancelAndSafetyTests(HubCase):
 
     @staticmethod
     def alive(pid: int) -> bool:
-        import psutil
+        if sys.platform == "win32":
+            import ctypes
 
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
+            finally:
+                kernel32.CloseHandle(handle)
         try:
-            return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
-        except psutil.NoSuchProcess:
+            os.kill(pid, 0)
+        except ProcessLookupError:
             return False
+        except PermissionError:
+            return True
+        stat_path = Path(f"/proc/{pid}/stat")
+        if stat_path.exists():
+            try:
+                state = stat_path.read_text(encoding="utf-8").rpartition(")")[2].split()[0]
+                return state != "Z"
+            except (OSError, IndexError):
+                return False
+        return True
 
     def test_cancelling_a_run_stops_the_process_of_the_worker(self) -> None:
         self.serve(machines={"pc": {}})
