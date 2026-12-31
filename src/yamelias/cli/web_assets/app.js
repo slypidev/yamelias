@@ -7,7 +7,7 @@ const STATE_WORDS = {
   queued: "Queued", pending: "Starting", skipped: "Skipped", waiting: "Not started", unreadable: "Unreadable",
 };
 const NODE = { width: 212, height: 56 };
-const GAP = { rank: 60, lane: 18, frame: 14, title: 28 };
+const GAP = { rank: 88, lane: 22, frame: 14, title: 28 };
 
 const state = {
   overview: null, selected: null, run: null, graph: null, job: null, tab: "job",
@@ -491,17 +491,23 @@ function layout(graph, vertical) {
 }
 
 /** Draw a smooth line that leaves the first box, crosses every lane, and arrives at the last box. */
-function curve(stops, vertical) {
+function curve(stops, vertical, startCross = null, endCross = null) {
   const point = (main, cross) => (vertical ? `${cross} ${main}` : `${main} ${cross}`);
-  const sides = stops.map((box) => (vertical
-    ? { near: box.y, far: box.y + box.height, cross: box.x + box.width / 2 }
-    : { near: box.x, far: box.x + box.width, cross: box.y + box.height / 2 }));
+  const sides = stops.map((box, idx) => {
+    const base = vertical
+      ? { near: box.y, far: box.y + box.height, cross: box.x + box.width / 2 }
+      : { near: box.x, far: box.x + box.width, cross: box.y + box.height / 2 };
+    if (idx === 0 && startCross !== null) base.cross = startCross;
+    if (idx === stops.length - 1 && endCross !== null) base.cross = endCross;
+    return base;
+  });
   let path = `M${point(sides[0].far, sides[0].cross)}`;
   for (let index = 1; index < sides.length; index += 1) {
     const [from, to] = [sides[index - 1], sides[index]];
     const last = index === sides.length - 1;
-    const end = last ? to.near - 5 : to.near;
-    const bend = Math.max(24, Math.abs(end - from.far) / 2);
+    const end = last ? to.near - 6 : to.near;
+    const span = Math.abs(end - from.far);
+    const bend = Math.max(30, span * 0.48);
     path += `C${point(from.far + bend, from.cross)} ${point(end - bend, to.cross)} ${point(end, to.cross)}`;
     if (!last) path += `L${point(to.far, to.cross)}`;
   }
@@ -557,6 +563,35 @@ function drawFrameTitle(frame) {
   s("text", { class: "name", x: GAP.frame, y: 19 }, `- ${name}`));
 }
 
+function distributePorts(edges, boxes, vertical) {
+  const center = (box) => (vertical ? box.x + box.width / 2 : box.y + box.height / 2);
+  const spread = (box, idx, count) => {
+    const start = vertical ? box.x : box.y;
+    const size = vertical ? box.width : box.height;
+    if (count <= 1) return start + size / 2;
+    const pad = Math.min(14, size * 0.2);
+    const usable = Math.max(4, size - pad * 2);
+    return start + pad + (usable * idx) / (count - 1);
+  };
+  const outBy = new Map();
+  const inBy = new Map();
+  edges.forEach((edge, idx) => {
+    (outBy.get(edge.from) || outBy.set(edge.from, []).get(edge.from)).push(idx);
+    (inBy.get(edge.to) || inBy.set(edge.to, []).get(edge.to)).push(idx);
+  });
+  const startCross = new Map();
+  const endCross = new Map();
+  for (const [id, list] of outBy) {
+    list.sort((a, b) => center(boxes.get(edges[a].to)) - center(boxes.get(edges[b].to)));
+    list.forEach((edgeIdx, pos) => startCross.set(edgeIdx, spread(boxes.get(id), pos, list.length)));
+  }
+  for (const [id, list] of inBy) {
+    list.sort((a, b) => center(boxes.get(edges[a].from)) - center(boxes.get(edges[b].from)));
+    list.forEach((edgeIdx, pos) => endCross.set(edgeIdx, spread(boxes.get(id), pos, list.length)));
+  }
+  return { startCross, endCross };
+}
+
 function drawEdges(graph, plan) {
   const drawn = new Map();
   const add = (edge, order) => {
@@ -571,9 +606,14 @@ function drawEdges(graph, plan) {
   };
   graph.edges.forEach((edge) => add(edge, false));
   graph.needs.forEach((edge) => add(edge, true));
-  return [...drawn.values()].map(({ from, to, order, labels }) => s("path", {
-    class: `edge${order ? " order" : ""}${[from, to].includes(state.job) ? " near" : ""}`,
-    d: curve([plan.boxes.get(from), ...plan.between(from, to), plan.boxes.get(to)], plan.vertical), "marker-end": "url(#arrow)",
+  const list = [...drawn.values()];
+  const { startCross, endCross } = distributePorts(list, plan.boxes, plan.vertical);
+  const items = list.map((item, idx) => ({ ...item, near: [item.from, item.to].includes(state.job), idx }));
+  items.sort((a, b) => Number(a.near) - Number(b.near));
+  return items.map(({ from, to, order, labels, near, idx }) => s("path", {
+    class: `edge${order ? " order" : ""}${near ? " near" : ""}`,
+    d: curve([plan.boxes.get(from), ...plan.between(from, to), plan.boxes.get(to)], plan.vertical, startCross.get(idx), endCross.get(idx)),
+    "marker-end": near ? "url(#arrow-near)" : "url(#arrow)",
   }, s("title", {}, `${from} to ${to}: ${order ? "order only" : labels.join(", ")}`)));
 }
 
@@ -581,19 +621,21 @@ let plan = null;
 
 function renderGraph() {
   const { graph } = state;
+  const dag = $("dag");
+  dag.classList.toggle("has-focus", Boolean(state.job));
   if (!graph?.nodes.length) {
     plan = null;
-    $("dag").replaceChildren();
+    dag.replaceChildren();
     return;
   }
   // Use the direction that needs less shrinking.
   const [across, down] = [layout(graph, false), layout(graph, true)];
   plan = scaleFor(down) > scaleFor(across) ? down : across;
   const nodes = new Map(graph.nodes.map((node) => [node.job_id, node]));
-  const marker = s("marker", { id: "arrow", viewBox: "0 0 8 8", refX: 3, refY: 4, markerWidth: 8, markerHeight: 8, markerUnits: "userSpaceOnUse", orient: "auto" },
-    s("path", { class: "arrow", d: "M0 0L8 4L0 8Z" }));
-  refill($("dag"), [
-    s("defs", {}, marker),
+  const marker = (id, cls) => s("marker", { id, viewBox: "0 0 8 8", refX: 5, refY: 4, markerWidth: 7, markerHeight: 7, markerUnits: "userSpaceOnUse", orient: "auto" },
+    s("path", { class: cls, d: "M0 1L7 4L0 7Z" }));
+  refill(dag, [
+    s("defs", {}, marker("arrow", "arrow"), marker("arrow-near", "arrow near")),
     s("g", { id: "scene" }, plan.frames.map(drawFrame), drawEdges(graph, plan), plan.frames.map(drawFrameTitle), [...plan.boxes.values()].map((box) => drawNode(box, nodes))),
   ]);
   applyView();

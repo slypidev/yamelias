@@ -14,7 +14,7 @@
   --running: #9a5200;
   --failed: #b3261e;
   --cancelled: #75428f;
-  --edge: #7b8794;
+  --edge: #64748b;
   --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: ui-monospace, "Cascadia Mono", "SF Mono", Consolas, monospace;
   --text-heading: 1rem;
@@ -40,7 +40,7 @@
     --running: #f3b463;
     --failed: #ff9a90;
     --cancelled: #d3a6ea;
-    --edge: #718295;
+    --edge: #8da0b5;
   }
 }
 
@@ -60,7 +60,7 @@
   --running: #f3b463;
   --failed: #ff9a90;
   --cancelled: #d3a6ea;
-  --edge: #718295;
+  --edge: #8da0b5;
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -155,10 +155,12 @@ button.link {
 
 #dag { flex: 1; width: 100%; min-height: 0; cursor: grab; touch-action: none; user-select: none; }
 #dag.panning { cursor: grabbing; }
-.edge { fill: none; stroke: var(--edge); stroke-width: 1.5; }
+.edge { fill: none; stroke: var(--edge); stroke-width: 1.75; stroke-linecap: round; opacity: 0.85; transition: opacity 140ms var(--ease), stroke 140ms var(--ease); }
 .edge.order { stroke-dasharray: 5 4; }
-.edge.near { stroke: var(--accent); stroke-width: 2.5; }
+#dag.has-focus .edge:not(.near) { opacity: 0.28; }
+.edge.near { stroke: var(--accent); stroke-width: 2.5; opacity: 1; }
 .arrow { fill: var(--edge); }
+.arrow.near { fill: var(--accent); }
 .frame { fill: var(--sunken); fill-opacity: 0.55; stroke: var(--line); }
 .node, .frame-title { cursor: pointer; }
 .node:focus, .frame-title:focus { outline: none; }
