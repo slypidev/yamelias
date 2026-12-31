@@ -140,6 +140,47 @@ class ArtifactOverwatch:
         shutil.copy2(src, dst)
         return dst
 
+    def _resolve_save_source(
+        self,
+        save_name: str,
+        rule: SaveRuleConfig,
+        storage_roots: dict[str, StorageRootConfig],
+        produced_outputs: dict[str, dict[str, Any]],
+        event_log: EventLog | None,
+    ) -> tuple[StorageRootConfig, Path]:
+        origin = f"save.{save_name}"
+        root = storage_roots.get(rule.to)
+        if rule.to.strip().lower() == "colab" or (root is not None and root.ephemeral):
+            err = StepExecutionError(
+                code="YAM-SEC-001",
+                stage="overwatch",
+                origin=origin,
+                cause=f"Storage root '{rule.to}' is ephemeral/Colab and forbidden as a 'save:' target.",
+                hint="Save outputs only to durable storage roots with ephemeral: false.",
+            )
+            if event_log is not None:
+                event_log.emit("taint_blocked", error=err.to_dict(), data={"save": save_name, "to": rule.to})
+            raise err
+        if root is None:
+            raise StepExecutionError(code="YAM-CFG-015", stage="overwatch", origin=origin, cause=f"Unknown storage root '{rule.to}'.")
+        prod_outs = produced_outputs.get(rule.from_job)
+        if not prod_outs or rule.output not in prod_outs or not prod_outs[rule.output]:
+            raise StepExecutionError(
+                code="YAM-RUN-013",
+                stage="overwatch",
+                origin=origin,
+                cause=f"Cannot save '{rule.from_job}.{rule.output}': output was not produced.",
+            )
+        src_val = prod_outs[rule.output]
+        if not isinstance(src_val, str) or not Path(src_val).exists():
+            raise StepExecutionError(
+                code="YAM-RUN-013",
+                stage="overwatch",
+                origin=origin,
+                cause=f"Cannot save '{rule.from_job}.{rule.output}': source path '{src_val}' does not exist.",
+            )
+        return root, Path(src_val)
+
     def promote_saves(
         self,
         *,
@@ -156,43 +197,20 @@ class ArtifactOverwatch:
         saved: dict[str, dict[str, Any]] = {}
         for save_name, rule in save_rules.items():
             origin = f"save.{save_name}"
-            root = storage_roots.get(rule.to)
-            if rule.to.strip().lower() == "colab" or (root is not None and root.ephemeral):
+            root, src_path = self._resolve_save_source(save_name, rule, storage_roots, produced_outputs, event_log)
+            is_redacted_report = rule.output == "report" and rule.from_job in redacted_reports
+            if rule.redact_samples and not is_redacted_report:
                 err = StepExecutionError(
                     code="YAM-SEC-001",
                     stage="overwatch",
                     origin=origin,
-                    cause=f"Storage root '{rule.to}' is ephemeral/Colab and forbidden as a 'save:' target.",
-                    hint="Save outputs only to durable storage roots with ephemeral: false.",
+                    cause=f"save.{save_name}.redact_samples=true requires a redacted report output from '{rule.from_job}'.",
+                    hint=f"Set redact_samples: true on job '{rule.from_job}' (and any merged report producers).",
                 )
                 if event_log is not None:
-                    event_log.emit("taint_blocked", error=err.to_dict(), data={"save": save_name, "to": rule.to})
+                    event_log.emit("taint_blocked", job_id=rule.from_job, error=err.to_dict(), data={"save": save_name, "to": rule.to})
                 raise err
-            if root is None:
-                raise StepExecutionError(
-                    code="YAM-CFG-015",
-                    stage="overwatch",
-                    origin=origin,
-                    cause=f"Unknown storage root '{rule.to}'.",
-                )
-            prod_outs = produced_outputs.get(rule.from_job)
-            if not prod_outs or rule.output not in prod_outs or not prod_outs[rule.output]:
-                raise StepExecutionError(
-                    code="YAM-RUN-013",
-                    stage="overwatch",
-                    origin=origin,
-                    cause=f"Cannot save '{rule.from_job}.{rule.output}': output was not produced.",
-                )
-            src_val = prod_outs[rule.output]
-            if not isinstance(src_val, str) or not Path(src_val).exists():
-                raise StepExecutionError(
-                    code="YAM-RUN-013",
-                    stage="overwatch",
-                    origin=origin,
-                    cause=f"Cannot save '{rule.from_job}.{rule.output}': source path '{src_val}' does not exist.",
-                )
 
-            is_redacted_report = rule.output == "report" and rule.from_job in redacted_reports
             is_tainted = (rule.from_job in tainted_jobs) and not is_redacted_report
             if is_tainted and not root.allow_private:
                 err = StepExecutionError(
@@ -217,15 +235,26 @@ class ArtifactOverwatch:
                     )
                 raise err
 
-            src_path = Path(src_val)
-            dst_path = Path(root.path) / workflow_name / run_id / save_name / src_path.name
+            root_resolved = Path(root.path).resolve()
+            dst_path = (root_resolved / workflow_name / run_id / save_name / src_path.name).resolve()
+            if not dst_path.is_relative_to(root_resolved):
+                err = StepExecutionError(
+                    code="YAM-SEC-001",
+                    stage="overwatch",
+                    origin=origin,
+                    cause=f"Save destination '{dst_path}' escapes storage root '{root_resolved}'.",
+                    hint="Use safe identifier names without '..' or path separators for workflow and save keys.",
+                )
+                if event_log is not None:
+                    event_log.emit("taint_blocked", job_id=rule.from_job, error=err.to_dict(), data={"save": save_name, "to": rule.to})
+                raise err
             self._copy_durable(src_path, dst_path)
             digest = sha256_path(dst_path)
             rec = {
                 "from": rule.from_job,
                 "output": rule.output,
                 "to": rule.to,
-                "destination": str(dst_path.resolve()),
+                "destination": str(dst_path),
                 "sha256": digest,
                 "tainted": is_tainted,
                 "redacted": is_redacted_report,

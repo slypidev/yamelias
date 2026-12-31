@@ -166,10 +166,22 @@ def _run_topic_job(
 
     df = read_input_file(inputs["data"])
     cfg = validate_settings(TopicModelingConfig, {"enabled": True, **with_cfg})
-    summaries = run_topic_modeling(df, cfg, runtime, render_pyldavis=True)
+    summaries = run_topic_modeling(df, cfg, runtime, use_spacy=False, render_pyldavis=True)
     report_path = render_topic_report(summaries, job_dir)
     topics_path = job_dir / "topics.json"
-    topics_path.write_text(json.dumps({"labels": list(summaries)}, indent=2), encoding="utf-8")
+    serialized = [
+        {
+            "label": str(s.label),
+            "engine": str(s.engine),
+            "best_num_topics": int(s.best_num_topics),
+            "best_coherence": float(s.best_coherence),
+            "best_perplexity": float(s.best_perplexity),
+            "top_terms": [[int(tid), str(terms)] for tid, terms in s.top_terms],
+            "skipped_reason": s.skipped_reason,
+        }
+        for s in summaries
+    ]
+    topics_path.write_text(json.dumps({"labels": serialized}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     settings_path = _write_settings(job_dir, "topic_modeling", cfg.model_dump(mode="json"))
     outputs = {"topics": str(topics_path), "settings": str(settings_path), "report": str(report_path)}
     return outputs, {"labels": len(summaries)}, [], {}
@@ -280,6 +292,9 @@ def execute_job_request(req: dict[str, Any]) -> dict[str, Any]:
 
     manifest_path = _write_job_manifest(
         job_dir, job_id=job_id, step=step, run_id=run_id, attempt=attempt, outputs=outputs, extra=extra
+    )
+    (job_dir / "leaderboard_rows.json").write_text(
+        json.dumps(lb_rows, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
     return {
         "status": "ok",

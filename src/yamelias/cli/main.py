@@ -182,6 +182,18 @@ def run_cmd(
         )
 
     result = _run_cli_action("run", as_json, _dispatch)
+    if result.get("mode") == "workflow":
+        run_ok = result.get("run_status") == "ok"
+        if as_json:
+            click.echo(json_text({"status": "ok" if run_ok else str(result.get("run_status") or "failed"), **result}))
+        else:
+            click.echo(
+                f"Workflow '{result['workflow']}' {result['run_id']} [{result['run_status']}]. Manifest: {result['manifest']}",
+                err=not run_ok,
+            )
+        if not run_ok:
+            sys.exit(1)
+        return
     if as_json:
         click.echo(json_text({"status": "ok", **result}))
         return
@@ -189,9 +201,6 @@ def run_cmd(
         click.echo(f"Workflow '{result['workflow']}' check preview:")
         for j in result.get("jobs") or []:  # type: ignore[union-attr]
             click.echo(f"  - {j['job_id']} ({j['step']}): {j['action']} ({j['reason']})")
-        return
-    if result.get("mode") == "workflow":
-        click.echo(f"Workflow '{result['workflow']}' {result['run_id']} [{result['run_status']}]. Manifest: {result['manifest']}")
         return
     click.echo(
         f"Completed {result['run_id']} ({result['corpus_rows']} corpus rows). "

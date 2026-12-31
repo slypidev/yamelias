@@ -146,10 +146,27 @@ class WorkflowConfig(BaseModel):
     def _non_empty_jobs(cls, value: dict[str, JobDefinition]) -> dict[str, JobDefinition]:
         if not value:
             raise ValueError("Workflow 'jobs:' must define at least one job.")
+        seen_lower: dict[str, str] = {}
         for job_id in value:
             if not _SAFE_ID_RE.fullmatch(job_id) or ".." in job_id:
                 raise ValueError(
                     f"Invalid job id {job_id!r}: use letters, digits, '.', '_' or '-' (no brackets, slashes or '..')."
+                )
+            low = job_id.lower()
+            if low in seen_lower:
+                raise ValueError(
+                    f"Duplicate job id differing only by case: {seen_lower[low]!r} and {job_id!r}."
+                )
+            seen_lower[low] = job_id
+        return value
+
+    @field_validator("save")
+    @classmethod
+    def _safe_save_names(cls, value: dict[str, SaveRuleConfig]) -> dict[str, SaveRuleConfig]:
+        for save_name in value:
+            if not _SAFE_ID_RE.fullmatch(save_name) or ".." in save_name:
+                raise ValueError(
+                    f"Invalid save key {save_name!r}: use letters, digits, '.', '_' or '-' (no path separators or '..')."
                 )
         return value
 
@@ -451,10 +468,24 @@ def _topological_sort(jobs: dict[str, ExpandedJob], deps: dict[str, tuple[str, .
     return tuple(order)
 
 
+def _job_produces_redacted_report(
+    job_id: str,
+    jobs: dict[str, ExpandedJob],
+    deps: dict[str, tuple[str, ...]],
+    steps: dict[str, StepDescriptor],
+) -> bool:
+    job = jobs[job_id]
+    if job.step == "merge_reports":
+        upstream = deps.get(job_id, ())
+        return bool(upstream) and all(_job_produces_redacted_report(u, jobs, deps, steps) for u in upstream)
+    return bool(job.redact_samples and steps[job.step].supports_redaction)
+
+
 def _validate_save_rules(
     cfg: WorkflowConfig,
     jobs: dict[str, ExpandedJob],
     groups: dict[str, tuple[str, ...]],
+    deps: dict[str, tuple[str, ...]],
     steps: dict[str, StepDescriptor],
 ) -> None:
     for save_name, rule in cfg.save.items():
@@ -486,15 +517,30 @@ def _validate_save_rules(
             )
         ref = InputRef.model_validate({"from": rule.from_job, "output": rule.output})
         targets = _resolve_ref_targets(ref, is_list_slot=False, jobs=jobs, groups=groups, origin=origin)
-        prod_step = steps[jobs[targets[0]].step]
+        prod_id = targets[0]
+        prod_step = steps[jobs[prod_id].step]
         out_ports = {p.name: p for p in prod_step.outputs}
         if rule.output not in out_ports:
             raise ConfigError(
                 code="YAM-CFG-015",
                 origin=origin,
-                cause=f"Job '{targets[0]}' (step '{prod_step.name}') has no output '{rule.output}'.",
+                cause=f"Job '{prod_id}' (step '{prod_step.name}') has no output '{rule.output}'.",
                 hint=f"Valid outputs: {', '.join(sorted(out_ports))}.",
             )
+        if rule.redact_samples:
+            if rule.output != "report":
+                raise ConfigError(
+                    code="YAM-CFG-015",
+                    origin=origin,
+                    cause="save.<name>.redact_samples=true is only valid when saving a 'report' output.",
+                )
+            if not _job_produces_redacted_report(prod_id, jobs, deps, steps):
+                raise ConfigError(
+                    code="YAM-CFG-015",
+                    origin=origin,
+                    cause=f"save.{save_name}.redact_samples=true requires job '{prod_id}' (and any merged report producers) to set redact_samples: true.",
+                    hint=f"Set redact_samples: true on job '{prod_id}' (supported on preprocessing, classification, llm, rag).",
+                )
 
 
 def validate_workflow_dict(
@@ -528,7 +574,16 @@ def validate_workflow_dict(
                 cause=f"Unknown workflow step '{job.step}'.",
                 hint=f"Registered steps: {', '.join(sorted(steps))}.",
             )
-        _validate_job_with(job, steps[job.step])
+        spec = steps[job.step]
+        if job.redact_samples and not spec.supports_redaction and job.step != "merge_reports":
+            supported = ", ".join(sorted(n for n, s in steps.items() if s.supports_redaction))
+            raise ConfigError(
+                code="YAM-CFG-015",
+                origin=f"jobs.{job.job_id}.redact_samples",
+                cause=f"Step '{job.step}' does not support redact_samples=true.",
+                hint=f"Steps supporting redact_samples: {supported}.",
+            )
+        _validate_job_with(job, spec)
 
     deps: dict[str, tuple[str, ...]] = {}
     all_edges: list[dict[str, str]] = []
@@ -564,7 +619,7 @@ def validate_workflow_dict(
         )
 
     order = _topological_sort(updated_jobs, deps)
-    _validate_save_rules(cfg, updated_jobs, groups, steps)
+    _validate_save_rules(cfg, updated_jobs, groups, deps, steps)
     return ValidatedWorkflow(
         name=cfg.name,
         config=cfg,

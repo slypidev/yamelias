@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import threading
 import uuid
 from datetime import datetime
@@ -15,13 +16,15 @@ from yamelias.core.cache import (
     SemanticCache,
     cache_root,
     compute_semantic_cache_key,
+    extract_with_file_digests,
+    from_relative_paths,
     resolve_device_class,
     runs_root,
     safe_job_dirname,
     workflow_root,
     write_latest_pointer,
 )
-from yamelias.core.errors import DataError
+from yamelias.core.errors import DataError, YameliasError
 from yamelias.core.events import EventLog, summarize_run_events
 from yamelias.core.executor import Executor, JobSpec, LocalProcessExecutor
 from yamelias.core.leaderboard import write_leaderboard_csv
@@ -62,16 +65,19 @@ def _outputs_exist(outputs: dict[str, Any]) -> bool:
     return True
 
 
-def _load_job_leaderboard_rows(job_dir: Path) -> list[dict[str, Any]]:
-    res_path = job_dir / "job_result.json"
-    if not res_path.is_file():
-        return []
-    try:
-        data = json.loads(res_path.read_text(encoding="utf-8"))
-        rows = data.get("leaderboard_rows")
-        return list(rows) if isinstance(rows, list) else []
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return []
+def _load_job_leaderboard_rows(job_dir: Path, job_id: str) -> list[dict[str, Any]]:
+    for filename in ("leaderboard_rows.json", "job_result.json"):
+        path = job_dir / filename
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        rows = data if isinstance(data, list) else (data.get("leaderboard_rows") if isinstance(data, dict) else None)
+        if isinstance(rows, list):
+            return [{**r, "job_id": job_id} for r in rows if isinstance(r, dict)]
+    return []
 
 
 def _preview_input_digests(
@@ -82,7 +88,7 @@ def _preview_input_digests(
     """Compute input digests for ``--check``; returns None if any upstream output is not yet known."""
     try:
         staged = overwatch.stage_inputs(job, produced_outputs, event_log=None)
-        return staged.digests
+        return {**staged.digests, **extract_with_file_digests(job.step, job.with_config)}
     except Exception:
         return None
 
@@ -145,10 +151,7 @@ def plan_workflow_run(
         elif use_cache and cache_key and (entry := cache.lookup(cache_key)) is not None:
             action, reason = "cached", "cache hit in .cache"
             art_root = cache.entry_dir(cache_key) / "artifacts"
-            known_outputs[jid] = {
-                k: (str((art_root / v).resolve()) if isinstance(v, str) else v)
-                for k, v in (entry.get("outputs_rel") or {}).items()
-            }
+            known_outputs[jid] = from_relative_paths(entry.get("outputs_rel") or {}, art_root)
         else:
             invalidated.add(jid)
 
@@ -188,6 +191,10 @@ def _execute_with_retries(
     with_payload = {**job.with_config, "__runtime__": runtime_dump, "__redact_samples__": job.redact_samples}
     last_result = None
     for attempt in range(1, job.retries + 2):
+        # Clear any previously hardlinked files so re-execution never mutates .cache or other runs (C3).
+        if job_dir.exists():
+            shutil.rmtree(job_dir)
+        job_dir.mkdir(parents=True, exist_ok=True)
         event_log.emit("queued", job_id=job.job_id, step=job.step, attempt=attempt)
         spec = JobSpec(
             job_id=job.job_id,
@@ -238,6 +245,7 @@ def _write_workflow_manifest(
 def _try_cache_or_resume(
     job: ExpandedJob,
     *,
+    run_id: str,
     cache_key: str | None,
     job_dir: Path,
     prev_job: dict[str, Any] | None,
@@ -250,7 +258,7 @@ def _try_cache_or_resume(
         if cache_key and prev_job.get("cache_key") == cache_key and _outputs_exist(prev_job.get("outputs") or {}):
             outputs = dict(prev_job.get("outputs") or {})
             event_log.emit("cached", job_id=job.job_id, step=job.step, data={"cache_key": cache_key, "outputs": outputs})
-            return outputs, {}, _load_job_leaderboard_rows(job_dir)
+            return outputs, {}, _load_job_leaderboard_rows(job_dir, job.job_id)
         event_log.emit(
             "invalidated",
             job_id=job.job_id,
@@ -258,7 +266,7 @@ def _try_cache_or_resume(
             data={"previous_cache_key": prev_job.get("cache_key"), "cache_key": cache_key},
         )
     if use_cache and step_cacheable and cache_key and cache.lookup(cache_key) is not None:
-        outputs, metrics, lb_rows = cache.materialize(cache_key, job_dir)
+        outputs, metrics, lb_rows = cache.materialize(cache_key, job_dir, job_id=job.job_id, run_id=run_id)
         event_log.emit("cache_hit", job_id=job.job_id, step=job.step, data={"cache_key": cache_key})
         event_log.emit("cached", job_id=job.job_id, step=job.step, data={"cache_key": cache_key, "outputs": outputs})
         return outputs, metrics, lb_rows
@@ -286,15 +294,22 @@ def _run_one_job(
 ) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
     """Execute or reuse one job, returning ``(job_state, leaderboard_rows, blocking_failure)``."""
     job_dir = run_dir / "jobs" / safe_job_dirname(job.job_id)
-    staged = overwatch.stage_inputs(job, produced, tainted_jobs=tainted_jobs, event_log=event_log)
+    try:
+        staged = overwatch.stage_inputs(job, produced, tainted_jobs=tainted_jobs, event_log=event_log)
+    except YameliasError as exc:
+        err = exc.to_dict()
+        event_log.emit("failed", job_id=job.job_id, step=job.step, error=err)
+        return {"status": "failed", "step": job.step, "error": err}, [], not job.continue_on_error
+
     if staged.tainted:
         tainted_jobs.add(job.job_id)
+    all_digests = {**staged.digests, **extract_with_file_digests(job.step, job.with_config)}
     cache_key = (
         compute_semantic_cache_key(
             step_name=job.step,
             step_version=spec.step_version,
             with_config=job.with_config,
-            input_digests=staged.digests,
+            input_digests=all_digests,
             random_state=wf.config.runtime.random_state,
             device_class=device_class,
             device_sensitive=spec.device_sensitive,
@@ -305,6 +320,7 @@ def _run_one_job(
     )
     cached = _try_cache_or_resume(
         job,
+        run_id=run_id,
         cache_key=cache_key,
         job_dir=job_dir,
         prev_job=prev_job,
@@ -352,13 +368,14 @@ def _is_report_redacted(
     job: ExpandedJob,
     *,
     wf: ValidatedWorkflow,
+    steps: dict[str, Any],
     tainted_jobs: set[str],
     redacted_reports: set[str],
 ) -> bool:
     if job.step == "merge_reports":
         tainted_deps = [d for d in wf.dependencies[job.job_id] if d in tainted_jobs]
         return bool(tainted_deps) and all(d in redacted_reports for d in tainted_deps)
-    return bool(job.redact_samples)
+    return bool(job.redact_samples and steps[job.step].supports_redaction)
 
 
 def _promote_workflow_saves(
@@ -461,7 +478,7 @@ def run_workflow(
         job_states[jid] = state
         leaderboard_rows.extend(lb_rows)
         if state["status"] in {"ok", "cached"} and _is_report_redacted(
-            job, wf=wf, tainted_jobs=tainted_jobs, redacted_reports=redacted_reports
+            job, wf=wf, steps=steps, tainted_jobs=tainted_jobs, redacted_reports=redacted_reports
         ):
             redacted_reports.add(jid)
         cancelled_any = cancelled_any or (state["status"] == "cancelled")

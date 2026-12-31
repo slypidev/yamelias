@@ -154,8 +154,19 @@ def _add_prompt_benchmark(report: ReportEngine, benchmark: Any, *, redact_sample
     if cards:
         report.add_metrics(label, title, cards)
     comparison = benchmark.comparison_df
-    report.add_plotly(label, title, build_llm_prompt_benchmark_score_chart(comparison))
-    report.add_plotly(label, title, build_llm_prompt_benchmark_speed_chart(comparison))
+    chart_df = (
+        comparison.drop(
+            columns=[
+                c
+                for c in comparison.columns
+                if c == "prompt" or "response" in c or "output" in c or "text" in c
+            ]
+        )
+        if redact_samples
+        else comparison
+    )
+    report.add_plotly(label, title, build_llm_prompt_benchmark_score_chart(chart_df))
+    report.add_plotly(label, title, build_llm_prompt_benchmark_speed_chart(chart_df))
     report.add_section(label, "Side-by-Side Prompt Outputs")
     if redact_samples:
         report.add_text(label, "Side-by-Side Prompt Outputs", "Prompt text and outputs redacted (redact_samples=true).")

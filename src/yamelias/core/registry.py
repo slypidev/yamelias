@@ -50,6 +50,7 @@ class StepDescriptor:
     content_column_attr: str | None = "content_column"
     cacheable: bool = True
     device_sensitive: bool = False
+    supports_redaction: bool = False
     step_version: str = "1.0"
 
 
@@ -75,6 +76,7 @@ BUILTIN_STEPS: dict[str, StepDescriptor] = {
             PortSpec("report", "html_report", required=False),
         ),
         content_column_attr=None,
+        supports_redaction=True,
     ),
     "wordclouds": StepDescriptor(
         name="wordclouds",
@@ -120,6 +122,7 @@ BUILTIN_STEPS: dict[str, StepDescriptor] = {
             PortSpec("report", "html_report"),
         ),
         device_sensitive=True,
+        supports_redaction=True,
     ),
     "llm": StepDescriptor(
         name="llm",
@@ -134,6 +137,7 @@ BUILTIN_STEPS: dict[str, StepDescriptor] = {
             PortSpec("report", "html_report"),
         ),
         device_sensitive=True,
+        supports_redaction=True,
     ),
     "rag": StepDescriptor(
         name="rag",
@@ -147,6 +151,7 @@ BUILTIN_STEPS: dict[str, StepDescriptor] = {
             PortSpec("settings", "settings"),
             PortSpec("report", "html_report"),
         ),
+        supports_redaction=True,
     ),
 }
 

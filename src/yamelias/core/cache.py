@@ -177,17 +177,65 @@ def compute_semantic_cache_key(
     return hashlib.sha256(raw).hexdigest()
 
 
-def _rewrite_paths(value: Any, old_root: Path, new_root: Path) -> Any:
-    if isinstance(value, str):
+def extract_with_file_digests(step_name: str, with_config: dict[str, Any]) -> dict[str, Any]:
+    """Hash local files referenced inside ``with:`` config (e.g. datasets, llm.data, font_path, local models)."""
+    digests: dict[str, Any] = {}
+    if step_name == "preprocessing":
+        datasets = with_config.get("datasets")
+        if isinstance(datasets, list):
+            file_hashes = [
+                sha256_path(ds["file"])
+                for ds in datasets
+                if isinstance(ds, dict) and isinstance(ds.get("file"), str) and ds["file"].strip()
+            ]
+            if file_hashes:
+                digests["with.datasets.files"] = file_hashes
+    elif step_name == "llm":
+        data = with_config.get("data")
+        if isinstance(data, dict) and isinstance(data.get("file"), str) and data["file"].strip():
+            digests["with.data.file"] = sha256_path(data["file"])
+        bm = with_config.get("base_model")
+        if isinstance(bm, str) and bm.strip() and Path(bm).exists():
+            digests["with.base_model"] = sha256_path(bm)
+    elif step_name == "wordclouds":
+        fp = with_config.get("font_path")
+        if isinstance(fp, str) and fp.strip() and Path(fp).exists():
+            digests["with.font_path"] = sha256_path(fp)
+    elif step_name == "rag":
+        for sec in ("embedding", "generator"):
+            sub = with_config.get(sec)
+            if isinstance(sub, dict):
+                mn = sub.get("model_name")
+                if isinstance(mn, str) and mn.strip() and Path(mn).exists():
+                    digests[f"with.{sec}.model_name"] = sha256_path(mn)
+    return digests
+
+
+def _to_relative_paths(value: Any, base_root: Path) -> Any:
+    """Convert paths inside ``base_root`` to pure POSIX relative strings (CWD-independent)."""
+    resolved_base = base_root.resolve()
+    if isinstance(value, str) and value:
         try:
-            rel = Path(value).resolve().relative_to(old_root.resolve())
-            return str((new_root / rel).resolve())
+            return Path(value).resolve().relative_to(resolved_base).as_posix()
         except ValueError:
             return value
     if isinstance(value, list):
-        return [_rewrite_paths(v, old_root, new_root) for v in value]
+        return [_to_relative_paths(v, resolved_base) for v in value]
     if isinstance(value, dict):
-        return {k: _rewrite_paths(v, old_root, new_root) for k, v in value.items()}
+        return {k: _to_relative_paths(v, resolved_base) for k, v in value.items()}
+    return value
+
+
+def from_relative_paths(value: Any, target_root: Path) -> Any:
+    """Resolve stored POSIX relative paths against ``target_root`` (CWD-independent)."""
+    resolved_target = target_root.resolve()
+    if isinstance(value, str) and value:
+        p = Path(value)
+        return str((resolved_target / p).resolve()) if not p.is_absolute() else value
+    if isinstance(value, list):
+        return [from_relative_paths(v, resolved_target) for v in value]
+    if isinstance(value, dict):
+        return {k: from_relative_paths(v, resolved_target) for k, v in value.items()}
     return value
 
 
@@ -246,10 +294,9 @@ class SemanticCache:
 
         paths: list[Path] = []
         _collect_paths(outputs, paths)
-        for meta_name in ("settings.yml", "job_manifest.json"):
-            mp = resolved_job / meta_name
-            if mp.is_file():
-                paths.append(mp)
+        settings_file = resolved_job / "settings.yml"
+        if settings_file.is_file():
+            paths.append(settings_file)
 
         artifact_hashes: dict[str, str] = {}
         seen: set[str] = set()
@@ -258,14 +305,14 @@ class SemanticCache:
                 rel = src.resolve().relative_to(resolved_job).as_posix()
             except ValueError:
                 continue
-            if rel in seen:
+            if rel in seen or rel == "job_manifest.json":
                 continue
             seen.add(rel)
             dst = art_root / rel
             link_or_copy(src, dst)
             artifact_hashes[rel] = sha256_path(dst)
 
-        rel_outputs = _rewrite_paths(outputs, resolved_job, Path("."))
+        rel_outputs = _to_relative_paths(outputs, resolved_job)
         entry_payload = {
             "schema_version": "1.0",
             "cache_key": cache_key,
@@ -286,6 +333,9 @@ class SemanticCache:
         self,
         cache_key: str,
         target_job_dir: Path,
+        *,
+        job_id: str | None = None,
+        run_id: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
         """Materialize a verified cache entry into ``target_job_dir`` via hardlink-or-copy."""
         entry = self.lookup(cache_key)
@@ -293,8 +343,31 @@ class SemanticCache:
             raise KeyError(f"Cache entry '{cache_key}' is missing or corrupted.")
         art_root = self.entry_dir(cache_key) / "artifacts"
         target_dir = target_job_dir.resolve()
+        if target_dir.exists():
+            shutil.rmtree(target_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
         for rel in (entry.get("artifact_hashes") or {}):
             link_or_copy(art_root / rel, target_dir / rel)
-        outputs = _rewrite_paths(entry.get("outputs_rel") or {}, Path("."), target_dir)
-        return outputs, dict(entry.get("metrics") or {}), list(entry.get("leaderboard_rows") or [])
+        outputs = from_relative_paths(entry.get("outputs_rel") or {}, target_dir)
+        lb_rows = [
+            ({**row, "job_id": job_id} if job_id is not None else dict(row))
+            for row in (entry.get("leaderboard_rows") or [])
+        ]
+        (target_dir / "leaderboard_rows.json").write_text(
+            json.dumps(lb_rows, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        manifest_payload = {
+            "schema_version": "1.0",
+            "job_id": job_id or target_dir.name,
+            "step": entry.get("step"),
+            "run_id": run_id,
+            "cached": True,
+            "cache_key": cache_key,
+            "outputs": outputs,
+            "artifacts": dict(entry.get("artifact_hashes") or {}),
+        }
+        manifest_path = target_dir / "job_manifest.json"
+        manifest_path.write_text(json.dumps(manifest_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if "manifest" in outputs:
+            outputs["manifest"] = str(manifest_path)
+        return outputs, dict(entry.get("metrics") or {}), lb_rows
