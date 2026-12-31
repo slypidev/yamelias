@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
+from unittest import mock
 
 import pandas as pd
 import yaml
@@ -24,6 +26,14 @@ from yamelias.core.overwatch import ArtifactOverwatch
 from yamelias.core.workflow import SaveRuleConfig, StorageRootConfig, load_and_validate_workflow
 from yamelias.llm.common import LLMRunResult
 from yamelias.report.llm import render_llm_report
+
+
+class _FakeSpacy:
+    """Splits texts on spaces, so that no spaCy model has to be installed."""
+
+    def pipe(self, texts: list[str], batch_size: int) -> Any:
+        for text in texts:
+            yield [SimpleNamespace(text=word, lemma_=word, is_space=False) for word in text.split()]
 
 
 def _write_csv(path: Path, n_per_class: int = 8, secret: str = "SECRET_TOKEN_XYZ") -> Path:
@@ -314,21 +324,23 @@ class TestPhase1AuditRegressions(unittest.TestCase):
                 {"content": f"alien rocket moon secret hoax conspiracy {i}", "label": "fake"} for i in range(8)
             ]
             pd.DataFrame(rows).to_parquet(corpus_path, index=False)
-            res = execute_job_request(
-                {
-                    "job_id": "topics",
-                    "step": "topic_modeling",
-                    "run_id": "r1",
-                    "attempt": 1,
-                    "job_dir": str(root / "job_topics"),
-                    "with_config": {
-                        "engine": "nmf",
-                        "options": {"lda_model_rush_topic_range": [2, 3]},
-                        "__runtime__": {"n_jobs": 1, "device": "cpu", "random_state": 42},
-                    },
-                    "resolved_inputs": {"data": str(corpus_path)},
-                }
-            )
+            with mock.patch("yamelias.topic.pipeline.get_spacy_nlp", return_value=_FakeSpacy()) as get_nlp:
+                res = execute_job_request(
+                    {
+                        "job_id": "topics",
+                        "step": "topic_modeling",
+                        "run_id": "r1",
+                        "attempt": 1,
+                        "job_dir": str(root / "job_topics"),
+                        "with_config": {
+                            "engine": "nmf",
+                            "options": {"lda_model_rush_topic_range": [2, 3]},
+                            "__runtime__": {"n_jobs": 1, "device": "cpu", "random_state": 42},
+                        },
+                        "resolved_inputs": {"data": str(corpus_path)},
+                    }
+                )
+            get_nlp.assert_called()  # spaCy is the default tokenizer
             self.assertEqual(res["status"], "ok")
             topics_json = json.loads(Path(res["outputs"]["topics"]).read_text(encoding="utf-8"))
             self.assertEqual(len(topics_json["labels"]), 2)

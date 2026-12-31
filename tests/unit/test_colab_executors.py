@@ -5,10 +5,13 @@ No test talks to Google. The fake ``colab`` command runs the real scripts here, 
 
 from __future__ import annotations
 
+import bz2
+import gzip
 import hashlib
 import http.client
 import io
 import json
+import lzma
 import os
 import re
 import stat
@@ -18,6 +21,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 import zipfile
 from pathlib import Path
@@ -28,8 +32,10 @@ import pandas as pd
 import yaml
 from click.testing import CliRunner
 
+from yamelias.cli import web_state
 from yamelias.cli.main import cli
 from yamelias.cli.web_server import MonitorServer, resolve_serve_config
+from yamelias.cli.web_state import MonitorState
 from yamelias.cli.workflow_runner import plan_workflow_run, run_workflow
 from yamelias.colab import handover, paid
 from yamelias.colab.handover import (
@@ -42,6 +48,7 @@ from yamelias.colab.handover import (
     unpack_results,
 )
 from yamelias.colab.paid import ColabPaidExecutor, run_command
+from yamelias.core.cache import unpack_files
 from yamelias.core.errors import YameliasError
 from yamelias.core.events import EventLog, read_event_log, summarize_run_events
 from yamelias.core.executor import JobSpec
@@ -97,6 +104,18 @@ def special(name: str, kind: bytes, target: str = "") -> tarfile.TarInfo:
     info = tarfile.TarInfo(name)
     info.type, info.linkname = kind, target
     return info
+
+
+def write_header_bomb(path: Path, kind: bytes, mib: int = 128, opener: Any = gzip.open) -> Path:
+    """Write a small archive with one extended header that declares, and has, ``mib`` MiB of zeros."""
+    info = special("x", kind)
+    info.size = mib * 1024**2
+    with opener(path, "wb") as fh:
+        fh.write(info.tobuf(tarfile.USTAR_FORMAT))
+        for _ in range(mib):
+            fh.write(bytes(1024**2))
+        fh.write(tarfile.TarInfo("a").tobuf() + bytes(1024))
+    return path
 
 
 class ColabCase(unittest.TestCase):
@@ -416,6 +435,84 @@ class ImportSafetyTests(ColabCase):
                 self.assert_error("YAM-SEC-004", unpack_results, archive, self.root / f"out{len(limits)}{list(limits)[0]}", **limits)
         with mock.patch.object(handover, "MAX_RESULTS_BYTES", 10):
             self.assert_error("YAM-SEC-004", import_colab_results, self.run_dir, "job", archive, words=("too large",))
+
+    def refused_cheaply(self, call: Any, *args: Any, **kwargs: Any) -> None:
+        tracemalloc.start()
+        try:
+            self.assert_error("YAM-SEC-004", call, *args, **kwargs)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 8 * 1024**2)
+
+    def test_huge_tar_headers_are_refused_without_loading_them(self) -> None:
+        kinds = {"pax": tarfile.XHDTYPE, "global": tarfile.XGLTYPE, "name": tarfile.GNUTYPE_LONGNAME, "link": tarfile.GNUTYPE_LONGLINK}
+        for name, kind in kinds.items():
+            with self.subTest(kind=name):
+                archive = write_header_bomb(self.root / f"{name}.tar.gz", kind)
+                self.assertLess(archive.stat().st_size, 1024**2)
+                self.refused_cheaply(unpack_results, archive, self.root / f"out_{name}", max_bytes=1024**2)
+                plain = write_header_bomb(self.root / f"{name}.tar", kind, mib=16, opener=open)
+                self.refused_cheaply(unpack_files, plain, self.root / f"plain_{name}")
+
+    def test_endless_tar_headers_are_refused(self) -> None:
+        chain = special("x", tarfile.XHDTYPE).tobuf() * 5000
+        (self.root / "chain.tar.gz").write_bytes(gzip.compress(chain))
+        self.refused_cheaply(unpack_results, self.root / "chain.tar.gz", self.root / "out")
+
+    def test_a_tar_that_expands_too_much_is_stopped(self) -> None:
+        # Content that nobody extracts still has to be expanded to reach the next entry.
+        entry = tarfile.TarInfo("big")
+        entry.size = 64 * 1024**2
+        archive = self.root / "big.tar.gz"
+        with gzip.open(archive, "wb") as fh:
+            fh.write(entry.tobuf() + bytes(entry.size) + bytes(1024))
+        with archive.open("rb") as raw, gzip.GzipFile(fileobj=raw) as source:
+            members = handover.untrusted_tar_members(source, max_bytes=1024**2, max_members=4)
+            next(members)
+            self.refused_cheaply(next, members)
+
+    def test_every_entry_counts(self) -> None:
+        folders = [special(f"d{number}", tarfile.DIRTYPE) for number in range(11)]
+        archive = write_tar(self.root / "folders.tar.gz", {}, *folders)
+        self.assertEqual(unpack_results(archive, self.root / "fits", max_members=11), {})
+        self.assert_error("YAM-SEC-004", unpack_results, archive, self.root / "tar", max_members=10, words=("10 entries",))
+        with zipfile.ZipFile(self.root / "folders.zip", "w") as pack:
+            for folder in folders:
+                pack.writestr(f"{folder.name}/", b"")
+        self.assert_error("YAM-SEC-004", unpack_results, self.root / "folders.zip", self.root / "zip", max_members=10, words=("10 entries",))
+        with tarfile.open(self.root / "files.tar", "w") as tar:
+            for number in range(3):
+                tar.addfile(tarfile.TarInfo(f"f{number}"))
+        self.assertEqual(len(unpack_files(self.root / "files.tar", self.root / "three", max_members=3)), 3)
+        self.assert_error("YAM-SEC-004", unpack_files, self.root / "files.tar", self.root / "two", max_members=2)
+
+    def test_every_usual_compression_and_long_names_still_work(self) -> None:
+        name = "n" * 101 + "ñ.txt"  # it does not fit in a plain header
+        for form in (tarfile.PAX_FORMAT, tarfile.GNU_FORMAT):
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w", format=form) as tar:
+                for path, data in ((name, b"x" * 3000), ("b.txt", b"y")):
+                    info = tarfile.TarInfo(path)
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+            for number, pack in enumerate((bytes, gzip.compress, bz2.compress, lzma.compress)):
+                with self.subTest(form=form, number=number):
+                    archive = self.root / "good"
+                    archive.write_bytes(pack(buffer.getvalue()))
+                    found = unpack_results(archive, self.root / f"out_{form}_{number}")
+                    self.assertEqual({key: path.read_bytes() for key, path in found.items()}, {name: b"x" * 3000, "b.txt": b"y"})
+                    if number:
+                        archive.write_bytes(archive.read_bytes()[: archive.stat().st_size // 2])
+                        self.assert_error("YAM-DAT-007", unpack_results, archive, self.root / f"cut_{form}_{number}")
+
+    def test_zip_methods_that_expand_without_limit_are_refused(self) -> None:
+        for method in (zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
+            with self.subTest(method=method):
+                with zipfile.ZipFile(self.root / "bomb.zip", "w", method) as pack:
+                    pack.writestr("a", bytes(32 * 1024**2))
+                    pack.getinfo("a").file_size = 10  # a false size passes the limit on the total
+                self.refused_cheaply(unpack_results, self.root / "bomb.zip", self.root / f"zip{method}", max_bytes=1024**2)
 
     def test_damaged_content(self) -> None:
         def with_result(**fields: Any) -> dict[str, bytes]:
@@ -943,6 +1040,61 @@ class WiringTests(ColabCase):
         run = run_workflow(workflow, inventory=inventory, backends={"colab_paid": executor})
         self.assertEqual((run["run_status"], colab.calls[1][-1]), ("ok", "A100"))
         self.assertFalse(colab.alive)
+
+    def serve_paid(self, colab: FakeColab) -> tuple[MonitorState, Path]:
+        """Start a paid run as the web monitor does, with the fake ``colab``."""
+        inventory = self.inventory("colab_paid")
+        workflow = self.workflow({"job": self.clean_job(runs_on="nb", retries=1)})
+
+        def backends(machines: InventoryConfig) -> dict[str, Any]:
+            return {"colab_paid": ColabPaidExecutor(machines, platform="linux", runner_fn=colab, poll_seconds=0)}
+
+        patch = mock.patch.object(web_state, "colab_backends", backends)
+        patch.start()
+        self.addCleanup(patch.stop)
+        state = MonitorState(self.root / "exp", workflow, "demo", inventory_path=inventory)
+        return state, self.root / "exp" / "demo" / "runs" / state.start_run()["run_id"]
+
+    def assert_closed_after_stopping(self, colab: FakeColab, state: MonitorState, run_dir: Path, shown: str) -> None:
+        self.assertEqual((colab.count("new"), colab.count("stop"), colab.alive), (1, 1, False))
+        [event] = self.marks(run_dir, "colab_teardown")
+        self.assertIs(event["success"], True)
+        self.assertEqual(read_event_log(run_dir / "events.jsonl")[-1].event, "run_cancelled")
+        self.assertFalse(state.is_active(run_dir))
+        self.assertIn("paid Colab runtime", shown)
+
+    def test_stopping_the_server_waits_for_a_runtime_that_is_being_created(self) -> None:
+        colab, creating = FakeColab(self.root / "vm"), threading.Event()
+
+        def slow() -> None:
+            creating.set()
+            time.sleep(1.5)
+
+        colab.hooks["new"] = slow
+        state, run_dir = self.serve_paid(colab)
+        self.assertTrue(creating.wait(30))
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as shown:
+            state.close(timeout=0.5)
+        self.assert_closed_after_stopping(colab, state, run_dir, shown.getvalue())
+
+    def test_ctrl_c_again_does_not_leave_a_slow_teardown(self) -> None:
+        colab, running = FakeColab(self.root / "vm", polls=10**6), threading.Event()
+        colab.hooks.update(upload=running.set, stop=lambda: time.sleep(1.5))
+        state, run_dir = self.serve_paid(colab)
+        self.assertTrue(running.wait(30))
+        [run] = state._active.values()
+        join, interrupted = run.thread.join, []
+
+        def interrupt_once(timeout: float | None = None) -> None:
+            if not interrupted:
+                interrupted.append(1)
+                raise KeyboardInterrupt
+            join(timeout)
+
+        with mock.patch.object(run.thread, "join", interrupt_once), mock.patch("sys.stderr", new_callable=io.StringIO) as shown:
+            state.close(timeout=0.1)
+        self.assert_closed_after_stopping(colab, state, run_dir, shown.getvalue())
+        self.assertEqual(shown.getvalue().count("waiting"), 2)
 
     def test_a_refused_paid_job_fails_alone_and_does_not_spend(self) -> None:
         with mock.patch.object(paid.sys, "platform", "win32"):

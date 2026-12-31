@@ -509,6 +509,11 @@ class ColabPaidExecutor:
         self._platform = platform or sys.platform
         self._poll_seconds = max(0.0, poll_seconds)
         self._sync_seconds = max(0.0, checkpoint_sync_seconds)
+        self._paid_attempts: set[str] = set()
+
+    def has_paid_runtime(self) -> bool:
+        """Tell whether a runtime may exist now: it is being created, used or closed. Stopping now could leave it open."""
+        return bool(self._paid_attempts)
 
     def _accelerator(self, job: JobSpec) -> str:
         machine = self._inventory.machines.get(job.target_machine or "") if self._inventory else None
@@ -551,6 +556,8 @@ class ColabPaidExecutor:
                 runtime.check_balance(accelerator)
                 bundle, ticket = build_bundle(job, resolved_inputs)  # a job that cannot be packed costs nothing
                 runtime.start_clock()
+                # Noted before the last look at ``cancel_event``: who cancels and then asks can never miss a runtime.
+                self._paid_attempts.add(job.attempt_id)
                 try:
                     runtime.provision(accelerator)
                     archive = runtime.run(bundle)
@@ -558,7 +565,10 @@ class ColabPaidExecutor:
                     runtime.rescue_checkpoints()
                     raise
                 finally:
-                    runtime.teardown()
+                    try:
+                        runtime.teardown()
+                    finally:
+                        self._paid_attempts.discard(job.attempt_id)
                 result = self._accept(archive, job, ticket)
             except _Cancelled:
                 return cancelled_result(job, event_log)

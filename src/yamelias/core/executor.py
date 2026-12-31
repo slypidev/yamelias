@@ -10,8 +10,9 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -30,6 +31,8 @@ from yamelias.core.workflow import ValidatedWorkflow
 
 JobStatus = Literal["ok", "failed", "cancelled", "cached"]
 _POLL_INTERVAL_SECONDS = 0.05
+# Kinds of machine that can replace each other when one is busy.
+_BALANCED_KINDS = frozenset({"local", "worker"})
 # How a hub and a worker name the files of a job to each other, since each one keeps them in its own folders.
 JOB_URI = "yam://job/"
 INPUT_URI = "yam://input/"
@@ -459,6 +462,16 @@ class MachineStatus:
     available: bool
     allow_private: bool = True
     capabilities: MachineCapabilities | None = None
+    active_jobs: int = 0
+    queued_jobs: int = 0  # also the jobs that were given to it and did not arrive yet
+
+    @property
+    def load(self) -> int:
+        return self.active_jobs + self.queued_jobs
+
+    @property
+    def is_free(self) -> bool:
+        return self.load == 0
 
 
 @dataclass(frozen=True)
@@ -486,8 +499,9 @@ class DispatchRouter:
     """Send each job to the executor of the kind of machine that ``runs_on``, the inventory and ``--limit`` choose.
 
     ``backends`` maps a machine kind to its executor. ``local`` runs subprocesses here unless it is replaced.
-    An executor may also have ``machine_status(name)``, whose live data replaces what the inventory declares, and
-    ``wait_for_machine(name, cancel_event)``.
+    An executor may also have ``machine_status(name)``, whose live data replaces what the inventory declares,
+    ``wait_for_machine(name, cancel_event)``, and ``reserve(choose)`` with ``release()``. ``reserve`` calls ``choose``
+    while no other run can choose, and counts the job on that machine until this thread submits it or releases it.
     """
 
     def __init__(
@@ -532,7 +546,20 @@ class DispatchRouter:
         """Wait until the machine is connected, if its executor can tell, or raise when it does not come."""
         wait = getattr(self._backends.get(self.inventory.machines[name].kind), "wait_for_machine", None)
         if wait is not None:
-            wait(name, cancel_event)
+            try:
+                wait(name, cancel_event)
+            except BaseException:
+                self._release()
+                raise
+
+    def _reserve(self, choose: Callable[[], MachineAssignment]) -> MachineAssignment:
+        backend = next((item for item in self._backends.values() if hasattr(item, "reserve")), None)
+        return backend.reserve(choose) if backend is not None else choose()  # type: ignore[attr-defined]
+
+    def _release(self) -> None:
+        for backend in self._backends.values():
+            if hasattr(backend, "release"):
+                backend.release()
 
     def assign(
         self,
@@ -545,7 +572,11 @@ class DispatchRouter:
         avoid: Collection[str] = (),
         origin: str = "runs_on",
     ) -> MachineAssignment:
-        """Choose the first allowed machine, preferring one that is not in ``avoid``, has an executor and is connected."""
+        """Choose the first allowed machine, preferring one that is not in ``avoid``, has an executor and is connected.
+
+        Among equal ones, the machine with fewest jobs is chosen. Colab does not take part in that: it can cost money or
+        need a person, so a busy worker is not a reason to use it.
+        """
         extras, versions = tuple(required_extras), dict(required_versions or {})
         inventory = self.live_inventory()
         candidates = resolve_target_machines(
@@ -565,7 +596,14 @@ class DispatchRouter:
             status = statuses[name]
             return name in avoid, machines[name].kind not in self._backends, status is not None and not status.available
 
+        def load(name: str) -> int:
+            status = statuses[name]
+            return status.load if status is not None else 0
+
         target = min(candidates, key=rank)
+        if machines[target].kind in _BALANCED_KINDS:
+            peers = [name for name in candidates if rank(name) == rank(target) and machines[name].kind in _BALANCED_KINDS]
+            target = min(peers, key=load)
         kind = machines[target].kind
         warnings = compatibility_warnings(inventory, target, extras, versions)
         if (status := statuses[target]) is not None and not status.available:
@@ -579,7 +617,7 @@ class DispatchRouter:
         tainted = _tainted_jobs(wf)
         assignments: dict[str, MachineAssignment] = {}
         for job_id in wf.execution_order:
-            assignments[job_id] = self.assign_job(wf, job_id, assignments, private=job_id in tainted)
+            assignments[job_id] = self.assign_job(wf, job_id, assignments, private=job_id in tainted, reserve=False)
         return assignments
 
     def assign_job(
@@ -590,11 +628,16 @@ class DispatchRouter:
         *,
         private: bool,
         avoid: Collection[str] = (),
+        reserve: bool = True,
     ) -> MachineAssignment:
-        """Assign one job, given the machines that made its inputs."""
+        """Assign one job, given the machines that made its inputs, and hold its place there until it is submitted.
+
+        ``reserve=False`` only plans.
+        """
         job = wf.jobs[job_id]
         step = wf.steps[job.step]
-        return self.assign(
+        choose = partial(
+            self.assign,
             job.runs_on,
             private=private,
             required_extras=step.extras,
@@ -603,6 +646,7 @@ class DispatchRouter:
             avoid=avoid,
             origin=f"jobs.{job_id}.runs_on",
         )
+        return self._reserve(choose) if reserve else choose()
 
     def _model_versions(
         self, wf: ValidatedWorkflow, job_id: str, assignments: Mapping[str, MachineAssignment]
@@ -636,8 +680,22 @@ class DispatchRouter:
         cancel_event: threading.Event | None = None,
     ) -> JobResult:
         """Check again that the machine may run ``job``, now that its real inputs are known, and send it there."""
+        try:
+            return self._send(job, resolved_inputs, event_log=event_log, cancel_event=cancel_event)
+        finally:
+            self._release()
+
+    def _send(
+        self,
+        job: JobSpec,
+        resolved_inputs: dict[str, Any],
+        *,
+        event_log: EventLog | None,
+        cancel_event: threading.Event | None,
+    ) -> JobResult:
         origin = f"jobs.{job.job_id}.runs_on"
-        assignment = self.assign(
+        choose = partial(
+            self.assign,
             job.runs_on,
             private=job.private,
             required_extras=job.required_extras,
@@ -645,6 +703,7 @@ class DispatchRouter:
             requires_gpu=job.requires_gpu,
             origin=origin,
         )
+        assignment = choose() if job.target_machine else self._reserve(choose)
         target = job.target_machine or assignment.target_machine
         if target not in assignment.candidate_machines:
             raise ConfigError(

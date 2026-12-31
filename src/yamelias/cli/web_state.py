@@ -6,6 +6,7 @@ import csv
 import json
 import os
 import re
+import sys
 import threading
 import time
 import uuid
@@ -18,6 +19,7 @@ from yamelias.cli.hub import DEFAULT_LEASE_SECONDS, WorkerHub
 from yamelias.cli.workflow_runner import (
     _load_resume_state,
     _load_runnable_workflow,
+    colab_backends,
     load_workflow_for_inventory,
     run_workflow,
 )
@@ -33,11 +35,13 @@ from yamelias.colab.handover import (
 from yamelias.core.cache import runs_root, safe_job_relpath
 from yamelias.core.errors import DataError, StepExecutionError, YameliasError
 from yamelias.core.events import EventLog, summarize_run_events
-from yamelias.core.executor import LocalProcessExecutor
+from yamelias.core.executor import Executor, LocalProcessExecutor
 from yamelias.core.inventory import InventoryConfig, load_inventory
 from yamelias.core.workflow import ValidatedWorkflow, load_and_validate_workflow
 
 MAX_LOG_BYTES = 64 * 1024
+# How long a run may take to write its last events once its paid runtime is closed.
+_LAST_EVENTS_SECONDS = 10.0
 MAX_ROWS = 500
 MAX_RUNS = 200
 MAX_COLAB_UPLOAD_BYTES = MAX_RESULTS_BYTES
@@ -218,6 +222,42 @@ class ManagedRun:
     cancel_event: threading.Event = field(default_factory=threading.Event)
     executor: LocalProcessExecutor = field(default_factory=LocalProcessExecutor)
     thread: threading.Thread | None = None
+    colab: dict[str, Executor] = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.colab = colab_backends(self.inventory) if self.inventory else {}
+
+    def has_paid_runtime(self) -> bool:
+        """Tell whether this run may have a Colab runtime that is spending compute units."""
+        paid = self.colab.get("colab_paid")
+        return paid is not None and paid.has_paid_runtime()  # type: ignore[attr-defined]
+
+    def wait(self, deadline: float) -> None:
+        """Wait for a cancelled run until ``deadline``, or for as long as it needs to close its paid runtime.
+
+        The commands that create and close a runtime have their own time limits, so this ends too.
+        """
+        told = False
+        while self.thread is not None and self.thread.is_alive():
+            try:
+                paid = self.has_paid_runtime()
+                if paid and not told:
+                    told = True
+                    print(
+                        f"Run '{self.run_id}': waiting for its paid Colab runtime to close before exiting, so that it stops spending "
+                        "compute units. This can take some minutes. Do not kill this process.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                if paid:
+                    deadline = max(deadline, time.monotonic() + _LAST_EVENTS_SECONDS)
+                elif time.monotonic() >= deadline:
+                    return
+                self.thread.join(min(0.2, max(0.0, deadline - time.monotonic())))
+            except KeyboardInterrupt:
+                if not self.has_paid_runtime():
+                    raise
+                told = False  # leaving now would keep spending, so say again why it waits
 
 
 class MonitorState:
@@ -595,7 +635,7 @@ class MonitorState:
                 executor=run.executor,
                 cancel_event=run.cancel_event,
                 inventory=run.inventory,
-                backends={"worker": self.hub.executor},
+                backends={**run.colab, "worker": self.hub.executor},
             )
         except (Exception, SystemExit) as exc:
             # Nobody waits for this thread: without this event the run would look alive forever.
@@ -618,7 +658,10 @@ class MonitorState:
         return {"workflow": workflow, "run_id": run_dir.name, "cancelling": True}
 
     def close(self, timeout: float = 15.0) -> None:
-        """Cancel the runs started here and wait for them, so that no job is left without its runner."""
+        """Cancel the runs started here and wait for them, so that no job is left without its runner.
+
+        ``timeout`` does not apply to a run with a paid Colab runtime: it is always closed first.
+        """
         with self._lock:
             self._closed = True
             runs = list(self._active.values())
@@ -626,7 +669,7 @@ class MonitorState:
             run.cancel_event.set()
             run.executor.cancel_all()
         deadline = time.monotonic() + timeout
-        for run in runs:
-            if run.thread is not None:
-                run.thread.join(max(0.0, deadline - time.monotonic()))
+        # The paid ones first: Ctrl+C while waiting for another run must not leave them behind.
+        for run in sorted(runs, key=ManagedRun.has_paid_runtime, reverse=True):
+            run.wait(deadline)
         self.hub.close()

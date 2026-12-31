@@ -17,6 +17,7 @@ import shutil
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -43,6 +44,7 @@ from yamelias.core.executor import (
     JOB_URI,
     JobResult,
     JobSpec,
+    MachineAssignment,
     MachineStatus,
     _validate_ok_payload,
     from_uri,
@@ -285,6 +287,8 @@ class WorkerHub:
         self._pairing: dict[str, _PairingToken] = {}
         self._seen: dict[str, float] = {}
         self._attempts: dict[str, _Attempt] = {}
+        # Thread of a run -> the machine chosen for its next job. A run that dies leaves nothing behind.
+        self._reserved: weakref.WeakKeyDictionary[threading.Thread, str] = weakref.WeakKeyDictionary()
         self.executor = RemoteWorkerExecutor(self)
 
     # Saved state
@@ -692,7 +696,23 @@ class WorkerHub:
             if record is None or record.revoked:
                 return MachineStatus(available=False)
             has = MachineCapabilities.model_validate(record.capabilities) if record.capabilities is not None else None
-            return MachineStatus(self._is_online(record), record.allow_private, has)
+            states = [a.state for a in self._attempts.values() if a.worker_id == name and a.result is None]
+            queued = states.count("queued")
+            reserved = list(self._reserved.values()).count(name)
+            return MachineStatus(self._is_online(record), record.allow_private, has, len(states) - queued, queued + reserved)
+
+    def reserve(self, choose: Callable[[], MachineAssignment]) -> MachineAssignment:
+        """Choose a machine while nobody else can, and count the next job of this thread on it until it is queued."""
+        with self._changed:
+            self.release()
+            chosen = choose()
+            self._reserved[threading.current_thread()] = chosen.target_machine
+            return chosen
+
+    def release(self) -> None:
+        """Forget the reservation of this thread, if there is one."""
+        with self._changed:
+            self._reserved.pop(threading.current_thread(), None)
 
     def _check_paired(self, name: str) -> WorkerRecord:
         record = self._workers.get(name)
@@ -734,6 +754,7 @@ class WorkerHub:
             record = self._check_paired(attempt.worker_id)
             attempt.environment = _environment(record.capabilities)
             self._attempts[attempt.job.attempt_id] = attempt
+            self.release()  # from now on the attempt itself counts
             try:
                 while attempt.result is None:
                     if cancel_event is not None and cancel_event.is_set() and attempt.state != "committing":
@@ -887,6 +908,12 @@ class RemoteWorkerExecutor:
 
     def wait_for_machine(self, name: str, cancel_event: threading.Event | None = None) -> None:
         self._hub.wait_for_machine(name, cancel_event)
+
+    def reserve(self, choose: Callable[[], MachineAssignment]) -> MachineAssignment:
+        return self._hub.reserve(choose)
+
+    def release(self) -> None:
+        self._hub.release()
 
     def cancel(self, job_id: str) -> bool:
         return self._hub.cancel(lambda job: job.job_id == job_id) > 0

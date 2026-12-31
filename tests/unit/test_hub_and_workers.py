@@ -631,6 +631,64 @@ class GuardTests(HubCase):
             self.assertEqual(ctx.exception.code, "YAM-CFG-016")
             self.assertIn(word, ctx.exception.cause)
 
+    def group_job(self, name: str, *, wait: bool = False) -> Path:
+        path = self.workflow({"one": {"step": "noter", "runs_on": "pcs", "with": {"text": name, "wait": wait}}})
+        return path.rename(self.root / f"{name}.yml")
+
+    def test_a_group_uses_the_free_worker_while_another_is_busy(self) -> None:
+        self.serve(machines={name: {"groups": ["pcs"]} for name in ("a1", "b1")})
+        self.start_worker("a1")
+        self.start_worker("b1")
+        first, first_box = self.run_aside(self.group_job("first", wait=True))
+        self.wait((self.shared / "started").exists, "the first job")
+        status = self.hub.machine_status("a1")
+        self.assertEqual((status.active_jobs, status.queued_jobs, status.is_free), (1, 0, False))
+        self.assertTrue(self.hub.machine_status("b1").is_free)
+
+        second, second_box = self.run_aside(self.group_job("second"))
+        second.join(30)
+        self.assertEqual((second_box["run_status"], second_box["jobs"]["one"]["target_machine"]), ("ok", "b1"), second_box)
+        self.assertTrue(first.is_alive(), "The first job still holds a1.")
+        (self.shared / "gate").touch()
+        first.join(30)
+        self.assertEqual((first_box["run_status"], first_box["jobs"]["one"]["target_machine"]), ("ok", "a1"), first_box)
+        self.assertTrue(self.hub.machine_status("a1").is_free)
+
+    def test_runs_that_start_together_use_different_workers(self) -> None:
+        self.serve(machines={name: {"groups": ["pcs"]} for name in ("a1", "b1")})
+        workers = [self.raw_worker(name) for name in ("a1", "b1")]
+        chosen, wait_for_machine = threading.Barrier(2), self.hub.wait_for_machine
+
+        def together(*args: Any) -> None:
+            chosen.wait(20)  # both have chosen, and none has queued its job
+            wait_for_machine(*args)
+
+        with mock.patch.object(self.hub, "wait_for_machine", together):
+            for name in ("first", "second"):
+                self.run_aside(self.group_job(name))
+            jobs = [worker.wait_for_job() for worker in workers]
+        self.assertEqual(sorted(job["with_config"]["text"] for job in jobs), ["first", "second"])
+        self.assertEqual([self.hub.machine_status(name).load for name in ("a1", "b1")], [1, 1], "A queued job counts once.")
+        self.hub.executor.cancel_all()
+
+    def test_a_job_that_is_not_sent_does_not_keep_its_place(self) -> None:
+        self.serve(machines={"pc": {"groups": ["pcs"]}})
+        self.pair("pc")
+        self.hub.wait_seconds = 0.2
+        run = self.run_here(self.group_job("lost"))
+        self.assertEqual(run["jobs"]["one"]["error"]["code"], "YAM-RUN-020")
+        self.assertTrue(self.hub.machine_status("pc").is_free)
+
+    def test_a_busy_worker_is_not_a_reason_to_pay(self) -> None:
+        machines = {"pc": {"groups": ["pcs"]}, "paid": {"kind": "colab_paid", "groups": ["pcs"]}}
+        self.serve(machines={**machines, "local": {"groups": ["mine"]}})
+        self.raw_worker("pc")
+        self.run_aside(self.group_job("first"))
+        self.wait(lambda: not self.hub.machine_status("pc").is_free, "the first job")
+        router = DispatchRouter(self.server.state.inventory(), backends={"worker": self.hub.executor, "colab_paid": mock.Mock(spec=["submit"])})
+        self.assertEqual(router.assign("pcs").target_machine, "pc")
+        self.hub.executor.cancel_all()
+
     def test_cache_keys_describe_the_machine_that_runs_the_job(self) -> None:
         self.serve(machines={"pc": {}, "gpu": {}, "unknown": {}})
         self.raw_worker("pc", {**HAS_ALL, "library_versions": {"scikit-learn": "1.6.1", "joblib": "1.5"}})

@@ -6,9 +6,12 @@ bundle and the same checks. A result only counts for the attempt that it was pac
 
 from __future__ import annotations
 
+import bz2
 import contextlib
+import gzip
 import importlib.metadata
 import json
+import lzma
 import os
 import re
 import shutil
@@ -19,7 +22,8 @@ import threading
 import tomllib
 import uuid
 import zipfile
-from collections.abc import Callable, Iterable, Iterator, Mapping
+import zlib
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, Literal
@@ -28,6 +32,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from yamelias.core.cache import (
+    MAX_ARCHIVE_MEMBERS,
     SemanticCache,
     _atomic_write_text,
     map_strings,
@@ -35,6 +40,7 @@ from yamelias.core.cache import (
     safe_job_relpath,
     safe_relative_path,
     sha256_path,
+    untrusted_tar_members,
 )
 from yamelias.core.config import _SECRET_TOKEN_PREFIXES
 from yamelias.core.errors import ConfigError, DataError, StepExecutionError, YameliasError
@@ -58,9 +64,11 @@ TICKET_FILE = "colab_handover.json"
 CLAIMED_TICKET = "colab_handover.importing.json"
 MAX_RESULTS_BYTES = 8 * 1024**3
 MAX_UNPACKED_BYTES = 16 * 1024**3
-MAX_MEMBERS = 20_000
+MAX_MEMBERS = MAX_ARCHIVE_MEMBERS
 MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
 _COPY_BYTES = 1024 * 1024
+# An .xz file says how much memory it needs, up to 4 GB. The strongest usual setting needs 65 MB.
+_XZ_MEMORY_BYTES = 128 * 1024**2
 # An archive can never replace the files that decide whether it is accepted.
 _RESERVED = frozenset({BUNDLE_DIR, BUNDLE_ARCHIVE, RESULTS_ARCHIVE, TICKET_FILE, CLAIMED_TICKET, "job_request.json"})
 # The same rules as for the workers of a hub: files are sent, and each machine downloads its own models.
@@ -534,19 +542,54 @@ def _damaged(cause: str) -> DataError:
     )
 
 
-def _tar_members(archive: Path) -> Iterator[tuple[str, int, IO[bytes]]]:
-    with tarfile.open(archive, "r:*") as tar:
-        for member in tar:
+class _XzReader:
+    """Reads one .xz stream with a memory limit, which ``lzma.open`` does not have."""
+
+    def __init__(self, raw: IO[bytes]) -> None:
+        self._raw = raw
+        self._xz = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=_XZ_MEMORY_BYTES)
+
+    def read(self, size: int) -> bytes:
+        while not self._xz.eof:
+            fresh = self._raw.read(64 * 1024) if self._xz.needs_input else b""
+            if self._xz.needs_input and not fresh:
+                raise EOFError("the compressed data ends too early")
+            if data := self._xz.decompress(fresh, max_length=size):
+                return data
+        return b""
+
+
+@contextlib.contextmanager
+def _open_uncompressed(archive: Path) -> Iterator[Any]:
+    """Open a tar that may be compressed, without reading it whole. The result only has to be read forward."""
+    with archive.open("rb") as raw:
+        magic = raw.read(6)
+        raw.seek(0)
+        if magic.startswith(b"\x1f\x8b"):
+            with gzip.GzipFile(fileobj=raw) as source:
+                yield source
+        elif magic.startswith(b"BZh"):
+            with bz2.BZ2File(raw) as source:
+                yield source
+        else:
+            yield _XzReader(raw) if magic == b"\xfd7zXZ\x00" else raw
+
+
+def _tar_members(archive: Path, max_bytes: int, max_members: int) -> Generator[tuple[str, int, IO[bytes]], None, None]:
+    with _open_uncompressed(archive) as raw:
+        for member, source in untrusted_tar_members(raw, max_bytes=max_bytes, max_members=max_members, origin=RESULTS_ARCHIVE):
             if member.isdir():
                 safe_relative_path(member.name)
                 continue
-            if member.type not in {tarfile.REGTYPE, tarfile.AREGTYPE} or member.issparse():
+            if source is None or member.type not in {tarfile.REGTYPE, tarfile.AREGTYPE}:
                 raise _refused(f"Refused archive entry {member.name[:200]!r}: links and devices are not allowed.")
-            yield member.name, member.size, tar.extractfile(member)  # type: ignore[misc]
+            yield member.name, member.size, source
 
 
-def _zip_members(archive: Path) -> Iterator[tuple[str, int, IO[bytes]]]:
+def _zip_members(archive: Path, max_members: int) -> Generator[tuple[str, int, IO[bytes]], None, None]:
     with zipfile.ZipFile(archive) as pack:
+        if len(pack.infolist()) > max_members:
+            raise _refused(f"The archive has more than {max_members} entries.")
         for member in pack.infolist():
             # ``orig_filename``: zipfile itself hides what follows a null byte, and changes backslashes on Windows.
             name = member.orig_filename
@@ -556,6 +599,9 @@ def _zip_members(archive: Path) -> Iterator[tuple[str, int, IO[bytes]]]:
             kind = stat.S_IFMT(member.external_attr >> 16)
             if kind not in {0, stat.S_IFREG} or member.flag_bits & 0x1:
                 raise _refused(f"Refused archive entry {name[:200]!r}: links, devices and encrypted files are not allowed.")
+            if member.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}:
+                # ``zipfile`` expands the other methods without any limit on the memory they take.
+                raise _refused(f"Refused archive entry {name[:200]!r}: only the usual 'deflate' compression is allowed.")
             with pack.open(member) as source:
                 yield name, member.file_size, source
 
@@ -573,26 +619,29 @@ def unpack_results(
     seen: set[str] = set()
     left = max_bytes
     try:
-        for name, size, source in _zip_members(archive) if zipfile.is_zipfile(archive) else _tar_members(archive):
-            relative = safe_relative_path(name)
-            top = relative.parts[0].lower()
-            if name.lower() in seen or top in _RESERVED or top.startswith(".colab"):
-                raise _refused(f"Refused archive entry {name[:200]!r}: it is repeated, or its name is reserved.")
-            left -= size
-            if left < 0 or len(seen) >= max_members:
-                raise _refused("The results are too large once extracted, or have too many files.")
-            seen.add(name.lower())
-            path = target / relative
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("xb") as fh:
-                written = 0
-                while chunk := source.read(_COPY_BYTES):
-                    written += len(chunk)
-                    if written > size:  # the size in a header can be false
-                        raise _refused(f"Archive entry {name[:200]!r} is larger than it says.")
-                    fh.write(chunk)
-            found[name] = path
-    except (tarfile.TarError, zipfile.BadZipFile, NotImplementedError, OSError, EOFError, ValueError) as exc:
+        is_zip = zipfile.is_zipfile(archive)
+        members = _zip_members(archive, max_members) if is_zip else _tar_members(archive, max_bytes, max_members)
+        with contextlib.closing(members):  # an open archive cannot be deleted on Windows
+            for name, size, source in members:
+                relative = safe_relative_path(name)
+                top = relative.parts[0].lower()
+                if name.lower() in seen or top in _RESERVED or top.startswith(".colab"):
+                    raise _refused(f"Refused archive entry {name[:200]!r}: it is repeated, or its name is reserved.")
+                left -= size
+                if left < 0:
+                    raise _refused("The results are too large once extracted.")
+                seen.add(name.lower())
+                path = target / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("xb") as fh:
+                    written = 0
+                    while chunk := source.read(_COPY_BYTES):
+                        written += len(chunk)
+                        if written > size:  # the size in a header can be false
+                            raise _refused(f"Archive entry {name[:200]!r} is larger than it says.")
+                        fh.write(chunk)
+                found[name] = path
+    except (tarfile.TarError, zipfile.BadZipFile, zlib.error, NotImplementedError, OSError, EOFError, ValueError) as exc:
         raise _damaged(f"Could not read the archive: {type(exc).__name__}: {exc}") from exc
     return found
 
@@ -825,21 +874,20 @@ def check_importable(run_dir: str | Path, job_id: str) -> Path:
 @contextlib.contextmanager
 def _claimed(job_dir: Path, ticket: Ticket) -> Iterator[None]:
     """Let only one import commit, and only while the attempt is still the current one."""
-    waiting, claimed = job_dir / TICKET_FILE, job_dir / CLAIMED_TICKET
+    claimed = job_dir / CLAIMED_TICKET
     late = _superseded("Another import or a new attempt replaced this one.", "Check the run with `yamelias status <run>`.")
     try:
-        os.rename(waiting, claimed)  # atomic: a second import finds nothing to rename
+        fd = os.open(claimed, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
     except OSError as exc:
         raise late from exc
     try:
-        current = Ticket.model_validate_json(claimed.read_text(encoding="utf-8"))
-        if current.attempt_id != ticket.attempt_id or current.state != "pending":
+        current = load_ticket(job_dir)
+        if current is None or current.attempt_id != ticket.attempt_id or current.state != "pending":
             raise late
         yield
-    except BaseException:
-        os.replace(claimed, waiting)
-        raise
-    claimed.unlink(missing_ok=True)
+    finally:
+        claimed.unlink(missing_ok=True)
 
 
 def import_colab_results(run_dir: str | Path, job_id: str, archive: str | Path) -> JobResult:

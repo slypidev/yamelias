@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
+import lzma
 import os
 import re
 import shutil
@@ -12,10 +13,11 @@ import tarfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping
+import zlib
+from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from yamelias.core.errors import ConfigError, DataError
 from yamelias.core.manifest import sha256_file
@@ -44,6 +46,12 @@ CRITICAL_LIBRARIES: tuple[str, ...] = tuple(dict.fromkeys(lib for libs in _STEP_
 _UNSAFE_DIR_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _WINDOWS_DEVICE = re.compile(r"(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)", re.IGNORECASE)
 _ATOMIC_WRITE_LOCK = threading.Lock()
+MAX_ARCHIVE_MEMBERS = 20_000
+# What ``tarfile`` may load to find one entry. Real headers, even with long names, need a few KB.
+MAX_TAR_HEADER_BYTES = 64 * 1024
+# Room for the headers and the padding of each entry, besides its content.
+_TAR_ENTRY_OVERHEAD = 4096
+_SKIP_BYTES = 1024 * 1024
 
 
 def _atomic_write_text(target: Path, text: str) -> Path:
@@ -179,15 +187,93 @@ def pack_files(archive: Path, files: Mapping[str, Path]) -> Path:
     return archive
 
 
-def unpack_files(archive: Path, target: Path) -> dict[str, Path]:
+class _GuardedReader:
+    """The part of a file that ``tarfile`` needs to read an untrusted archive, going only forward and with limits.
+
+    ``tarfile`` loads extended headers whole, whatever size they declare, so that size is refused before reading them.
+    """
+
+    def __init__(self, source: Any, max_bytes: int, origin: str) -> None:
+        self._source, self._max_bytes, self._origin = source, max_bytes, origin
+        self._position = 0
+        self._header_left: int | None = MAX_TAR_HEADER_BYTES
+
+    def refused(self, cause: str) -> DataError:
+        return DataError(code="YAM-SEC-004", origin=self._origin, cause=cause)
+
+    def expect_header(self, expected: bool) -> None:
+        """Say whether the next reads look for an entry, or read the content of the one that was found."""
+        self._header_left = MAX_TAR_HEADER_BYTES if expected else None
+
+    def _take(self, size: int) -> bytes:
+        data = b""
+        try:
+            while len(data) < size and (chunk := self._source.read(size - len(data))):
+                data += chunk
+        except (zlib.error, lzma.LZMAError) as exc:
+            raise OSError(f"damaged compressed data: {exc}") from exc
+        self._position += len(data)
+        if self._position > self._max_bytes:
+            raise self.refused("The archive is too large once extracted.")
+        return data
+
+    def read(self, size: int = -1) -> bytes:
+        if self._header_left is not None:
+            if not 0 <= size <= self._header_left:
+                raise self.refused("Refused an archive entry whose headers are too large.")
+            self._header_left -= size
+        elif size < 0:
+            raise self.refused("Refused an archive entry without a valid size.")
+        return self._take(size)
+
+    def seek(self, offset: int) -> int:
+        if offset < self._position:
+            raise self.refused("Refused an archive whose entries overlap.")
+        while self._position < offset and self._take(min(_SKIP_BYTES, offset - self._position)):
+            pass
+        return self._position
+
+    def tell(self) -> int:
+        return self._position
+
+
+def untrusted_tar_members(
+    source: Any, *, max_bytes: int, max_members: int = MAX_ARCHIVE_MEMBERS, origin: str = "artifact"
+) -> Iterator[tuple[tarfile.TarInfo, IO[bytes] | None]]:
+    """Yield each entry of an untrusted tar with its content, which is None for anything but a file.
+
+    ``source`` only needs ``read`` and gives the tar without compression. ``max_bytes`` limits the content of all files.
+    Every entry counts for ``max_members``. The caller still has to check names, types and sizes.
+    """
+    reader = _GuardedReader(source, max_bytes + (max_members + 1) * _TAR_ENTRY_OVERHEAD, origin)
+    count = 0
+    try:
+        with tarfile.open(fileobj=reader, mode="r:") as tar:  # type: ignore[call-overload]
+            while (member := tar.next()) is not None:
+                tar.members.clear()  # it would keep the headers of every entry
+                count += 1
+                if count > max_members:
+                    raise reader.refused(f"The archive has more than {max_members} entries.")
+                if member.size < 0:
+                    raise reader.refused(f"Refused archive entry {member.name[:200]!r}: its size is not valid.")
+                reader.expect_header(False)
+                yield member, tar.extractfile(member) if member.isreg() and not member.issparse() else None
+                reader.expect_header(True)
+    except RecursionError as exc:  # each extended header can be followed by another one
+        raise reader.refused("Refused an archive entry with too many headers.") from exc
+    except ValueError as exc:
+        raise tarfile.ReadError(f"invalid header: {exc}") from exc
+
+
+def unpack_files(archive: Path, target: Path, *, max_members: int = MAX_ARCHIVE_MEMBERS) -> dict[str, Path]:
     """Extract an untrusted tar into the new folder ``target``. Only plain files with safe names are accepted."""
     target.mkdir(parents=True)
     found: dict[str, Path] = {}
     seen: set[str] = set()
     limit = archive.stat().st_size
     try:
-        with tarfile.open(archive, "r:") as tar:
-            for member in tar:
+        with archive.open("rb") as raw:
+            for member, source in untrusted_tar_members(raw, max_bytes=limit, max_members=max_members):
                 relative = safe_relative_path(member.name)
                 # Links could lead outside, and a sparse file can claim to be far bigger than the archive.
                 plain = member.type in {tarfile.REGTYPE, tarfile.AREGTYPE} and not member.issparse() and member.size <= limit
@@ -198,7 +284,6 @@ def unpack_files(archive: Path, target: Path) -> dict[str, Path]:
                 seen.add(member.name.lower())
                 path = target / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
-                source = tar.extractfile(member)
                 with path.open("xb") as fh:
                     shutil.copyfileobj(source, fh)  # type: ignore[arg-type]
                 found[member.name] = path
