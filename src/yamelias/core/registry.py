@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import MutableMapping
 from dataclasses import dataclass
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from yamelias.core.config import (
     ClassificationConfig,
@@ -16,6 +16,15 @@ from yamelias.core.config import (
     WordcloudConfig,
 )
 from yamelias.core.errors import ConfigError
+
+
+class MergeReportsConfig(BaseModel):
+    """Settings for the built-in ``merge_reports`` workflow step."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = None
+    redact_samples: bool = False
 
 
 @dataclass(frozen=True)
@@ -39,6 +48,9 @@ class StepDescriptor:
     outputs: tuple[PortSpec, ...]
     supports_colab: bool = True
     content_column_attr: str | None = "content_column"
+    cacheable: bool = True
+    device_sensitive: bool = False
+    step_version: str = "1.0"
 
 
 STEP_ORDER: tuple[str, ...] = (
@@ -107,6 +119,7 @@ BUILTIN_STEPS: dict[str, StepDescriptor] = {
             PortSpec("settings", "settings"),
             PortSpec("report", "html_report"),
         ),
+        device_sensitive=True,
     ),
     "llm": StepDescriptor(
         name="llm",
@@ -120,6 +133,7 @@ BUILTIN_STEPS: dict[str, StepDescriptor] = {
             PortSpec("settings", "settings"),
             PortSpec("report", "html_report"),
         ),
+        device_sensitive=True,
     ),
     "rag": StepDescriptor(
         name="rag",
@@ -181,3 +195,26 @@ def list_steps(
     ordered = [target[name] for name in STEP_ORDER if name in target]
     extras = [spec for name, spec in target.items() if name not in STEP_ORDER]
     return [*ordered, *extras]
+
+
+WORKFLOW_EXTRA_STEPS: dict[str, StepDescriptor] = {
+    "merge_reports": StepDescriptor(
+        name="merge_reports",
+        config_section="merge_reports",
+        config_model=MergeReportsConfig,
+        extras=(),
+        inputs=(PortSpec("reports", "html_report_list"),),
+        outputs=(PortSpec("report", "html_report"),),
+        supports_colab=False,
+        content_column_attr=None,
+    ),
+}
+
+
+def workflow_steps(
+    *,
+    registry: MutableMapping[str, StepDescriptor] | None = None,
+) -> dict[str, StepDescriptor]:
+    """Return all steps callable from ``jobs:`` workflows (pipeline stages + workflow utilities)."""
+    base = BUILTIN_STEPS if registry is None else registry
+    return {**WORKFLOW_EXTRA_STEPS, **base}

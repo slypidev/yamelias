@@ -67,25 +67,57 @@ def cli() -> None:
 @click.option("--check-files", is_flag=True, help="Verify that configured dataset files exist.")
 @click.option("--json", "as_json", is_flag=True, help="Output structured JSON.")
 def validate_cmd(config_path: str, check_files: bool, as_json: bool) -> None:
-    """Validate a pipeline YAML before executing any stage."""
-    cfg = _run_cli_action("validate", as_json, lambda: load_and_validate_config(config_path, check_files=check_files))
+    """Validate a pipeline or `jobs:` workflow YAML before executing any stage."""
+    from yamelias.core.config import read_config_file
+    from yamelias.core.workflow import is_workflow_yaml, load_and_validate_workflow
 
+    def _validate() -> tuple[str, object]:
+        raw = read_config_file(config_path)
+        if is_workflow_yaml(raw):
+            return "workflow", load_and_validate_workflow(config_path, check_files=check_files)
+        return "legacy", load_and_validate_config(config_path, check_files=check_files)
+
+    mode, obj = _run_cli_action("validate", as_json, _validate)
+    if mode == "workflow":
+        wf = obj  # ValidatedWorkflow
+        if as_json:
+            click.echo(
+                json_text(
+                    {
+                        "status": "ok",
+                        "mode": "workflow",
+                        "workflow": wf.name,  # type: ignore[attr-defined]
+                        "jobs": list(wf.jobs),  # type: ignore[attr-defined]
+                        "execution_order": list(wf.execution_order),  # type: ignore[attr-defined]
+                        "edges": list(wf.edges),  # type: ignore[attr-defined]
+                        "save_targets": sorted(wf.config.save),  # type: ignore[attr-defined]
+                    }
+                )
+            )
+            return
+        click.echo(
+            f"Valid workflow '{wf.name}' ({len(wf.jobs)} job(s), "  # type: ignore[attr-defined]
+            f"order={list(wf.execution_order)})."  # type: ignore[attr-defined]
+        )
+        return
+
+    cfg = obj
     enabled = [spec.name for spec in list_steps() if getattr(cfg, spec.config_section).enabled]
     if as_json:
         click.echo(
             json_text(
                 {
                     "status": "ok",
-                    "storage": {"backend": cfg.storage.backend, "write_mode": cfg.storage.write_mode},
-                    "n_jobs": cfg.runtime.n_jobs,
+                    "storage": {"backend": cfg.storage.backend, "write_mode": cfg.storage.write_mode},  # type: ignore[attr-defined]
+                    "n_jobs": cfg.runtime.n_jobs,  # type: ignore[attr-defined]
                     "enabled": enabled,
                 }
             )
         )
         return
     click.echo(
-        f"Valid config ({cfg.storage.backend} / write_mode={cfg.storage.write_mode}, "
-        f"n_jobs={cfg.runtime.n_jobs}, enabled={enabled or ['none']})."
+        f"Valid config ({cfg.storage.backend} / write_mode={cfg.storage.write_mode}, "  # type: ignore[attr-defined]
+        f"n_jobs={cfg.runtime.n_jobs}, enabled={enabled or ['none']})."  # type: ignore[attr-defined]
     )
 
 
