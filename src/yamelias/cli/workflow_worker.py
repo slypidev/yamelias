@@ -72,7 +72,12 @@ def _write_job_manifest(
 
 
 def _run_preprocessing_job(
-    job_dir: Path, with_cfg: dict[str, Any], inputs: dict[str, Any], runtime: RuntimeConfig
+    job_dir: Path,
+    with_cfg: dict[str, Any],
+    inputs: dict[str, Any],
+    runtime: RuntimeConfig,
+    *,
+    redact_samples: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     from yamelias.preprocessing.pipeline import run_preprocessing
     from yamelias.report.preprocessing import render_preprocessing_report
@@ -93,13 +98,21 @@ def _run_preprocessing_job(
     corpus_path = job_dir / "corpus.parquet"
     corpus_df.to_parquet(corpus_path, index=False)
     settings_path = _write_settings(job_dir, "preprocessing", cfg.model_dump(mode="json"))
-    report_path = str(render_preprocessing_report(profiles, job_dir)) if profiles else None
+    report_path = (
+        str(render_preprocessing_report(profiles, job_dir, redact_samples=redact_samples)) if profiles else None
+    )
     outputs: dict[str, Any] = {"corpus": str(corpus_path), "settings": str(settings_path), "report": report_path}
     return outputs, {"corpus_rows": len(corpus_df)}, [], {}
 
 
 def _run_classification_job(
-    job_id: str, job_dir: Path, with_cfg: dict[str, Any], inputs: dict[str, Any], runtime: RuntimeConfig
+    job_id: str,
+    job_dir: Path,
+    with_cfg: dict[str, Any],
+    inputs: dict[str, Any],
+    runtime: RuntimeConfig,
+    *,
+    redact_samples: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     from yamelias.classification.pipeline import prediction_metadata, run_classification
     from yamelias.report.classification import render_classification_report
@@ -107,7 +120,9 @@ def _run_classification_job(
     df = read_input_file(inputs["data"])
     cfg = validate_settings(ClassificationConfig, {"enabled": True, **with_cfg})
     result = run_classification(df, cfg, runtime, output_dir=job_dir)
-    report_path = render_classification_report(result, cfg, runtime.random_state, job_dir)
+    report_path = render_classification_report(
+        result, cfg, runtime.random_state, job_dir, redact_samples=redact_samples
+    )
     settings_path = _write_settings(job_dir, "classification", cfg.model_dump(mode="json"))
     models = result.saved_models()
     model_paths = {name.partition(":")[2]: info["path"] for name, info in models.items()}
@@ -161,7 +176,13 @@ def _run_topic_job(
 
 
 def _run_llm_job(
-    job_id: str, job_dir: Path, with_cfg: dict[str, Any], inputs: dict[str, Any], runtime: RuntimeConfig
+    job_id: str,
+    job_dir: Path,
+    with_cfg: dict[str, Any],
+    inputs: dict[str, Any],
+    runtime: RuntimeConfig,
+    *,
+    redact_samples: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     from yamelias.llm.pipeline import run_llm_finetuning
     from yamelias.report.llm import render_llm_report
@@ -170,7 +191,7 @@ def _run_llm_job(
     data_path = inputs.get("data") or (cfg.data.file if cfg.data else None)
     df = read_input_file(data_path)
     result = run_llm_finetuning(df, cfg, runtime, output_dir=job_dir)
-    report_path = render_llm_report(result, cfg, job_dir)
+    report_path = render_llm_report(result, cfg, job_dir, redact_samples=redact_samples)
     settings_path = _write_settings(job_dir, "llm", cfg.model_dump(mode="json"))
     lb_rows = llm_leaderboard_rows(result.metrics, job_id=job_id)
     outputs = {
@@ -183,7 +204,13 @@ def _run_llm_job(
 
 
 def _run_rag_job(
-    job_id: str, job_dir: Path, with_cfg: dict[str, Any], inputs: dict[str, Any], runtime: RuntimeConfig
+    job_id: str,
+    job_dir: Path,
+    with_cfg: dict[str, Any],
+    inputs: dict[str, Any],
+    runtime: RuntimeConfig,
+    *,
+    redact_samples: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     from yamelias.rag.pipeline import run_rag_pipeline
     from yamelias.report.rag import render_rag_report
@@ -191,7 +218,7 @@ def _run_rag_job(
     df = read_input_file(inputs["data"])
     cfg = validate_settings(RAGConfig, {"enabled": True, **with_cfg})
     result = run_rag_pipeline(df, cfg, runtime, output_dir=job_dir)
-    report_path = render_rag_report(result, job_dir)
+    report_path = render_rag_report(result, job_dir, redact_samples=redact_samples)
     settings_path = _write_settings(job_dir, "rag", cfg.model_dump(mode="json"))
     lb_rows = rag_leaderboard_rows(result.metrics, job_id=job_id)
     outputs = {
@@ -224,19 +251,28 @@ def execute_job_request(req: dict[str, Any]) -> dict[str, Any]:
     with_cfg = dict(req.get("with_config") or {})
     inputs = dict(req.get("resolved_inputs") or {})
     runtime = validate_settings(RuntimeConfig, with_cfg.pop("__runtime__", {}))
+    redact_samples = bool(with_cfg.pop("__redact_samples__", False))
 
     if step == "preprocessing":
-        outputs, metrics, lb_rows, extra = _run_preprocessing_job(job_dir, with_cfg, inputs, runtime)
+        outputs, metrics, lb_rows, extra = _run_preprocessing_job(
+            job_dir, with_cfg, inputs, runtime, redact_samples=redact_samples
+        )
     elif step == "classification":
-        outputs, metrics, lb_rows, extra = _run_classification_job(job_id, job_dir, with_cfg, inputs, runtime)
+        outputs, metrics, lb_rows, extra = _run_classification_job(
+            job_id, job_dir, with_cfg, inputs, runtime, redact_samples=redact_samples
+        )
     elif step == "wordclouds":
         outputs, metrics, lb_rows, extra = _run_wordclouds_job(job_dir, with_cfg, inputs, runtime)
     elif step == "topic_modeling":
         outputs, metrics, lb_rows, extra = _run_topic_job(job_dir, with_cfg, inputs, runtime)
     elif step == "llm":
-        outputs, metrics, lb_rows, extra = _run_llm_job(job_id, job_dir, with_cfg, inputs, runtime)
+        outputs, metrics, lb_rows, extra = _run_llm_job(
+            job_id, job_dir, with_cfg, inputs, runtime, redact_samples=redact_samples
+        )
     elif step == "rag":
-        outputs, metrics, lb_rows, extra = _run_rag_job(job_id, job_dir, with_cfg, inputs, runtime)
+        outputs, metrics, lb_rows, extra = _run_rag_job(
+            job_id, job_dir, with_cfg, inputs, runtime, redact_samples=redact_samples
+        )
     elif step == "merge_reports":
         outputs, metrics, lb_rows, extra = _run_merge_reports_job(job_dir, inputs)
     else:

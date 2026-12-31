@@ -19,7 +19,13 @@ from yamelias.report.engine import ReportEngine
 LABEL = "LLM Evaluation"
 
 
-def render_llm_report(result: Any, config: LLMConfig, output_dir: str | Path) -> Path:
+def render_llm_report(
+    result: Any,
+    config: LLMConfig,
+    output_dir: str | Path,
+    *,
+    redact_samples: bool = False,
+) -> Path:
     """Write one HTML report from an ``LLMRunResult``."""
     report = ReportEngine(title="LLM Fine-Tuning Report", output_dir=output_dir)
     report.add_label(LABEL, hide_label_badge=True)
@@ -41,9 +47,9 @@ def render_llm_report(result: Any, config: LLMConfig, output_dir: str | Path) ->
         rows=[{"metric": name, "value": str(value)} for name, value in result.metrics.items()],
     )
     if result.prompt_benchmark is not None:
-        _add_prompt_benchmark(report, result.prompt_benchmark)
+        _add_prompt_benchmark(report, result.prompt_benchmark, redact_samples=redact_samples)
     if result.metrics.get("task") != "instruction_sft":
-        _add_failures(report, result.failures_df)
+        _add_failures(report, result.failures_df, redact_samples=redact_samples)
     html_path, _ = report.render()
     return html_path
 
@@ -113,7 +119,7 @@ def _efficiency_cards(metrics: dict[str, Any]) -> list[dict[str, Any]]:
     return cards
 
 
-def _add_prompt_benchmark(report: ReportEngine, benchmark: Any) -> None:
+def _add_prompt_benchmark(report: ReportEngine, benchmark: Any, *, redact_samples: bool = False) -> None:
     label, title = "Prompt Benchmark", "Base vs. Fine-Tuned Prompt Comparison"
     summary = benchmark.summary_metrics
     variants = " vs ".join(str(name) for name in summary.get("variants_evaluated", []))
@@ -151,7 +157,10 @@ def _add_prompt_benchmark(report: ReportEngine, benchmark: Any) -> None:
     report.add_plotly(label, title, build_llm_prompt_benchmark_score_chart(comparison))
     report.add_plotly(label, title, build_llm_prompt_benchmark_speed_chart(comparison))
     report.add_section(label, "Side-by-Side Prompt Outputs")
-    report.add_df_as_table(label, "Side-by-Side Prompt Outputs", comparison, max_rows=100)
+    if redact_samples:
+        report.add_text(label, "Side-by-Side Prompt Outputs", "Prompt text and outputs redacted (redact_samples=true).")
+    else:
+        report.add_df_as_table(label, "Side-by-Side Prompt Outputs", comparison, max_rows=100)
 
 
 def _base_and_tuned(summary: dict[str, Any], name: str) -> tuple[float, float] | None:
@@ -159,12 +168,19 @@ def _base_and_tuned(summary: dict[str, Any], name: str) -> tuple[float, float] |
     return None if base is None or tuned is None else (float(base), float(tuned))
 
 
-def _add_failures(report: ReportEngine, failures: pd.DataFrame) -> None:
+def _add_failures(report: ReportEngine, failures: pd.DataFrame, *, redact_samples: bool = False) -> None:
     label = "Failure Analysis"
     report.add_label(label, hide_label_badge=True)
     if failures.empty:
         report.add_section(label, "Error Summary")
         report.add_text(label, "Error Summary", "Zero misclassifications recorded on the held-out test set.")
+    elif redact_samples:
+        report.add_section(label, "Misclassified Examples")
+        report.add_text(
+            label,
+            "Misclassified Examples",
+            f"Raw misclassified sample texts redacted ({len(failures)} row(s), redact_samples=true).",
+        )
     else:
         report.add_section(label, "Misclassified Examples")
         report.add_df_as_table(label, "Misclassified Examples", failures, max_rows=100)

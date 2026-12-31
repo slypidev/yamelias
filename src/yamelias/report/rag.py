@@ -19,7 +19,7 @@ QUESTION_COLUMNS = (
 )  # fmt: skip
 
 
-def render_rag_report(result: Any, output_dir: str | Path) -> Path:
+def render_rag_report(result: Any, output_dir: str | Path, *, redact_samples: bool = False) -> Path:
     """Write one HTML report from a ``RAGRunResult``."""
     m = result.metrics
     report = ReportEngine(title="RAG Evaluation Report", output_dir=output_dir)
@@ -43,7 +43,7 @@ def render_rag_report(result: Any, output_dir: str | Path) -> Path:
         )
     elif result.eval_source == "none":
         report.add_text(LABEL, OVERVIEW, "RAG index built successfully with evaluation disabled (0 queries evaluated).")
-    _add_questions(report, result.query_results_df)
+    _add_questions(report, result.query_results_df, redact_samples=redact_samples)
     details = "Full Metrics & Chunking Summary"
     report.add_section(LABEL, details, collapsed=True)
     rows = [{"metric": name, "value": str(value)} for name, value in m.items()]
@@ -88,19 +88,32 @@ def _cards(m: dict[str, Any]) -> list[dict[str, Any]]:
     return cards
 
 
-def _add_questions(report: ReportEngine, questions: Any) -> None:
+def _add_questions(report: ReportEngine, questions: Any, *, redact_samples: bool = False) -> None:
     if questions.empty:
         return
+    chart_df = (
+        questions.drop(columns=[c for c in ("question", "answer") if c in questions.columns])
+        if redact_samples
+        else questions
+    )
     for section, build in (
         ("Retrieval Quality & Groundedness", build_rag_retrieval_scores_chart),
         ("Latency Breakdown", build_rag_latency_breakdown_chart),
     ):
-        figure = build(questions)
+        figure = build(chart_df)
         if figure is not None:
             report.add_section(LABEL, section)
             report.add_plotly(LABEL, section, figure)
     diagnostics, section = "Query Diagnostics", "Per-Query Results & Generated Answers"
     report.add_label(diagnostics, hide_label_badge=True)
     report.add_section(diagnostics, section)
+    if redact_samples:
+        redacted_cols = [
+            name for name in QUESTION_COLUMNS if name in questions.columns and name not in {"question", "answer"}
+        ]
+        report.add_text(diagnostics, section, "Query text and generated answers redacted (redact_samples=true).")
+        if redacted_cols:
+            report.add_df_as_table(diagnostics, section, questions[redacted_cols], max_rows=100)
+        return
     columns = [name for name in QUESTION_COLUMNS if name in questions.columns]
     report.add_df_as_table(diagnostics, section, questions[columns], max_rows=100)

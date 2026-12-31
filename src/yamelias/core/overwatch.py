@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -9,7 +10,7 @@ from typing import Any
 from yamelias.core.cache import sha256_path
 from yamelias.core.errors import StepExecutionError
 from yamelias.core.events import EventLog
-from yamelias.core.workflow import ExpandedJob
+from yamelias.core.workflow import ExpandedJob, SaveRuleConfig, StorageRootConfig
 
 
 @dataclass(frozen=True)
@@ -127,3 +128,109 @@ class ArtifactOverwatch:
             tainted=bool(taint_sources),
             taint_sources=tuple(dict.fromkeys(taint_sources)),
         )
+
+    def _copy_durable(self, src: Path, dst: Path) -> Path:
+        if src.is_dir():
+            if dst.exists():
+                shutil.rmtree(dst)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(src, dst)
+            return dst
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        return dst
+
+    def promote_saves(
+        self,
+        *,
+        workflow_name: str,
+        run_id: str,
+        save_rules: dict[str, SaveRuleConfig],
+        storage_roots: dict[str, StorageRootConfig],
+        produced_outputs: dict[str, dict[str, Any]],
+        tainted_jobs: set[str],
+        redacted_reports: set[str],
+        event_log: EventLog | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Promote chosen outputs to durable storage roots, enforcing Colab ban and privacy taint."""
+        saved: dict[str, dict[str, Any]] = {}
+        for save_name, rule in save_rules.items():
+            origin = f"save.{save_name}"
+            root = storage_roots.get(rule.to)
+            if rule.to.strip().lower() == "colab" or (root is not None and root.ephemeral):
+                err = StepExecutionError(
+                    code="YAM-SEC-001",
+                    stage="overwatch",
+                    origin=origin,
+                    cause=f"Storage root '{rule.to}' is ephemeral/Colab and forbidden as a 'save:' target.",
+                    hint="Save outputs only to durable storage roots with ephemeral: false.",
+                )
+                if event_log is not None:
+                    event_log.emit("taint_blocked", error=err.to_dict(), data={"save": save_name, "to": rule.to})
+                raise err
+            if root is None:
+                raise StepExecutionError(
+                    code="YAM-CFG-015",
+                    stage="overwatch",
+                    origin=origin,
+                    cause=f"Unknown storage root '{rule.to}'.",
+                )
+            prod_outs = produced_outputs.get(rule.from_job)
+            if not prod_outs or rule.output not in prod_outs or not prod_outs[rule.output]:
+                raise StepExecutionError(
+                    code="YAM-RUN-013",
+                    stage="overwatch",
+                    origin=origin,
+                    cause=f"Cannot save '{rule.from_job}.{rule.output}': output was not produced.",
+                )
+            src_val = prod_outs[rule.output]
+            if not isinstance(src_val, str) or not Path(src_val).exists():
+                raise StepExecutionError(
+                    code="YAM-RUN-013",
+                    stage="overwatch",
+                    origin=origin,
+                    cause=f"Cannot save '{rule.from_job}.{rule.output}': source path '{src_val}' does not exist.",
+                )
+
+            is_redacted_report = rule.output == "report" and rule.from_job in redacted_reports
+            is_tainted = (rule.from_job in tainted_jobs) and not is_redacted_report
+            if is_tainted and not root.allow_private:
+                err = StepExecutionError(
+                    code="YAM-SEC-001",
+                    stage="overwatch",
+                    origin=origin,
+                    cause=(
+                        f"Blocked saving private-tainted '{rule.from_job}.{rule.output}' "
+                        f"to untrusted storage root '{rule.to}' (allow_private=false)."
+                    ),
+                    hint=(
+                        f"Set allow_private: true on storage root '{rule.to}', "
+                        f"or set redact_samples: true on upstream job(s) to export a redacted report."
+                    ),
+                )
+                if event_log is not None:
+                    event_log.emit(
+                        "taint_blocked",
+                        job_id=rule.from_job,
+                        error=err.to_dict(),
+                        data={"save": save_name, "output": rule.output, "to": rule.to},
+                    )
+                raise err
+
+            src_path = Path(src_val)
+            dst_path = Path(root.path) / workflow_name / run_id / save_name / src_path.name
+            self._copy_durable(src_path, dst_path)
+            digest = sha256_path(dst_path)
+            rec = {
+                "from": rule.from_job,
+                "output": rule.output,
+                "to": rule.to,
+                "destination": str(dst_path.resolve()),
+                "sha256": digest,
+                "tainted": is_tainted,
+                "redacted": is_redacted_report,
+            }
+            saved[save_name] = rec
+            if event_log is not None:
+                event_log.emit("saved", job_id=rule.from_job, data={"save": save_name, **rec})
+        return saved

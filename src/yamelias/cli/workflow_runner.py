@@ -185,7 +185,7 @@ def _execute_with_retries(
     cancel_event: threading.Event | None,
 ) -> Any:
     timeout_s = job.timeout_minutes * 60.0 if job.timeout_minutes is not None else None
-    with_payload = {**job.with_config, "__runtime__": runtime_dump}
+    with_payload = {**job.with_config, "__runtime__": runtime_dump, "__redact_samples__": job.redact_samples}
     last_result = None
     for attempt in range(1, job.retries + 2):
         event_log.emit("queued", job_id=job.job_id, step=job.step, attempt=attempt)
@@ -214,6 +214,7 @@ def _write_workflow_manifest(
     run_status: str,
     job_states: dict[str, dict[str, Any]],
     leaderboard_path: Path | None,
+    saved: dict[str, dict[str, Any]] | None = None,
 ) -> Path:
     artifacts: dict[str, str] = {"events": sha256_file(run_dir / "events.jsonl")}
     if leaderboard_path is not None and leaderboard_path.is_file():
@@ -226,6 +227,7 @@ def _write_workflow_manifest(
         "status": run_status,
         "execution_order": list(wf.execution_order),
         "jobs": job_states,
+        "saved": dict(saved or {}),
         "artifacts": artifacts,
     }
     manifest_path = run_dir / "manifest.json"
@@ -346,6 +348,66 @@ def _run_one_job(
     return {"status": "failed", "step": job.step, "error": res.error}, [], not job.continue_on_error
 
 
+def _is_report_redacted(
+    job: ExpandedJob,
+    *,
+    wf: ValidatedWorkflow,
+    tainted_jobs: set[str],
+    redacted_reports: set[str],
+) -> bool:
+    if job.step == "merge_reports":
+        tainted_deps = [d for d in wf.dependencies[job.job_id] if d in tainted_jobs]
+        return bool(tainted_deps) and all(d in redacted_reports for d in tainted_deps)
+    return bool(job.redact_samples)
+
+
+def _promote_workflow_saves(
+    wf: ValidatedWorkflow,
+    *,
+    run_id: str,
+    run_dir: Path,
+    wf_root: Path,
+    overwatch: ArtifactOverwatch,
+    produced: dict[str, dict[str, Any]],
+    tainted_jobs: set[str],
+    redacted_reports: set[str],
+    event_log: EventLog,
+) -> dict[str, dict[str, Any]]:
+    try:
+        return overwatch.promote_saves(
+            workflow_name=wf.name,
+            run_id=run_id,
+            save_rules=wf.config.save,
+            storage_roots=wf.config.storage_roots,
+            produced_outputs=produced,
+            tainted_jobs=tainted_jobs,
+            redacted_reports=redacted_reports,
+            event_log=event_log,
+        )
+    except Exception:
+        event_log.emit("run_failed", status="failed")
+        write_latest_pointer(wf_root, run_id=run_id, run_dir=run_dir)
+        raise
+
+
+def _init_workflow_run(
+    workflow_path: str | Path,
+    resume_run_id: str | None,
+) -> tuple[ValidatedWorkflow, Path, Path, dict[str, dict[str, Any]], EventLog]:
+    wf = load_and_validate_workflow(workflow_path, check_files=False)
+    run_dir, prev_jobs = _load_resume_state(wf, resume_run_id)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    wf_root = workflow_root(wf.config.runtime.experiments_dir, wf.name)
+    write_latest_pointer(wf_root, run_id=run_dir.name, run_dir=run_dir)
+    (run_dir / "workflow.resolved.yml").write_text(
+        yaml.safe_dump(wf.config.model_dump(mode="json", by_alias=True), sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    event_log = EventLog(run_dir / "events.jsonl", run_id=run_dir.name)
+    event_log.emit("run_started", data={"workflow": wf.name, "resumed": resume_run_id is not None})
+    return wf, run_dir, wf_root, prev_jobs, event_log
+
+
 def run_workflow(
     workflow_path: str | Path,
     *,
@@ -355,20 +417,8 @@ def run_workflow(
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Execute a validated flat ``jobs:`` workflow in 3-zone layout with Overwatch and caching."""
-    wf = load_and_validate_workflow(workflow_path, check_files=False)
-    run_dir, prev_jobs = _load_resume_state(wf, resume_run_id)
+    wf, run_dir, wf_root, prev_jobs, event_log = _init_workflow_run(workflow_path, resume_run_id)
     run_id = run_dir.name
-    run_dir.mkdir(parents=True, exist_ok=True)
-    wf_root = workflow_root(wf.config.runtime.experiments_dir, wf.name)
-    write_latest_pointer(wf_root, run_id=run_id, run_dir=run_dir)
-    (run_dir / "workflow.resolved.yml").write_text(
-        yaml.safe_dump(wf.config.model_dump(mode="json", by_alias=True), sort_keys=False, allow_unicode=True),
-        encoding="utf-8",
-    )
-
-    event_log = EventLog(run_dir / "events.jsonl", run_id=run_id)
-    event_log.emit("run_started", data={"workflow": wf.name, "resumed": resume_run_id is not None})
-
     steps = workflow_steps()
     exec_impl = executor if executor is not None else LocalProcessExecutor()
     cache = SemanticCache(cache_root(wf.config.runtime.experiments_dir))
@@ -378,6 +428,7 @@ def run_workflow(
 
     produced: dict[str, dict[str, Any]] = {}
     tainted_jobs: set[str] = set()
+    redacted_reports: set[str] = set()
     job_states: dict[str, dict[str, Any]] = {}
     failed_blocking: list[str] = []
     cancelled_any = False
@@ -409,19 +460,36 @@ def run_workflow(
         )
         job_states[jid] = state
         leaderboard_rows.extend(lb_rows)
-        if state["status"] == "cancelled":
-            cancelled_any = True
+        if state["status"] in {"ok", "cached"} and _is_report_redacted(
+            job, wf=wf, tainted_jobs=tainted_jobs, redacted_reports=redacted_reports
+        ):
+            redacted_reports.add(jid)
+        cancelled_any = cancelled_any or (state["status"] == "cancelled")
         if blocking_fail:
             failed_blocking.append(jid)
 
+    saved = (
+        _promote_workflow_saves(
+            wf,
+            run_id=run_id,
+            run_dir=run_dir,
+            wf_root=wf_root,
+            overwatch=overwatch,
+            produced=produced,
+            tainted_jobs=tainted_jobs,
+            redacted_reports=redacted_reports,
+            event_log=event_log,
+        )
+        if (wf.config.save and not failed_blocking and not cancelled_any)
+        else {}
+    )
     run_status = "cancelled" if cancelled_any else ("failed" if failed_blocking else "ok")
     lb_path = write_leaderboard_csv(leaderboard_rows, run_dir / "leaderboard.csv") if leaderboard_rows else None
     manifest_path = _write_workflow_manifest(
-        run_dir, wf=wf, run_id=run_id, run_status=run_status, job_states=job_states, leaderboard_path=lb_path
+        run_dir, wf=wf, run_id=run_id, run_status=run_status, job_states=job_states, leaderboard_path=lb_path, saved=saved
     )
     event_log.emit(
-        "run_cancelled" if cancelled_any else ("run_failed" if failed_blocking else "run_finished"),
-        status=run_status,
+        "run_cancelled" if cancelled_any else ("run_failed" if failed_blocking else "run_finished"), status=run_status
     )
     write_latest_pointer(wf_root, run_id=run_id, run_dir=run_dir)
     return {
@@ -432,5 +500,6 @@ def run_workflow(
         "run_status": run_status,
         "manifest": str(manifest_path),
         "leaderboard": str(lb_path) if lb_path else None,
+        "saved": saved,
         "jobs": job_states,
     }

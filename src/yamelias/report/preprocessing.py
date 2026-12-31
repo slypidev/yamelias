@@ -18,7 +18,12 @@ CHARACTERS = "Languages, Emojis & Special Characters"
 POS_TAGS = "POS Tag Distribution"
 
 
-def render_preprocessing_report(profiles: list[dict[str, Any]], output_dir: str | Path) -> Path:
+def render_preprocessing_report(
+    profiles: list[dict[str, Any]],
+    output_dir: str | Path,
+    *,
+    redact_samples: bool = False,
+) -> Path:
     """Write one HTML report covering every profiled dataset."""
     report = ReportEngine(title="Preprocessing Report", output_dir=output_dir)
     names: Counter[str] = Counter()
@@ -31,7 +36,7 @@ def render_preprocessing_report(profiles: list[dict[str, Any]], output_dir: str 
         _add_cleaning(report, source, before, after)
         _add_characters(report, source, before, after)
         _add_pos_tags(report, source, after)
-        _add_data_preview(report, source, before, after)
+        _add_data_preview(report, source, before, after, redact_samples=redact_samples)
     html_path, _ = report.render()
     return html_path
 
@@ -117,7 +122,14 @@ def _add_pos_tags(report: ReportEngine, source: str, after: dict[str, Any]) -> N
     report.add_plotly(source, POS_TAGS, chart)
 
 
-def _add_data_preview(report: ReportEngine, source: str, before: dict[str, Any], after: dict[str, Any]) -> None:
+def _add_data_preview(
+    report: ReportEngine,
+    source: str,
+    before: dict[str, Any],
+    after: dict[str, Any],
+    *,
+    redact_samples: bool = False,
+) -> None:
     columns = before.get("column_info") or after.get("column_info")
     if columns:
         title = "Columns & Unique Values"
@@ -129,4 +141,7 @@ def _add_data_preview(report: ReportEngine, source: str, before: dict[str, Any],
     if rows:
         title = "Dataset Sample Preview"
         report.add_section(source, title, collapsed=True)
-        report.add_table(source, title, columns=list(rows[0]), rows=rows)
+        if redact_samples:
+            report.add_text(source, title, "Sample text rows redacted (redact_samples=true).")
+        else:
+            report.add_table(source, title, columns=list(rows[0]), rows=rows)

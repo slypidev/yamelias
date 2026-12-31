@@ -23,7 +23,12 @@ from yamelias.report.engine import ReportEngine
 
 
 def render_classification_report(
-    result: Any, config: ClassificationConfig, random_state: int, output_dir: str | Path
+    result: Any,
+    config: ClassificationConfig,
+    random_state: int,
+    output_dir: str | Path,
+    *,
+    redact_samples: bool = False,
 ) -> Path:
     """Write one HTML report from a ``ClassificationRunResult``."""
     report = ReportEngine(title="Classification Report", output_dir=output_dir)
@@ -35,7 +40,7 @@ def render_classification_report(
     if result.ensemble_result is not None:
         _add_ensembles(report, result.ensemble_result)
     _add_confusion_matrices(report, result)
-    _add_failures(report, result.failures_df)
+    _add_failures(report, result.failures_df, redact_samples=redact_samples)
     report.add_label("Metrics Table", hide_label_badge=True)
     report.add_section("Metrics Table", "Full Classification Metrics")
     report.add_df_as_table("Metrics Table", "Full Classification Metrics", result.results_df)
@@ -159,7 +164,7 @@ def _add_confusion_matrices(report: ReportEngine, result: Any) -> None:
     report.add_plotly(label, title, chart, height=440 if len(matrices) > 1 else 390)
 
 
-def _add_failures(report: ReportEngine, failures: pd.DataFrame) -> None:
+def _add_failures(report: ReportEngine, failures: pd.DataFrame, *, redact_samples: bool = False) -> None:
     label, charts, hard = "Failure Analysis", "Error Charts & Consensus", "Hardest Texts (Most Models Failed)"
     report.add_label(label, hide_label_badge=True)
     if failures.empty:
@@ -169,6 +174,14 @@ def _add_failures(report: ReportEngine, failures: pd.DataFrame) -> None:
     report.add_section(label, charts)
     report.add_plotly(label, charts, build_fails_per_model_chart(failures))
     report.add_plotly(label, charts, build_failures_per_text_dist_chart(failures), height=340)
+    if redact_samples:
+        report.add_section(label, "Misclassified Sample Texts")
+        report.add_text(
+            label,
+            "Misclassified Sample Texts",
+            f"Raw misclassified sample texts redacted ({len(failures)} row(s), redact_samples=true).",
+        )
+        return
     hardest = summarize_hardest_texts(failures, max_rows=50)
     if not hardest.empty:
         report.add_section(
