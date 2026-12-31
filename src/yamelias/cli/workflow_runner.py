@@ -20,11 +20,11 @@ from yamelias.core.cache import (
     from_relative_paths,
     resolve_device_class,
     runs_root,
-    safe_job_dirname,
+    safe_job_relpath,
     workflow_root,
     write_latest_pointer,
 )
-from yamelias.core.errors import DataError, YameliasError
+from yamelias.core.errors import ConfigError, DataError, YameliasError
 from yamelias.core.events import EventLog, summarize_run_events
 from yamelias.core.executor import Executor, JobSpec, LocalProcessExecutor
 from yamelias.core.leaderboard import write_leaderboard_csv
@@ -32,6 +32,18 @@ from yamelias.core.manifest import sha256_file
 from yamelias.core.overwatch import ArtifactOverwatch
 from yamelias.core.registry import workflow_steps
 from yamelias.core.workflow import ExpandedJob, ValidatedWorkflow, load_and_validate_workflow
+
+
+def _load_runnable_workflow(workflow_path: str | Path, *, check_files: bool) -> ValidatedWorkflow:
+    wf = load_and_validate_workflow(workflow_path, check_files=check_files)
+    if wf.config.inputs:
+        raise ConfigError(
+            code="YAM-CFG-015",
+            origin="workflow.inputs",
+            cause=f"'{workflow_path}' is a reusable template and needs inputs: {', '.join(wf.config.inputs)}.",
+            hint="Use it from another workflow with a `workflow:` job that passes `inputs:`.",
+        )
+    return wf
 
 
 def _load_resume_state(wf: ValidatedWorkflow, resume_run_id: str | None) -> tuple[Path, dict[str, dict[str, Any]]]:
@@ -100,7 +112,7 @@ def plan_workflow_run(
     use_cache: bool = True,
 ) -> dict[str, Any]:
     """Preview which workflow jobs will hit cache vs execute/invalidate without running compute."""
-    wf = load_and_validate_workflow(workflow_path, check_files=True)
+    wf = _load_runnable_workflow(workflow_path, check_files=True)
     steps = workflow_steps()
     device_class = resolve_device_class(wf.config.runtime.device)
     cache = SemanticCache(cache_root(wf.config.runtime.experiments_dir))
@@ -172,6 +184,8 @@ def plan_workflow_run(
         "resume_run_id": resume_run_id,
         "use_cache": use_cache,
         "jobs": plan_jobs,
+        "composite_groups": wf.composite_groups,
+        "composite_outputs": wf.composite_outputs,
     }
 
 
@@ -234,6 +248,8 @@ def _write_workflow_manifest(
         "status": run_status,
         "execution_order": list(wf.execution_order),
         "jobs": job_states,
+        "composite_groups": wf.composite_groups,
+        "composite_outputs": wf.composite_outputs,
         "saved": dict(saved or {}),
         "artifacts": artifacts,
     }
@@ -293,7 +309,7 @@ def _run_one_job(
     cancel_event: threading.Event | None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
     """Execute or reuse one job, returning ``(job_state, leaderboard_rows, blocking_failure)``."""
-    job_dir = run_dir / "jobs" / safe_job_dirname(job.job_id)
+    job_dir = run_dir / "jobs" / safe_job_relpath(job.job_id)
     try:
         staged = overwatch.stage_inputs(job, produced, tainted_jobs=tainted_jobs, event_log=event_log)
     except YameliasError as exc:
@@ -398,7 +414,7 @@ def _promote_workflow_saves(
         return overwatch.promote_saves(
             workflow_name=wf.name,
             run_id=run_id,
-            save_rules=wf.config.save,
+            save_rules=wf.save_rules,
             storage_roots=wf.config.storage_roots,
             produced_outputs=produced,
             tainted_jobs=tainted_jobs,
@@ -415,7 +431,7 @@ def _init_workflow_run(
     workflow_path: str | Path,
     resume_run_id: str | None,
 ) -> tuple[ValidatedWorkflow, Path, Path, dict[str, dict[str, Any]], EventLog]:
-    wf = load_and_validate_workflow(workflow_path, check_files=False)
+    wf = _load_runnable_workflow(workflow_path, check_files=False)
     run_dir, prev_jobs = _load_resume_state(wf, resume_run_id)
     run_dir.mkdir(parents=True, exist_ok=True)
     wf_root = workflow_root(wf.config.runtime.experiments_dir, wf.name)
@@ -437,7 +453,7 @@ def run_workflow(
     executor: Executor | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Execute a validated flat ``jobs:`` workflow in 3-zone layout with Overwatch and caching."""
+    """Execute a validated ``jobs:`` workflow in 3-zone layout with Overwatch and caching."""
     wf, run_dir, wf_root, prev_jobs, event_log = _init_workflow_run(workflow_path, resume_run_id)
     run_id = run_dir.name
     steps = workflow_steps()

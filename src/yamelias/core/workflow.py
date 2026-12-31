@@ -1,4 +1,4 @@
-"""Flat `jobs:` YAML workflow schema, matrix expander, and static DAG validator (C1, C2, C4, C5)."""
+"""`jobs:` YAML workflow schema, composite and matrix expander, and static DAG validator (C1, C2, C4, C5)."""
 
 from __future__ import annotations
 
@@ -6,9 +6,9 @@ import copy
 import itertools
 import re
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -21,7 +21,7 @@ from yamelias.core.config import (
 )
 from yamelias.core.errors import ConfigError
 from yamelias.core.options import validate_settings
-from yamelias.core.registry import StepDescriptor, workflow_steps
+from yamelias.core.registry import PortSpec, StepDescriptor, workflow_steps
 
 _LEGACY_STAGE_KEYS: frozenset[str] = frozenset(
     {"preprocessing", "wordclouds", "topic_modeling", "classification", "llm", "rag", "storage"}
@@ -36,6 +36,9 @@ _SCALAR_COMPAT: dict[str, set[str]] = {
     "settings": {"settings", "file"},
     "html_report": {"html_report", "file"},
 }
+# Settings of a `workflow:` job that its child jobs inherit, unless a child sets its own value.
+_INHERITED_FIELDS: tuple[str, ...] = ("runs_on", "retries", "timeout_minutes", "continue_on_error", "redact_samples")
+_ROOT_ONLY_KEYS: tuple[str, ...] = ("save", "storage_roots", "runtime", "plugins")
 
 
 class StorageRootConfig(BaseModel):
@@ -69,6 +72,24 @@ class InputRef(BaseModel):
 
     from_job: str = Field(alias="from")
     output: str
+
+
+class WorkflowInputRef(BaseModel):
+    """Reference from inside a template to one of its declared inputs: ``{from: workflow, input: <slot>}``."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    from_job: Literal["workflow"] = Field(alias="from")
+    input: str
+
+
+class TemplateInputSpec(BaseModel):
+    """Typed input declared by a reusable template: ``<slot>: <kind>`` or ``<slot>: {kind, required}``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str
+    required: bool = True
 
 
 class FileInputSpec(BaseModel):
@@ -113,12 +134,10 @@ class JobDefinition(BaseModel):
 
     @model_validator(mode="after")
     def _check_step_or_workflow(self) -> JobDefinition:
-        if self.step and self.workflow:
+        if self.step is not None and self.workflow is not None:
             raise ValueError("A job cannot declare both 'step' and 'workflow'.")
-        if self.workflow:
-            raise ValueError("Nested 'workflow:' templates are not supported in Phase 1 flat workflows yet.")
-        if not self.step or not self.step.strip():
-            raise ValueError("Every job must declare a non-empty 'step'.")
+        if not (self.step or self.workflow or "").strip():
+            raise ValueError("Every job must declare a non-empty 'step' or 'workflow'.")
         return self
 
 
@@ -129,6 +148,8 @@ class WorkflowConfig(BaseModel):
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     plugins: PluginsConfig = Field(default_factory=PluginsConfig)
     storage_roots: dict[str, StorageRootConfig] = Field(default_factory=dict)
+    inputs: dict[str, TemplateInputSpec] = Field(default_factory=dict)
+    outputs: dict[str, InputRef] = Field(default_factory=dict)
     jobs: dict[str, JobDefinition]
     save: dict[str, SaveRuleConfig] = Field(default_factory=dict)
 
@@ -140,6 +161,13 @@ class WorkflowConfig(BaseModel):
                 f"Invalid workflow name {value!r}: use letters, digits, '.', '_' or '-' (no path separators or '..')."
             )
         return value
+
+    @field_validator("inputs", mode="before")
+    @classmethod
+    def _coerce_input_kinds(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        return {name: {"kind": spec} if isinstance(spec, str) else spec for name, spec in value.items()}
 
     @field_validator("jobs")
     @classmethod
@@ -198,6 +226,39 @@ class ValidatedWorkflow:
     execution_order: tuple[str, ...]
     edges: tuple[dict[str, str], ...]
     source_path: Path | None = None
+    # `save:` rules pointing at the job that really produces the output.
+    save_rules: dict[str, SaveRuleConfig] = field(default_factory=dict)
+    # Scoped id of each `workflow:` job -> every job inside it, and where each of its outputs comes from.
+    composite_groups: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    composite_outputs: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _Scope:
+    """One YAML file being expanded: the root workflow or one use of a template."""
+
+    cfg: WorkflowConfig
+    prefix: str
+    base_dir: Path
+    stack: tuple[Path, ...]
+    # Declared input -> values given by the caller. An optional input that was not given is missing.
+    bindings: dict[str, list[Any]]
+    inherited: dict[str, Any] = field(default_factory=dict)
+    private: bool = False
+
+
+@dataclass
+class _Expansion:
+    """Flat jobs collected from the root workflow and all its templates, plus what is left to check."""
+
+    steps: dict[str, StepDescriptor]
+    jobs: dict[str, ExpandedJob] = field(default_factory=dict)
+    groups: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # Parents come before their nested composites, so the reverse order is innermost first.
+    composites: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    composite_needs: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    outputs: dict[str, dict[str, InputRef]] = field(default_factory=dict)
+    given_inputs: list[tuple[str, str, Any]] = field(default_factory=list)
 
 
 def is_workflow_yaml(raw: dict[str, Any]) -> bool:
@@ -221,70 +282,261 @@ def _set_dotted(target: dict[str, Any], key: str, value: Any) -> None:
     cur[parts[-1]] = copy.deepcopy(value)
 
 
-def _expand_matrix_jobs(cfg: WorkflowConfig) -> tuple[dict[str, ExpandedJob], dict[str, tuple[str, ...]]]:
-    expanded: dict[str, ExpandedJob] = {}
-    groups: dict[str, tuple[str, ...]] = {}
-    for job_id, job in cfg.jobs.items():
-        if not job.matrix:
-            expanded[job_id] = ExpandedJob(
-                job_id=job_id,
-                template_id=job_id,
-                step=job.step or "",
-                inputs=copy.deepcopy(job.inputs),
-                with_config=copy.deepcopy(job.with_config),
-                needs=tuple(job.needs),
-                runs_on=job.runs_on,
-                retries=job.retries,
-                timeout_minutes=job.timeout_minutes,
-                continue_on_error=job.continue_on_error,
-                private=job.private,
-                redact_samples=job.redact_samples,
-            )
-            groups[job_id] = (job_id,)
-            continue
+def _config_error(origin: str, cause: str, hint: str | None = None, *, code: str = "YAM-CFG-015") -> ConfigError:
+    return ConfigError(code=code, origin=origin, cause=cause, hint=hint)
 
-        keys = sorted(job.matrix)
-        cell_ids: list[str] = []
-        for combo in itertools.product(*(job.matrix[k] for k in keys)):
-            params = dict(zip(keys, combo))
-            suffix = ",".join(f"{k}={params[k]}" for k in keys)
-            cell_id = f"{job_id}[{suffix}]"
-            if cell_id in expanded:
-                raise ConfigError(
-                    code="YAM-CFG-015",
-                    origin=f"jobs.{job_id}.matrix",
-                    cause=f"Matrix expansion produced duplicate cell id '{cell_id}'.",
-                )
-            cell_with = copy.deepcopy(job.with_config)
-            for k, v in params.items():
-                _set_dotted(cell_with, k, v)
-            expanded[cell_id] = ExpandedJob(
-                job_id=cell_id,
-                template_id=job_id,
-                step=job.step or "",
-                inputs=copy.deepcopy(job.inputs),
-                with_config=cell_with,
-                needs=tuple(job.needs),
-                runs_on=job.runs_on,
-                retries=job.retries,
-                timeout_minutes=job.timeout_minutes,
-                continue_on_error=job.continue_on_error,
-                private=job.private,
-                redact_samples=job.redact_samples,
-                matrix_values=params,
-            )
-            cell_ids.append(cell_id)
-        groups[job_id] = tuple(cell_ids)
-    return expanded, groups
+
+def _scoped_id(name: str, scope: _Scope, *, origin: str) -> str:
+    """Return the full id of a job, or matrix cell, that ``scope`` refers to by its local name."""
+    local = name.partition("[")[0]
+    if local in scope.cfg.jobs:
+        return f"{scope.prefix}{name}"
+    hint = f"Available jobs: {', '.join(sorted(scope.cfg.jobs))}."
+    if "/" in local:
+        hint += " Jobs inside a composite are private: use what its template declares under `outputs:`."
+    raise _config_error(origin, f"Reference to unknown job '{name}'.", hint)
+
+
+def _check_declared_kind(declared: str, consumer: str, *, origin: str) -> None:
+    if declared != consumer:
+        _check_port_compatible(declared, consumer, origin=origin, is_list=consumer in _LIST_PORT_ITEM_KINDS)
+
+
+def _scope_item(item: Any, kind: str | None, scope: _Scope, *, origin: str) -> list[Any]:
+    """Translate one input value into full job ids, replacing a template input by the values it was given."""
+    if not isinstance(item, dict) or "from" not in item:
+        return [item]
+    if "input" not in item:
+        ref = validate_settings(InputRef, item, origin=origin)
+        return [{"from": _scoped_id(ref.from_job, scope, origin=origin), "output": ref.output}]
+    slot = validate_settings(WorkflowInputRef, item, origin=origin).input
+    declared = scope.cfg.inputs.get(slot)
+    if declared is None:
+        known = ", ".join(sorted(scope.cfg.inputs)) or "none"
+        raise _config_error(
+            origin,
+            f"Workflow input '{slot}' is not declared.",
+            f"Only a template with a top-level `inputs:` can use {{from: workflow, input: ...}}. Declared inputs: {known}.",
+        )
+    if kind is not None:
+        _check_declared_kind(declared.kind, kind, origin=origin)
+    return copy.deepcopy(scope.bindings.get(slot, []))
+
+
+def _scope_inputs(inputs: dict[str, Any], kinds: dict[str, str], scope: _Scope, *, origin: str) -> dict[str, Any]:
+    """Translate the ``inputs:`` of one job. Slots that take a list always get one."""
+    scoped: dict[str, Any] = {}
+    for slot, raw in inputs.items():
+        kind = kinds.get(slot)
+        as_list = isinstance(raw, list) or kind in _LIST_PORT_ITEM_KINDS
+        values: list[Any] = []
+        for idx, item in enumerate(raw if isinstance(raw, list) else [raw]):
+            where = f"{origin}.inputs.{slot}" + (f"[{idx}]" if as_list else "")
+            values.extend(_scope_item(item, kind, scope, origin=where))
+        if as_list:
+            scoped[slot] = values
+        elif values:
+            scoped[slot] = values[0]
+    return scoped
+
+
+def _expand_step_job(job_id: str, job: JobDefinition, settings: dict[str, Any], scope: _Scope, exp: _Expansion) -> None:
+    """Add a ``step:`` job, or one job per cell of its matrix."""
+    scoped = f"{scope.prefix}{job_id}"
+    origin = f"jobs.{scoped}"
+    spec = exp.steps.get(job.step or "")
+    kinds = {port.name: port.kind for port in spec.inputs} if spec else {}
+    settings = dict(settings)
+    # A composite asks for redaction on the steps that can do it; asking a step directly is checked later.
+    if "redact_samples" not in job.model_fields_set and not (spec and spec.supports_redaction):
+        settings.pop("redact_samples", None)
+    base = ExpandedJob(
+        job_id=scoped,
+        template_id=scoped,
+        step=job.step or "",
+        inputs=_scope_inputs(job.inputs, kinds, scope, origin=origin),
+        with_config=copy.deepcopy(job.with_config),
+        needs=tuple(_scoped_id(need, scope, origin=f"{origin}.needs") for need in job.needs),
+        private=job.private or scope.private,
+        **{name: settings.get(name, getattr(job, name)) for name in _INHERITED_FIELDS},
+    )
+    if not job.matrix:
+        exp.jobs[scoped] = base
+        exp.groups[scoped] = (scoped,)
+        return
+
+    keys = sorted(job.matrix)
+    cell_ids: list[str] = []
+    for combo in itertools.product(*(job.matrix[k] for k in keys)):
+        params = dict(zip(keys, combo))
+        cell_id = f"{scoped}[{','.join(f'{k}={params[k]}' for k in keys)}]"
+        if cell_id in exp.jobs:
+            raise _config_error(f"{origin}.matrix", f"Matrix expansion produced duplicate cell id '{cell_id}'.")
+        cell_with = copy.deepcopy(job.with_config)
+        for k, v in params.items():
+            _set_dotted(cell_with, k, v)
+        exp.jobs[cell_id] = replace(
+            base, job_id=cell_id, inputs=copy.deepcopy(base.inputs), with_config=cell_with, matrix_values=params
+        )
+        cell_ids.append(cell_id)
+    exp.groups[scoped] = tuple(cell_ids)
+
+
+def _load_template(reference: str, scope: _Scope, exp: _Expansion, *, origin: str) -> tuple[WorkflowConfig, Path]:
+    """Read a template file. A relative path starts at the folder of the file that uses it."""
+    path = (scope.base_dir / reference).resolve()
+    if path in scope.stack:
+        chain = [*scope.stack[scope.stack.index(path) :], path]
+        raise _config_error(
+            origin,
+            f"Recursive workflow cycle: {' -> '.join(map(str, chain))}.",
+            "A template cannot use itself, directly or through other templates.",
+        )
+    if not path.is_file():
+        raise _config_error(
+            origin,
+            f"Workflow template not found: {path}",
+            f"Relative paths start at the folder of the file that uses the template: {scope.base_dir}",
+            code="YAM-CFG-004",
+        )
+    raw = expand_env_vars(read_config_file(path))
+    return _parse_workflow(raw, exp.steps, default_name="workflow", is_template=True, origin=path.name), path
+
+
+def _bind_template_inputs(
+    cfg: WorkflowConfig, inputs: dict[str, Any], exp: _Expansion, *, origin: str
+) -> dict[str, list[Any]]:
+    """Match the values a caller gives with the inputs a template declares."""
+    bindings: dict[str, list[Any]] = {}
+    for slot, spec in cfg.inputs.items():
+        is_list = spec.kind in _LIST_PORT_ITEM_KINDS
+        if slot not in inputs:
+            if spec.required:
+                raise _config_error(f"{origin}.inputs", f"Template is missing required input '{slot}' ({spec.kind}).")
+            continue
+        where = f"{origin}.inputs.{slot}"
+        value = inputs[slot]
+        if isinstance(value, list) and not is_list:
+            raise _config_error(where, f"Input '{slot}' expects a single '{spec.kind}', not a list.")
+        if is_list and spec.required and not value:
+            raise _config_error(where, f"Required list input '{slot}' cannot be empty.")
+        bindings[slot] = value if is_list else [value]
+        exp.given_inputs.extend((where, spec.kind, item) for item in bindings[slot])
+    return bindings
+
+
+def _expand_composite(job_id: str, job: JobDefinition, settings: dict[str, Any], scope: _Scope, exp: _Expansion) -> None:
+    """Add every job of the template that a ``workflow:`` job uses, under ``<job_id>/``."""
+    scoped = f"{scope.prefix}{job_id}"
+    origin = f"jobs.{scoped}"
+    if job.with_config:
+        raise _config_error(f"{origin}.with", "A `workflow:` job has no settings.", "Pass values to composite workflows via `inputs:`.")
+    if job.matrix:
+        raise _config_error(
+            f"{origin}.matrix",
+            "A `workflow:` job cannot have a matrix.",
+            "Put `matrix:` on a `step:` job inside the template, or use the template once per variant.",
+        )
+    cfg, path = _load_template(job.workflow or "", scope, exp, origin=f"{origin}.workflow")
+    unknown = sorted(set(job.inputs) - set(cfg.inputs))
+    if unknown:
+        raise _config_error(
+            f"{origin}.inputs",
+            f"Template '{job.workflow}' has unknown input slot(s): {', '.join(unknown)}.",
+            f"Valid inputs: {', '.join(sorted(cfg.inputs)) or 'none'}.",
+        )
+    inputs = _scope_inputs(job.inputs, {k: v.kind for k, v in cfg.inputs.items()}, scope, origin=origin)
+    exp.composite_needs[scoped] = tuple(_scoped_id(need, scope, origin=f"{origin}.needs") for need in job.needs)
+    exp.composites[scoped] = ()
+    jobs_before = len(exp.jobs)
+    child = _Scope(
+        cfg=cfg,
+        prefix=f"{scoped}/",
+        base_dir=path.parent,
+        stack=(*scope.stack, path),
+        bindings=_bind_template_inputs(cfg, inputs, exp, origin=origin),
+        inherited=settings,
+        private=job.private or scope.private,
+    )
+    _expand_scope(child, exp)
+    exp.composites[scoped] = tuple(exp.jobs)[jobs_before:]
+    exp.outputs[scoped] = _scoped_outputs(child, exp, origin=origin)
+
+
+def _expand_scope(scope: _Scope, exp: _Expansion) -> None:
+    for job_id, job in scope.cfg.jobs.items():
+        own = {name: getattr(job, name) for name in _INHERITED_FIELDS if name in job.model_fields_set}
+        expand = _expand_composite if job.workflow else _expand_step_job
+        expand(job_id, job, {**scope.inherited, **own}, scope, exp)
+
+
+def _scoped_outputs(scope: _Scope, exp: _Expansion, *, origin: str) -> dict[str, InputRef]:
+    """Return where each declared output of ``scope`` really comes from, checking that it exists."""
+    outputs: dict[str, InputRef] = {}
+    for slot, declared in scope.cfg.outputs.items():
+        where = f"{origin}.outputs.{slot}"
+        ref = InputRef(from_job=_scoped_id(declared.from_job, scope, origin=where), output=declared.output)
+        outputs[slot] = _resolve_composite_ref(ref, exp, origin=where)
+        _producer_ports(outputs[slot], exp, is_list_slot=True, origin=where)
+    return outputs
+
+
+def _resolve_composite_ref(ref: InputRef, exp: _Expansion, *, origin: str) -> InputRef:
+    """Follow a reference to the output of a composite down to the job that produces it."""
+    if ref.from_job not in exp.composites:
+        return ref
+    outputs = exp.outputs[ref.from_job]
+    if ref.output not in outputs:
+        raise _config_error(
+            origin,
+            f"Composite job '{ref.from_job}' has no output '{ref.output}'.",
+            f"Valid outputs: {', '.join(sorted(outputs)) or 'none'}.",
+        )
+    return outputs[ref.output]
+
+
+def _resolve_job_refs(job: ExpandedJob, exp: _Expansion) -> ExpandedJob:
+    """Point every input of ``job`` at real jobs, so that nothing after this needs to know about composites."""
+
+    def resolve(item: Any, origin: str) -> Any:
+        if not isinstance(item, dict) or "from" not in item or "output" not in item:
+            return item
+        ref = _resolve_composite_ref(InputRef.model_validate(item), exp, origin=origin)
+        return {"from": ref.from_job, "output": ref.output}
+
+    inputs: dict[str, Any] = {}
+    for slot, raw in job.inputs.items():
+        origin = f"jobs.{job.job_id}.inputs.{slot}"
+        inputs[slot] = [resolve(item, origin) for item in raw] if isinstance(raw, list) else resolve(raw, origin)
+    return replace(job, inputs=inputs)
+
+
+def _check_given_inputs(exp: _Expansion, *, check_files: bool) -> None:
+    """Check the values given to templates against the declared kinds, used by a child job or not."""
+    for origin, kind, item in exp.given_inputs:
+        is_list = kind in _LIST_PORT_ITEM_KINDS
+        source, parsed, _ = _parse_input_item(item, origin=origin)
+        if source == "file":
+            _check_port_compatible("file", kind, origin=origin, is_list=is_list)
+            _check_file(parsed, check_files, origin=origin)
+        elif source == "ref":
+            ref = _resolve_composite_ref(parsed, exp, origin=origin)
+            for _, port in _producer_ports(ref, exp, is_list_slot=is_list, origin=origin):
+                _check_port_compatible(port.kind, kind, origin=origin, is_list=is_list)
 
 
 def _parse_input_item(item: Any, *, origin: str) -> tuple[str, Any, bool]:
-    """Return ``('file', path_str, private)`` or ``('ref', InputRef, False)``."""
+    """Return ``('file', path_str, private)``, ``('ref', InputRef, False)`` or ``('workflow', slot, False)``.
+
+    The last one only remains when a template is validated alone, without a caller to give its inputs.
+    """
     if isinstance(item, str):
         if not item.strip():
             raise ConfigError(code="YAM-CFG-015", origin=origin, cause="Input file path cannot be empty.")
         return "file", item, False
     if isinstance(item, dict):
+        if "from" in item and "input" in item:
+            return "workflow", validate_settings(WorkflowInputRef, item).input, False
         if "from" in item or "output" in item:
             return "ref", validate_settings(InputRef, item), False
         if "path" in item:
@@ -363,14 +615,31 @@ def _resolve_ref_targets(
     )
 
 
+def _producer_ports(
+    ref: InputRef, exp: _Expansion, *, is_list_slot: bool, origin: str
+) -> list[tuple[str, PortSpec]]:
+    """Return the jobs behind ``ref``, several for a matrix, each with the output port it refers to."""
+    found: list[tuple[str, PortSpec]] = []
+    for prod_id in _resolve_ref_targets(ref, is_list_slot=is_list_slot, jobs=exp.jobs, groups=exp.groups, origin=origin):
+        step = _known_step(exp.jobs[prod_id], exp.steps)
+        out_ports = {p.name: p for p in step.outputs}
+        if ref.output not in out_ports:
+            raise _config_error(
+                origin,
+                f"Job '{prod_id}' (step '{step.name}') has no output '{ref.output}'.",
+                f"Valid outputs: {', '.join(sorted(out_ports))}.",
+            )
+        found.append((prod_id, out_ports[ref.output]))
+    return found
+
+
+def _check_file(path: str, check_files: bool, *, origin: str) -> None:
+    if check_files and not Path(path).exists():
+        raise _config_error(origin, f"Input file not found: {path}", code="YAM-CFG-006")
+
+
 def _validate_job_inputs(
-    job: ExpandedJob,
-    spec: StepDescriptor,
-    *,
-    jobs: dict[str, ExpandedJob],
-    groups: dict[str, tuple[str, ...]],
-    steps: dict[str, StepDescriptor],
-    check_files: bool,
+    job: ExpandedJob, spec: StepDescriptor, exp: _Expansion, *, check_files: bool
 ) -> tuple[set[str], list[dict[str, str]], bool]:
     port_map = {p.name: p for p in spec.inputs}
     unknown = sorted(set(job.inputs) - set(port_map))
@@ -407,23 +676,12 @@ def _validate_job_inputs(
             has_private_file = has_private_file or priv
             if kind == "file":
                 _check_port_compatible("file", port.kind, origin=origin, is_list=is_list_slot)
-                if check_files and not Path(parsed).exists():
-                    raise ConfigError(code="YAM-CFG-006", origin=origin, cause=f"Input file not found: {parsed}")
-                continue
-            targets = _resolve_ref_targets(parsed, is_list_slot=is_list_slot, jobs=jobs, groups=groups, origin=origin)
-            for prod_id in targets:
-                prod_step = steps[jobs[prod_id].step]
-                out_ports = {p.name: p for p in prod_step.outputs}
-                if parsed.output not in out_ports:
-                    raise ConfigError(
-                        code="YAM-CFG-015",
-                        origin=origin,
-                        cause=f"Job '{prod_id}' (step '{prod_step.name}') has no output '{parsed.output}'.",
-                        hint=f"Valid outputs: {', '.join(sorted(out_ports))}.",
-                    )
-                _check_port_compatible(out_ports[parsed.output].kind, port.kind, origin=origin, is_list=is_list_slot)
-                deps.add(prod_id)
-                edges.append({"from": prod_id, "output": parsed.output, "to": job.job_id, "input": slot_name})
+                _check_file(parsed, check_files, origin=origin)
+            elif kind == "ref":
+                for prod_id, out_port in _producer_ports(parsed, exp, is_list_slot=is_list_slot, origin=origin):
+                    _check_port_compatible(out_port.kind, port.kind, origin=origin, is_list=is_list_slot)
+                    deps.add(prod_id)
+                    edges.append({"from": prod_id, "output": parsed.output, "to": job.job_id, "input": slot_name})
 
     for port in spec.inputs:
         if not port.required or port.name in job.inputs:
@@ -482,12 +740,11 @@ def _job_produces_redacted_report(
 
 
 def _validate_save_rules(
-    cfg: WorkflowConfig,
-    jobs: dict[str, ExpandedJob],
-    groups: dict[str, tuple[str, ...]],
-    deps: dict[str, tuple[str, ...]],
-    steps: dict[str, StepDescriptor],
-) -> None:
+    scope: _Scope, exp: _Expansion, deps: dict[str, tuple[str, ...]]
+) -> dict[str, SaveRuleConfig]:
+    """Check ``save:`` and return its rules pointing at the jobs that really produce each output."""
+    cfg = scope.cfg
+    resolved: dict[str, SaveRuleConfig] = {}
     for save_name, rule in cfg.save.items():
         origin = f"save.{save_name}"
         if rule.to.strip().lower() == "colab":
@@ -515,32 +772,115 @@ def _validate_save_rules(
                     else "Declare durable destinations under top-level 'storage_roots:'."
                 ),
             )
-        ref = InputRef.model_validate({"from": rule.from_job, "output": rule.output})
-        targets = _resolve_ref_targets(ref, is_list_slot=False, jobs=jobs, groups=groups, origin=origin)
-        prod_id = targets[0]
-        prod_step = steps[jobs[prod_id].step]
-        out_ports = {p.name: p for p in prod_step.outputs}
-        if rule.output not in out_ports:
-            raise ConfigError(
-                code="YAM-CFG-015",
-                origin=origin,
-                cause=f"Job '{prod_id}' (step '{prod_step.name}') has no output '{rule.output}'.",
-                hint=f"Valid outputs: {', '.join(sorted(out_ports))}.",
-            )
+        ref = InputRef(from_job=_scoped_id(rule.from_job, scope, origin=origin), output=rule.output)
+        ref = _resolve_composite_ref(ref, exp, origin=origin)
+        prod_id = _producer_ports(ref, exp, is_list_slot=False, origin=origin)[0][0]
         if rule.redact_samples:
-            if rule.output != "report":
+            if ref.output != "report":
                 raise ConfigError(
                     code="YAM-CFG-015",
                     origin=origin,
                     cause="save.<name>.redact_samples=true is only valid when saving a 'report' output.",
                 )
-            if not _job_produces_redacted_report(prod_id, jobs, deps, steps):
+            if not _job_produces_redacted_report(prod_id, exp.jobs, deps, exp.steps):
                 raise ConfigError(
                     code="YAM-CFG-015",
                     origin=origin,
                     cause=f"save.{save_name}.redact_samples=true requires job '{prod_id}' (and any merged report producers) to set redact_samples: true.",
                     hint=f"Set redact_samples: true on job '{prod_id}' (supported on preprocessing, classification, llm, rag).",
                 )
+        resolved[save_name] = rule.model_copy(update={"from_job": prod_id, "output": ref.output})
+    return resolved
+
+
+def _known_step(job: ExpandedJob, steps: dict[str, StepDescriptor]) -> StepDescriptor:
+    if job.step not in steps:
+        raise _config_error(
+            f"jobs.{job.job_id}.step",
+            f"Unknown workflow step '{job.step}'.",
+            f"Registered steps: {', '.join(sorted(steps))}.",
+            code="YAM-CFG-001",
+        )
+    return steps[job.step]
+
+
+def _validate_job_settings(job: ExpandedJob, steps: dict[str, StepDescriptor]) -> None:
+    spec = _known_step(job, steps)
+    if job.redact_samples and not spec.supports_redaction and job.step != "merge_reports":
+        supported = ", ".join(sorted(n for n, s in steps.items() if s.supports_redaction))
+        raise _config_error(
+            f"jobs.{job.job_id}.redact_samples",
+            f"Step '{job.step}' does not support redact_samples=true.",
+            f"Steps supporting redact_samples: {supported}.",
+        )
+    _validate_job_with(job, spec)
+
+
+def _needed_jobs(need: str, exp: _Expansion, *, origin: str) -> tuple[str, ...]:
+    if need in exp.jobs:
+        return (need,)
+    found = exp.composites.get(need) or exp.groups.get(need)
+    if found is None:
+        raise _config_error(f"{origin}.needs", f"'{need}' is not a job of this workflow.")
+    return found
+
+
+def _resolve_dependencies(
+    exp: _Expansion, *, check_files: bool
+) -> tuple[dict[str, tuple[str, ...]], tuple[dict[str, str], ...]]:
+    """Return the upstream jobs of each job and the data edges, marking jobs that read private files."""
+    deps: dict[str, set[str]] = {}
+    all_edges: list[dict[str, str]] = []
+    for jid, job in exp.jobs.items():
+        job_deps, edges, is_private = _validate_job_inputs(job, exp.steps[job.step], exp, check_files=check_files)
+        for need in job.needs:
+            job_deps.update(_needed_jobs(need, exp, origin=f"jobs.{jid}"))
+        deps[jid] = job_deps
+        all_edges.extend(edges)
+        exp.jobs[jid] = replace(job, private=is_private)
+
+    # Only the first jobs of a composite wait for its `needs`. Innermost first: what an inner composite
+    # needs from a sibling decides whether its jobs are among the first ones of the outer composite.
+    for cid, inside in reversed(exp.composites.items()):
+        needed = [up for need in exp.composite_needs[cid] for up in _needed_jobs(need, exp, origin=f"jobs.{cid}")]
+        for jid in [jid for jid in inside if deps[jid].isdisjoint(inside)]:
+            deps[jid].update(needed)
+
+    for jid, job_deps in deps.items():
+        if jid in job_deps:
+            raise _config_error(f"jobs.{jid}", f"Dependency cycle detected: job '{jid}' depends on itself.")
+    return {jid: tuple(sorted(job_deps)) for jid, job_deps in deps.items()}, tuple(all_edges)
+
+
+def _parse_workflow(
+    raw: dict[str, Any], steps: dict[str, StepDescriptor], *, default_name: str, is_template: bool = False, origin: str = ""
+) -> WorkflowConfig:
+    """Check the top-level sections of a workflow or template file and build its settings."""
+    cleaned = _strip_extension_keys(raw)
+    where = origin or "workflow"
+    mixed = sorted(_LEGACY_STAGE_KEYS & set(cleaned))
+    if mixed:
+        raise _config_error(
+            where,
+            f"Cannot mix 'jobs:' workflow mode with legacy top-level section(s): {', '.join(mixed)}.",
+            "Use either 'jobs:' workflow syntax or legacy single-pipeline syntax, not both.",
+        )
+    if is_template or cleaned.get("inputs") or cleaned.get("outputs"):
+        root_only = [key for key in _ROOT_ONLY_KEYS if cleaned.get(key)]
+        if root_only:
+            raise _config_error(
+                where,
+                f"A reusable template cannot declare: {', '.join(root_only)}.",
+                "Move these sections to the top-level workflow that uses the template.",
+            )
+    cfg = validate_settings(WorkflowConfig, {"name": default_name, **cleaned}, origin=origin)
+    kinds = {"file"} | {port.kind for spec in steps.values() for port in (*spec.inputs, *spec.outputs)}
+    for slot, declared in cfg.inputs.items():
+        if declared.kind not in kinds:
+            raise _config_error(
+                f"{where}.inputs.{slot}", f"Unknown input kind '{declared.kind}'.", f"Valid kinds: {', '.join(sorted(kinds))}."
+            )
+    return cfg
 
 
 def validate_workflow_dict(
@@ -550,85 +890,44 @@ def validate_workflow_dict(
     check_files: bool = False,
     source_path: Path | None = None,
 ) -> ValidatedWorkflow:
-    """Validate an already-parsed workflow dictionary into an executable ``ValidatedWorkflow``."""
-    cleaned = _strip_extension_keys(raw)
-    mixed = sorted(_LEGACY_STAGE_KEYS & set(cleaned))
-    if mixed:
-        raise ConfigError(
-            code="YAM-CFG-015",
-            origin="workflow",
-            cause=f"Cannot mix 'jobs:' workflow mode with legacy top-level section(s): {', '.join(mixed)}.",
-            hint="Use either flat 'jobs:' workflow syntax or legacy single-pipeline syntax, not both.",
-        )
-    if "name" not in cleaned:
-        cleaned["name"] = default_name
-    cfg = validate_settings(WorkflowConfig, cleaned)
-    steps = workflow_steps()
-    expanded, groups = _expand_matrix_jobs(cfg)
+    """Validate an already-parsed workflow dictionary into an executable ``ValidatedWorkflow``.
 
-    for job in expanded.values():
-        if job.step not in steps:
-            raise ConfigError(
-                code="YAM-CFG-001",
-                origin=f"jobs.{job.job_id}.step",
-                cause=f"Unknown workflow step '{job.step}'.",
-                hint=f"Registered steps: {', '.join(sorted(steps))}.",
-            )
-        spec = steps[job.step]
-        if job.redact_samples and not spec.supports_redaction and job.step != "merge_reports":
-            supported = ", ".join(sorted(n for n, s in steps.items() if s.supports_redaction))
-            raise ConfigError(
-                code="YAM-CFG-015",
-                origin=f"jobs.{job.job_id}.redact_samples",
-                cause=f"Step '{job.step}' does not support redact_samples=true.",
-                hint=f"Steps supporting redact_samples: {supported}.",
-            )
-        _validate_job_with(job, spec)
+    Composite ``workflow:`` jobs are replaced by the jobs of their template, with ids like ``bench/train``.
+    """
+    exp = _Expansion(steps=workflow_steps())
+    cfg = _parse_workflow(raw, exp.steps, default_name=default_name)
+    source = source_path.resolve() if source_path else None
+    scope = _Scope(
+        cfg=cfg,
+        prefix="",
+        base_dir=source.parent if source else Path.cwd(),
+        stack=(source,) if source else (),
+        # A template validated alone has no caller: its inputs stay as they are and only their kinds are checked.
+        bindings={slot: [{"from": "workflow", "input": slot}] for slot in cfg.inputs},
+    )
+    _expand_scope(scope, exp)
+    for job in exp.jobs.values():
+        _validate_job_settings(job, exp.steps)
+    _scoped_outputs(scope, exp, origin="workflow")
+    _check_given_inputs(exp, check_files=check_files)
+    exp.jobs = {jid: _resolve_job_refs(job, exp) for jid, job in exp.jobs.items()}
 
-    deps: dict[str, tuple[str, ...]] = {}
-    all_edges: list[dict[str, str]] = []
-    updated_jobs: dict[str, ExpandedJob] = {}
-    for jid, job in expanded.items():
-        job_deps: set[str] = set()
-        for need in job.needs:
-            if need in expanded:
-                job_deps.add(need)
-            elif need in groups:
-                job_deps.update(groups[need])
-            else:
-                raise ConfigError(
-                    code="YAM-CFG-015",
-                    origin=f"jobs.{jid}.needs",
-                    cause=f"Job '{jid}' depends on unknown job '{need}'.",
-                    hint=f"Available jobs: {', '.join(sorted(groups))}.",
-                )
-        input_deps, edges, is_private = _validate_job_inputs(
-            job, steps[job.step], jobs=expanded, groups=groups, steps=steps, check_files=check_files
-        )
-        job_deps.update(input_deps)
-        if jid in job_deps:
-            raise ConfigError(
-                code="YAM-CFG-015",
-                origin=f"jobs.{jid}",
-                cause=f"Dependency cycle detected: job '{jid}' depends on itself.",
-            )
-        deps[jid] = tuple(sorted(job_deps))
-        all_edges.extend(edges)
-        updated_jobs[jid] = ExpandedJob(
-            **{**job.__dict__, "private": is_private},
-        )
-
-    order = _topological_sort(updated_jobs, deps)
-    _validate_save_rules(cfg, updated_jobs, groups, deps, steps)
+    deps, edges = _resolve_dependencies(exp, check_files=check_files)
+    order = _topological_sort(exp.jobs, deps)
     return ValidatedWorkflow(
         name=cfg.name,
         config=cfg,
-        jobs=updated_jobs,
-        matrix_groups=groups,
+        jobs=exp.jobs,
+        matrix_groups=exp.groups,
         dependencies=deps,
         execution_order=order,
-        edges=tuple(all_edges),
+        edges=edges,
         source_path=source_path,
+        save_rules=_validate_save_rules(scope, exp, deps),
+        composite_groups=exp.composites,
+        composite_outputs={
+            cid: {slot: ref.model_dump(by_alias=True) for slot, ref in exp.outputs[cid].items()} for cid in exp.composites
+        },
     )
 
 

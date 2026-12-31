@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from yamelias.core.errors import ConfigError
 from yamelias.core.manifest import sha256_file
 
 OPERATIONAL_FIELDS: frozenset[str] = frozenset(
@@ -56,6 +57,23 @@ def safe_job_dirname(job_id: str) -> str:
     short = hashlib.sha256(job_id.encode("utf-8")).hexdigest()[:8]
     prefix = cleaned.replace("..", "_")[:80] or "job"
     return f"{prefix}_{short}"
+
+
+def safe_job_relpath(job_id: str) -> Path:
+    """Map a scoped job ID onto nested safe folders: ``bench/train`` becomes ``bench/train`` under ``jobs/``.
+
+    Only slashes before the first ``[`` are scopes: matrix values such as model names may contain slashes too.
+    """
+    scoped, bracket, cell = job_id.partition("[")
+    segments = scoped.split("/")
+    if any(segment.strip() in {"", ".", ".."} for segment in segments):
+        raise ConfigError(
+            code="YAM-CFG-015",
+            origin=f"jobs.{job_id}",
+            cause=f"Unsafe job id {job_id!r}: it has an empty, '.' or '..' segment.",
+        )
+    segments[-1] += bracket + cell
+    return Path(*(safe_job_dirname(segment) for segment in segments))
 
 
 def write_latest_pointer(wf_root: Path, *, run_id: str, run_dir: Path) -> Path:

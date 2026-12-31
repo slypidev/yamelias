@@ -90,6 +90,9 @@ def validate_cmd(config_path: str, check_files: bool, as_json: bool) -> None:
                         "jobs": list(wf.jobs),  # type: ignore[attr-defined]
                         "execution_order": list(wf.execution_order),  # type: ignore[attr-defined]
                         "edges": list(wf.edges),  # type: ignore[attr-defined]
+                        "composite_groups": wf.composite_groups,  # type: ignore[attr-defined]
+                        "composite_outputs": wf.composite_outputs,  # type: ignore[attr-defined]
+                        "inputs": {k: v.model_dump() for k, v in wf.config.inputs.items()},  # type: ignore[attr-defined]
                         "save_targets": sorted(wf.config.save),  # type: ignore[attr-defined]
                     }
                 )

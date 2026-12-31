@@ -150,6 +150,30 @@ save:
             )
             self.assertEqual(set(validated.dependencies["summary"]), set(train_cells))
 
+    def test_a_single_value_in_a_list_slot_becomes_a_list(self) -> None:
+        # The worker reads a list: it used to take the letters of a lone path as files.
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs = {
+                "clean": {"step": "preprocessing", "inputs": {"files": "a.csv"}},
+                "all": {"step": "merge_reports", "inputs": {"reports": {"from": "clean", "output": "report"}}},
+            }
+            wf = load_and_validate_workflow(self._write_yaml(Path(tmp), "wf.yml", {"jobs": jobs}))
+        self.assertEqual(wf.jobs["clean"].inputs["files"], ["a.csv"])
+        self.assertEqual(wf.jobs["all"].inputs["reports"], [{"from": "clean", "output": "report"}])
+
+    def test_saving_from_a_matrix_with_one_cell_points_at_the_cell(self) -> None:
+        # It used to pass validation and then fail at the end of the run: no job has the name of the matrix.
+        with tempfile.TemporaryDirectory() as tmp:
+            content = {
+                "storage_roots": {"disk": {"path": str(Path(tmp) / "saved")}},
+                "jobs": {
+                    "train": {"step": "classification", "inputs": {"data": "a.csv"}, "matrix": {"test_size": [0.2]}}
+                },
+                "save": {"model": {"from": "train", "output": "best_model", "to": "disk"}},
+            }
+            wf = load_and_validate_workflow(self._write_yaml(Path(tmp), "wf.yml", content))
+        self.assertEqual(wf.save_rules["model"].from_job, "train[test_size=0.2]")
+
     def test_rejects_mixed_legacy_cycles_bad_refs_type_mismatches_and_colab_save(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
