@@ -435,6 +435,15 @@ class ObservabilityTests(MonitorCase):
         self.assertEqual(graph["save_targets"], {"corpus": {"from_job": "clean", "output": "corpus", "to": "disk"}})
         overview = self.get("/api/overview")
         self.assertEqual((overview["configured_workflow"]["name"], overview["workflows"]), ("demo", []))
+        stamp_before = overview["configured_workflow"]["stamp"]
+        self.assertIsNotNone(stamp_before)
+
+        updated = yaml.safe_load(path.read_text(encoding="utf-8"))
+        updated["jobs"]["extra"] = {"step": "wordclouds", "inputs": {"data": {"from": "clean", "output": "corpus"}}}
+        path.write_text(yaml.safe_dump(updated, sort_keys=False), encoding="utf-8")
+        stamp_after = self.get("/api/overview")["configured_workflow"]["stamp"]
+        self.assertNotEqual(stamp_before, stamp_after)
+        self.assertIn("extra", [n["job_id"] for n in self.get("/api/workflow")["workflow"]["nodes"]])
 
         path.write_text("jobs: {}\n", encoding="utf-8")
         self.assertTrue(self.get("/api/workflow", status=422)["error"]["code"].startswith("YAM-CFG"))

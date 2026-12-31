@@ -272,7 +272,15 @@ class MonitorState:
             names = sorted(d.name for d in self.experiments_dir.iterdir() if d.is_dir() and _SAFE_NAME.fullmatch(d.name))
         with self._lock:
             active = [{"workflow": run.workflow, "run_id": run.run_id} for run in self._active.values()]
-        configured = {"name": self.workflow_name, "path": str(self.workflow_path)} if self.workflow_path else None
+        configured = None
+        if self.workflow_path:
+            stamp = None
+            try:
+                st = self.workflow_path.stat()
+                stamp = f"{st.st_mtime_ns}:{st.st_size}"
+            except OSError:
+                stamp = None
+            configured = {"name": self.workflow_name, "path": str(self.workflow_path), "stamp": stamp}
         return {
             "experiments_dir": str(self.experiments_dir),
             "configured_workflow": configured,

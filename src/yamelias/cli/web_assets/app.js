@@ -12,6 +12,7 @@ const GAP = { rank: 60, lane: 18, frame: 14, title: 28 };
 const state = {
   overview: null, selected: null, run: null, graph: null, job: null, tab: "job",
   log: "stdout", collapsed: new Set(), view: { x: 0, y: 0, k: 1 }, stream: null, moved: false, busy: false,
+  yamlStamp: null, knownRuns: new Set(),
 };
 
 // Small helpers
@@ -183,9 +184,10 @@ async function loadGraph() {
   try {
     const { workflow } = await api(`/api/workflow${query}`);
     if (!isSelected(selected)) return;
-    const jobs = (graph) => graph?.nodes.map((node) => node.job_id).join();
-    const changed = jobs(state.graph) !== jobs(workflow);
+    const sig = (graph) => JSON.stringify([graph?.nodes, graph?.edges, graph?.needs, graph?.composite_groups]);
+    const changed = sig(state.graph) !== sig(workflow);
     state.graph = workflow;
+    $("message").hidden = true;
     render();
     if (changed) fit();
   } catch (error) {
@@ -249,9 +251,27 @@ async function pollOverview() {
   try {
     state.overview = await api("/api/overview");
     if (!state.stream) connection("Connected");
-    const run = listed();
+    const runs = allRuns();
+    const freshActive = runs.find(
+      (item) => (item.active || !FINAL.has(item.status)) && !state.knownRuns.has(`${item.workflow}/${item.run_id}`),
+    );
+    for (const item of runs) state.knownRuns.add(`${item.workflow}/${item.run_id}`);
+    const current = listed();
+    const watchingActive = Boolean(current && (current.active || !FINAL.has(current.status)));
+    if (freshActive && !watchingActive) {
+      await choose(freshActive);
+      renderPicker();
+      return;
+    }
     // Somebody may have resumed this run from a terminal.
-    if (run && !state.stream && (run.active || !FINAL.has(run.status))) openStream();
+    if (current && !state.stream && (current.active || !FINAL.has(current.status))) openStream();
+    const stamp = state.overview.configured_workflow?.stamp || null;
+    if (!state.selected && stamp && stamp !== state.yamlStamp) {
+      state.yamlStamp = stamp;
+      await loadGraph();
+    } else {
+      state.yamlStamp = stamp;
+    }
     renderPicker();
     renderHead();
   } catch (error) {
@@ -915,6 +935,8 @@ async function start() {
     return;
   }
   connection("Connected");
+  state.yamlStamp = state.overview.configured_workflow?.stamp || null;
+  state.knownRuns = new Set(allRuns().map((item) => `${item.workflow}/${item.run_id}`));
   $("workspace").hidden = false;
   await choose(firstChoice());
   renderPicker();
@@ -926,6 +948,6 @@ if (new URLSearchParams(location.search).has("token")) {
   $("signin-error").textContent = "That link has an old or wrong token.";
 }
 listenToCanvas();
-setInterval(pollOverview, 5000);
-setInterval(() => { if (state.run && (state.run.active || state.run.status === "running")) loadLogs(); }, 2000);
+setInterval(pollOverview, 1500);
+setInterval(() => { if (state.run && (state.run.active || state.run.status === "running")) loadLogs(); }, 1500);
 start();
