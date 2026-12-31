@@ -14,12 +14,14 @@
 ## Architecture
 
 <p align="center">
-  <img src="docs/assets/architecture.svg" alt="yamelias architecture: pipeline.yml configures preprocessing into one shared corpus, five optional stages that read it, and a run folder reused by later commands" width="100%" />
+  <img src="docs/assets/architecture.svg" alt="yamelias architecture: a single command, a pipeline or a workflow runs the same steps, which prepare a clean corpus, experiment on it and save results that later commands reuse, on this computer, other machines or Colab" width="100%" />
 </p>
 
-1. **Prepare:** datasets are cleaned, labelled and deduplicated once into a shared corpus.
-2. **Experiment:** each stage enabled in `pipeline.yml` reads that corpus. `yamelias run pipeline.yml --only <stage>` runs any of them on its own. Each of those steps also has [its own command](#using-one-step-on-its-own), which needs no pipeline.
+1. **Prepare:** datasets are cleaned, labelled and deduplicated once into a clean corpus.
+2. **Experiment:** each step reads that corpus. Start it with [its own command](#using-one-step-on-its-own), as a stage of `pipeline.yml`, or as a job of a `jobs:` workflow, which can also use [your own steps](#extending-with-plugins).
 3. **Reuse:** every run gets its own folder with its reports, models and a `manifest.json`, ready for later commands.
+
+Everything runs on this computer by default. Workflow jobs can also go to [other machines or Colab](#running-jobs-on-several-machines).
 
 ---
 
