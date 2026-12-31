@@ -562,6 +562,79 @@ class CommentTests(EditorCase):
             with self.subTest(origins=origins), self.assertRaisesRegex(ConfigError, "used only once"):
                 editor.apply_graph_to_yaml(text, {"nodes": nodes})
 
+    def test_a_saved_result_can_be_renamed(self) -> None:
+        jobs = "jobs:\n  a:\n    step: rag\n  b:\n    step: llm\n"
+        block = "  {}:   # why\n    from: a   # source\n    output: report\n    to: disk   # lasting\n"
+        line = "  {}: {{from: b, output: report, to: disk}}   # for the team\n"
+        lines = "  {}: {{   # open\n    from: b,   # source\n    output: report, to: disk   # lasting\n  }}\n"
+        a, b = ({"from": job, "output": "report", "to": "disk"} for job in "ab")
+        nodes = [{"id": "a"}, {"id": "b"}]
+
+        def text(first: str, second: str, form: str) -> str:
+            return f"{jobs}save:\n  # For the meeting\n{block.format(first)}\n  # Second\n{form.format(second)}# the end\n"
+
+        for form in (block.replace("a ", "b "), line, lines):
+            for save, renames, names in (
+                ({"best": a, "other": b}, {"best": "final"}, ("best", "other")),
+                ({"other": b, "best": a}, {"best": "final"}, ("best", "other")),
+                ({"final": a, "best": b}, {"best": "other"}, ("final", "best")),
+                ({"other": a, "final": b}, {"other": "final", "final": "other"}, ("other", "final")),
+                ({"final": a, "other": b}, {"final": "final"}, ("final", "other")),
+            ):
+                for newline in ("\n", "\r\n"):
+                    with self.subTest(form=form, renames=renames, newline=newline):
+                        source, expected = (text(*pair, form).replace("\n", newline) for pair in (("final", "other"), names))
+                        graph = {"nodes": nodes, "save": save, "save_renames": renames}
+                        self.assertEqual(editor.apply_graph_to_yaml(source, graph), expected)
+        # With another value of the rule, its job renamed, and a new rule that takes the free name.
+        graph = {
+            "nodes": [{"id": "x", "original_id": "a"}, {"id": "b"}],
+            "save": {"best": {**a, "from": "x", "to": "usb"}, "other": b, "final": b},
+            "save_renames": {"best": "final"},
+        }
+        expected = text("best", "other", line).replace("  a:", "  x:").replace("from: a ", "from: x ").replace("to: disk ", "to: usb ")
+        expected = expected.replace("# for the team\n", "# for the team\n\n  final: {from: b, output: report, to: disk}\n")
+        self.assertEqual(editor.apply_graph_to_yaml(text("final", "other", line), graph), expected)
+        for save, renames in (({"x": a}, {"x": "ghost"}), ({"x": a, "y": a}, {"x": "final", "y": "final"}), ({"x": a}, {"y": "final"}), ({"x": a}, {"x": 1}), ({"x": a}, [])):
+            with self.subTest(renames=renames), self.assertRaisesRegex(ConfigError, "save_renames|must be an object"):
+                editor.apply_graph_to_yaml(text("final", "other", line), {"nodes": nodes, "save": save, "save_renames": renames or [1]})
+
+    def test_a_file_that_is_no_longer_private_keeps_the_comment_of_its_path(self) -> None:
+        def edit(inputs: str, value: Any) -> str:
+            head = "jobs:\n  a:\n    step: rag\n    inputs:\n"
+            text = editor.apply_graph_to_yaml(head + inputs, {"nodes": [{"id": "a", "inputs": value}]})
+            self.assertEqual(yaml.safe_load(text)["jobs"]["a"]["inputs"], value)
+            return text.removeprefix(head)
+
+        path, private = "path: b.csv   # old export\n", "private: true   # personal\n"
+        for source, expected in (
+            (f"      data:\n        {path}        {private}", "      data: b.csv   # old export\n"),
+            (f"      data:\n        {private}        {path}", "      data: b.csv   # old export\n"),
+            (f"      data:   # corpus\n        {path}        {private}", "      data: b.csv   # corpus   # old export\n"),
+            ("      data: {path: b.csv, private: true}   # old export\n", "      data: b.csv   # old export\n"),
+            ("      data: {\n        path: b.csv,   # old export\n        private: true\n      }\n", "      data: b.csv   # old export\n"),
+            ("      data: {\n        path: b.csv,   # old export\n        private: true\n      }  # end\n", "      data: b.csv   # old export  # end\n"),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(edit(source + "      z: 1   # z\n", {"data": "b.csv", "z": 1}), expected + "      z: 1   # z\n")
+                self.assertEqual(edit(source, {"data": "c.csv"}), expected.replace("b.csv", "c.csv"))
+
+        first, last = "        - a.csv   # first\n", "        - c.csv   # last\n"
+        source = f"      files:\n{first}        - {path}          {private}{last}"
+        plain = "        - b.csv   # old export\n"
+        for files, expected in (
+            (["a.csv", "b.csv", "c.csv"], first + plain + last),
+            (["a.csv", "b.csv", "new.csv", "c.csv"], first + plain + "        - new.csv\n" + last),
+            (["b.csv", "c.csv"], plain + last),
+            (["b.csv", "a.csv", "c.csv"], plain + first + last),
+        ):
+            with self.subTest(files=files):
+                self.assertEqual(edit(source, {"files": files}), "      files:\n" + expected)
+        # The only file, with another one added at once. And back to private.
+        self.assertEqual(edit(f"      files:\n        - {path}          {private}", {"files": ["b.csv", "new.csv"]}), f"      files:\n{plain}        - new.csv\n")
+        value = {"files": [{"path": "b.csv", "private": True}, "new.csv"]}
+        self.assertEqual(edit("      files:\n" + plain, value), f"      files:\n        - {path}          private: true\n        - new.csv\n")
+
     def test_unclear_changes_are_refused(self) -> None:
         source = "      l:\n        - {k: 1, m: 2}  # one\n        - b\n"
         with self.assertRaisesRegex(ConfigError, "without risking the rest"):

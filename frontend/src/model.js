@@ -14,6 +14,9 @@ const NODE = { width: 248, gapX: 88, gapY: 36, header: 62, row: 26, child: 26 };
 export const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 export const asList = (value) => (value === null || value === undefined ? [] : Array.isArray(value) ? value : [value]);
 
+/** Read a key that comes from a file: a job may be called `constructor`, which every object seems to have. */
+export const own = (object, key) => (object && Object.hasOwn(object, key) ? object[key] : undefined);
+
 export function same(a, b) {
   if (a === b) return true;
   if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((item, i) => same(item, b[i]));
@@ -48,7 +51,8 @@ const renameInJob = (job, names) => ({
   ...job, inputs: renameWires(job.inputs, names), needs: job.needs.map((need) => renameRef(need, names)),
 });
 
-// The model: {jobs, save}. `uid` names a box while the page is open, so a rename does not lose its place.
+// The model: {jobs, save, save_origins}. `uid` names a box while the page is open, so a rename does not lose its place.
+// `save_origins` has the name in the file of each saved result, so that a renamed one keeps its place and its comments.
 
 export function readModel(graph) {
   return {
@@ -57,6 +61,7 @@ export function readModel(graph) {
       uid: node.id, id: node.id, original_id: node.id, ports: node.ports,
     })),
     save: graph.save || {},
+    save_origins: Object.fromEntries(Object.keys(graph.save || {}).map((name) => [name, name])),
   };
 }
 
@@ -93,9 +98,20 @@ export function renameJob(model, uid, id) {
   const old = model.jobs.find((job) => job.uid === uid).id;
   const names = new Map([[old, id]]);
   return {
+    ...model,
     jobs: model.jobs.map((job) => renameInJob(job.uid === uid ? { ...job, id } : job, names)),
     save: renameWires(model.save, names),
   };
+}
+
+/** Change the saved results. A new one never takes the origin of a removed one with its name. */
+export function changeSave(model, save) {
+  return { ...model, save, save_origins: Object.fromEntries(Object.entries(model.save_origins).filter(([name]) => Object.hasOwn(save, name))) };
+}
+
+export function renameSave(model, old, name) {
+  const rename = (object) => Object.fromEntries(Object.entries(object).map(([key, value]) => [key === old ? name : key, value]));
+  return { ...model, save: rename(model.save), save_origins: rename(model.save_origins) };
 }
 
 /** Remove a wire, or every wire that `drop` accepts, from the inputs of a job. */
@@ -115,12 +131,10 @@ function withoutWires(inputs, drop) {
 export function deleteJob(model, uid) {
   const { id } = model.jobs.find((job) => job.uid === uid);
   const uses = (ref) => jobOfRef(ref) === id;
-  return {
-    jobs: model.jobs.filter((job) => job.uid !== uid).map((job) => ({
-      ...job, inputs: withoutWires(job.inputs, (_, wire) => uses(wire.from)), needs: job.needs.filter((need) => !uses(need)),
-    })),
-    save: Object.fromEntries(Object.entries(model.save).filter(([, rule]) => !(isWire(rule) && uses(rule.from)))),
-  };
+  const jobs = model.jobs.filter((job) => job.uid !== uid).map((job) => ({
+    ...job, inputs: withoutWires(job.inputs, (_, wire) => uses(wire.from)), needs: job.needs.filter((need) => !uses(need)),
+  }));
+  return changeSave({ ...model, jobs }, Object.fromEntries(Object.entries(model.save).filter(([, rule]) => !(isWire(rule) && uses(rule.from)))));
 }
 
 // Wires
@@ -189,7 +203,7 @@ export function whyNot(model, link, portsOf, listKinds) {
     const [output, slot] = [sourceHandle.slice(4), targetHandle.slice(3)];
     const [from, to] = [portsOf(source).outputs.find((port) => port.name === output), portsOf(target).inputs.find((port) => port.name === slot)];
     if (!isCompatible(from?.kind, to?.kind, listKinds)) return `${source.id}.${output} is "${from.kind}", but ${target.id}.${slot} needs "${to.kind}".`;
-    const given = asList(target.inputs[slot]);
+    const given = asList(own(target.inputs, slot));
     if (given.some((item) => isWire(item) && item.from === source.id && item.output === output)) return "They are already connected.";
     if (given.length && !listKinds[to?.kind]) return `${target.id}.${slot} takes a single value. Remove the current one first.`;
   }
@@ -202,7 +216,7 @@ export function connect(model, link, portsOf, listKinds) {
   const slot = link.targetHandle.slice(3);
   const wire = { from: source.id, output: link.sourceHandle.slice(4) };
   const kind = portsOf(target).inputs.find((port) => port.name === slot)?.kind;
-  const value = listKinds[kind] ? [...asList(target.inputs[slot]), wire] : wire;
+  const value = listKinds[kind] ? [...asList(own(target.inputs, slot)), wire] : wire;
   return changeJob(model, target.uid, { inputs: { ...target.inputs, [slot]: value } });
 }
 
@@ -210,7 +224,7 @@ export function connect(model, link, portsOf, listKinds) {
 
 /**
  * Return the graph to save, with only the fields that changed: the server keeps everything else as it is in the file.
- * `original_id` is always there, so that a renamed job keeps its place and its comments.
+ * `original_id` is always there, so that a renamed job keeps its place and its comments. `save_renames` does the same for saved results.
  */
 export function graphToSend(model, baseline) {
   const names = new Map(model.jobs.filter((job) => job.original_id !== null).map((job) => [job.original_id, job.id]));
@@ -222,7 +236,11 @@ export function graphToSend(model, baseline) {
       return { id: job.id, original_id: job.original_id, ...Object.fromEntries(changed.map((field) => [field, job[field]])) };
     }),
   };
-  if (!same(renameWires(baseline.save, names), model.save)) graph.save = model.save;
+  if (!same(renameWires(baseline.save, names), model.save)) {
+    graph.save = model.save;
+    const renames = Object.entries(model.save_origins).filter(([name, origin]) => name !== origin);
+    if (renames.length) graph.save_renames = Object.fromEntries(renames);
+  }
   if (hasUnsafeNumber(graph)) {
     throw new Error("A changed setting has a whole number that is too large for the browser. Change it in the YAML view.");
   }
@@ -258,9 +276,9 @@ export function placeJobs(model, known, sizeOf) {
     ranks.set(uid, rank);
     return rank;
   };
-  const places = Object.fromEntries(model.jobs.filter((job) => known[job.uid]).map((job) => [job.uid, known[job.uid]]));
-  const boxes = model.jobs.filter((job) => places[job.uid]).map((job) => ({ ...places[job.uid], height: sizeOf(job) }));
-  for (const job of model.jobs.filter((item) => !places[item.uid])) {
+  const places = Object.fromEntries(model.jobs.filter((job) => own(known, job.uid)).map((job) => [job.uid, known[job.uid]]));
+  const boxes = model.jobs.filter((job) => own(places, job.uid)).map((job) => ({ ...places[job.uid], height: sizeOf(job) }));
+  for (const job of model.jobs.filter((item) => !own(places, item.uid))) {
     const [x, height] = [rankOf(job.uid, new Set()) * (NODE.width + NODE.gapX), sizeOf(job)];
     let y = 0;
     const blocker = () => boxes.find((box) => Math.abs(box.x - x) < NODE.width + 16 && y < box.y + box.height + NODE.gapY && box.y < y + height + NODE.gapY);

@@ -3,7 +3,7 @@
 import { useEffect, useId, useState } from "react";
 
 import { Field, Fields, JsonInput, Switch, TagInput } from "./fields.jsx";
-import { asList, badJobId, isObject, isWire, jobOfRef, whyNot } from "./model.js";
+import { asList, badJobId, isObject, isWire, jobOfRef, own, whyNot } from "./model.js";
 import { presetValues } from "./schema.js";
 
 const EXECUTION = {
@@ -66,7 +66,7 @@ function InputItem({ item, onChange, onRemove, label }) {
   if (path === null) {
     return (
       <div className="ye-item">
-        {isObject(item) && item.from === "workflow" ? <span>Input <span className="mono">{item.input}</span> of this template</span> : <JsonInput value={item} onChange={onChange} aria-label={label} />}
+        {isObject(item) && item.from === "workflow" && typeof item.input === "string" ? <span>Input <span className="mono">{item.input}</span> of this template</span> : <JsonInput value={item} onChange={onChange} aria-label={label} />}
         <button type="button" onClick={onRemove}>Remove</button>
       </div>
     );
@@ -89,8 +89,8 @@ function Inputs({ job, model, portsOf, listKinds, onChange }) {
     inputs: items.length ? { ...job.inputs, [slot]: isList ? items : items[0] } : without(job.inputs, slot),
   });
   return [...ports, ...extra].map((port) => {
-    const items = asList(job.inputs[port.name]);
-    const isList = Array.isArray(job.inputs[port.name]) || Boolean(listKinds[port.kind]);
+    const items = asList(own(job.inputs, port.name));
+    const isList = Array.isArray(own(job.inputs, port.name)) || Boolean(listKinds[port.kind]);
     const sources = model.jobs.flatMap((from) => portsOf(from).outputs.map((output) => ({ from: from.id, output: output.name, uid: from.uid })))
       .filter((source) => !whyNot(model, { source: source.uid, sourceHandle: `out:${source.output}`, target: job.uid, targetHandle: `in:${port.name}` }, portsOf, listKinds));
     return (
@@ -266,7 +266,7 @@ export function WirePanel({ wire, model, isReadOnly, onDelete, onBack }) {
   );
 }
 
-function SaveRules({ model, portsOf, roots, onChange }) {
+function SaveRules({ model, portsOf, roots, onChange, onRename }) {
   const listId = useId();
   const rules = Object.entries(model.save);
   const outputs = model.jobs.flatMap((job) => portsOf(job).outputs.map((port) => ({ from: job.id, output: port.name })));
@@ -288,7 +288,7 @@ function SaveRules({ model, portsOf, roots, onChange }) {
           <div className="ye-inner ye-rule" key={i} data-save={name}>
             <NameInput value={name} aria-label="Name of the saved result"
               check={(next) => (Object.hasOwn(model.save, next) ? "That name is taken." : /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(next) ? null : "Use letters, digits, dots, hyphens or underscores.")}
-              onCommit={(next) => onChange(Object.fromEntries(rules.map(([key, item]) => [key === name ? next : key, item])))} />
+              onCommit={(next) => onRename(name, next)} />
             <select value={value} aria-label={`Output saved as ${name}`} onChange={(event) => { const [from, output] = JSON.parse(event.target.value); setRule(name, { ...rule, from, output }); }}>
               {!known && <option value={value}>{jobOfRef(rule.from || "")}: {rule.output}</option>}
               {outputs.map(({ from, output }) => <option key={`${from}.${output}`} value={JSON.stringify([from, output])}>{from}: {output}</option>)}
@@ -305,7 +305,7 @@ function SaveRules({ model, portsOf, roots, onChange }) {
   );
 }
 
-export function WorkflowPanel({ graph, model, portsOf, isReadOnly, onSave, onPick }) {
+export function WorkflowPanel({ graph, model, portsOf, isReadOnly, onSave, onRenameSave, onPick }) {
   const { enabled = [], disabled = [], required = [], invalid } = graph.plugins;
   const list = (names) => (names.length ? names.join(", ") : "None");
   return (
@@ -317,7 +317,7 @@ export function WorkflowPanel({ graph, model, portsOf, isReadOnly, onSave, onPic
             <li key={job.uid}><button type="button" className="link mono" onClick={() => onPick(job.uid)}>{job.id}</button> <span className="ye-muted">{job.step || job.workflow}</span></li>
           ))}</ul>
         </section>
-        <SaveRules model={model} portsOf={portsOf} roots={Object.keys(graph.storage_roots)} onChange={onSave} />
+        <SaveRules model={model} portsOf={portsOf} roots={Object.keys(graph.storage_roots)} onChange={onSave} onRename={onRenameSave} />
       </fieldset>
       <section data-section="plugins"><h3>Plugins</h3>
         <p className="ye-hint">Plugin allowlist is edited in YAML on disk only, because plugins run code on this computer.</p>

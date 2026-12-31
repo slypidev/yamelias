@@ -81,7 +81,7 @@ _JOB_FIELDS: dict[str, str] = {
 # What the graph shows of a job, but that comes from somewhere else.
 _NODE_INFO = frozenset({"id", "original_id", "kind", "ports", "composite_summary"})
 _GRAPH_KEYS = frozenset(
-    {"name", "workflow_path", "storage_roots", "save", "runtime", "plugins", "template", "nodes", "edges"}
+    {"name", "workflow_path", "storage_roots", "save", "save_renames", "runtime", "plugins", "template", "nodes", "edges"}
 )
 # The server only follows the runs of one folder, so the editor does not move it.
 _FIXED_RUNTIME = "experiments_dir"
@@ -288,6 +288,13 @@ def _alike(old: Any, new: Any) -> int:
     return 0
 
 
+def _is_same_file(old: Any, new: Any) -> bool:
+    """Return True for the two ways to write a file: `a.csv` and `{path: a.csv, private: true}`."""
+    if isinstance(old, dict) and isinstance(new, str):
+        return bool(old.get("path") == new)
+    return isinstance(old, str) and isinstance(new, dict) and bool(new.get("path") == old)
+
+
 def _align(old: list[Any], new: list[Any], *, loose: bool = False) -> list[int | None]:
     """Return which old item each new one is: the same value, or one that was changed in its place.
 
@@ -309,6 +316,10 @@ def _align(old: list[Any], new: list[Any], *, loose: bool = False) -> list[int |
         if free.get(texts[1][j]):
             found[j] = free[texts[1][j]].pop()  # it was moved
     left = {i for items in free.values() for i in items}
+    for j in range(len(new)):
+        if found[j] is None and (same_file := [i for i in left if _is_same_file(olds[i], news[j])]):
+            found[j] = min(same_file)
+            left.discard(min(same_file))
 
     def pair_in_place(*, alike: bool) -> None:
         for before, after in blocks:
@@ -744,6 +755,25 @@ def _renames(raw: dict[str, Any], graph: dict[str, Any]) -> dict[str, str]:
     return renames
 
 
+def _save_renames(raw: dict[str, Any], graph: dict[str, Any]) -> dict[str, str]:
+    """Return the saved results with a new name, from the ``save_renames`` of the graph: ``{new name: name in the file}``."""
+    given = _section(graph, "save_renames")
+    names, rules = list(given.values()), raw.get("save") or {}
+    if not all(isinstance(name, str) and name in rules for name in names) or len(set(names)) != len(names):
+        raise _bad_graph("graph.save_renames", "Each value must be the name of a saved result of the file, used only once.")
+    if not given.keys() <= _section(graph, "save").keys():
+        raise _bad_graph("graph.save_renames", "Each key must be the new name of a saved result in `save`.")
+    return {old: new for new, old in given.items() if old != new}
+
+
+def _rename_rules(raw: dict[str, Any], renames: dict[str, str]) -> dict[str, Any]:
+    """Return the values of the file as if the saved results already had their new names."""
+    if not renames:
+        return raw
+    taken = set(renames.values())
+    return {**raw, "save": {renames.get(key, key): rule for key, rule in raw["save"].items() if key in renames or key not in taken}}
+
+
 def _renamed_document(raw: dict[str, Any], renames: dict[str, str]) -> dict[str, Any]:
     """Return the values of the file as if the jobs already had their new names."""
     if not renames:
@@ -926,6 +956,8 @@ _Edit = tuple[int, int, str]
 _COMMENT = re.compile(r"#[^\r\n]*")
 # What may follow an entry of a `{...}` or `[...]` that has a line for itself.
 _FLOW_TAIL = re.compile(r"[ \t]*(,?)[ \t]*(?:#[^\r\n]*)?(?=\r?\n)")
+# The comment on the line of a value, when nothing else is on it.
+_AFTER_VALUE = re.compile(r"[ \t]*,?[ \t]*(#[^\r\n]*)")
 _BEFORE_DASH = re.compile(r"(?:\s|#[^\n]*|[&!]\S*)*+")
 
 
@@ -983,11 +1015,12 @@ def _inherited_keys(merge: Any) -> set[Any]:
 class _Patcher:
     """Collect the smallest changes that turn the values of a YAML text into others."""
 
-    def __init__(self, text: str, renames: dict[str, str]) -> None:
+    def __init__(self, text: str, renames: dict[str, str], save_renames: dict[str, str]) -> None:
         self.text = text
         self.root = _yaml_engine().compose(text)
         self.renames = renames
-        self.jobs = next(value for key, value in self.root.value if key.value == "jobs") if renames else None
+        sections = {"jobs": renames, "save": save_renames}
+        self.new_keys = {id(value): sections[key.value] for key, value in self.root.value if key.value in sections}
         self.edits: list[_Edit] = []
         self.dropped: list[tuple[int, int]] = []  # text of removed values: its comments may go too
         self.expand: set[int] = set()
@@ -1142,10 +1175,26 @@ class _Patcher:
         margin = len(lines[0]) - len(lines[0].lstrip(" "))
         return ("\n" + " " * column).join(line[margin:] for line in lines)
 
-    def _replace(self, start: int, child: _Child, new: str, *, survivors: bool) -> None:
+    def _path_comment(self, child: _Child, old: Any, new: Any) -> tuple[int, int] | None:
+        """Return where the comment of the `path:` of a file is, when only the path stays: `{path: a.csv, ...}` -> `a.csv`."""
+        if child.alias or not isinstance(child.node, MappingNode) or not isinstance(old, dict) or not isinstance(new, str):
+            return None
+        for part in self._children(child.node):
+            if part.key == "path" and (match := _AFTER_VALUE.match(self.text, part.end)):
+                return match.span(1)
+        return None
+
+    def _with_gap(self, start: int, end: int) -> str:
+        """Return a comment with the spaces before it, or with two when it has its own line."""
+        before = self.text[self._line_start(start) : start]
+        gap = before[len(before.rstrip()) :] if before.strip() else ""
+        return (gap or "  ") + self.text[start:end].rstrip()
+
+    def _replace(self, start: int, child: _Child, new: str, *, survivors: bool, about: tuple[int, int] | None = None) -> None:
         """Replace the text from ``start`` to the end of a value, keeping the comments of its first line.
 
         With ``survivors``, the new value still has a part of the old one, so no comment inside may be lost.
+        ``about`` is a comment from further inside that is also about the new value.
         """
         end = child.end
         is_text = isinstance(child.node, ScalarNode)
@@ -1155,18 +1204,21 @@ class _Patcher:
             if lead and not is_text and child.node.value and self._children(child.node)[0].start < lead.start():
                 lead = None  # it is about the first value inside
         first, newline, rest = new.partition("\n")
-        if lead:
-            first += f"  {lead.group()}"
+        notes = [span for span in (lead.span() if lead else None, about) if span]
+        first += "".join(self._with_gap(*span) for span in notes)
         if child.is_block:
             end = self._line_end(end)  # the comment after the last value inside is about that value
         inner = (child.start, end)
-        if not child.is_block and (newline or lead) and self.text[end : self._line_end(end)].strip():
+        if not child.is_block and (newline or notes) and self.text[end : self._line_end(end)].strip():
             if not re.match(r"[ \t]+#", self.text[end:]):
                 raise _cannot_write()
             first += self.text[end : self._line_end(end)]
+            notes.append((end, self._line_end(end)))
             end = self._line_end(end)
         if not survivors:
             self.dropped += [(start, lead.start()), (lead.end(), inner[1])] if lead else [inner]
+        if len(notes) > 1:
+            self.dropped += notes  # they are all kept, but now read as a single comment
         self.edits.append((start, end, first + newline + rest))
 
     def _remove(self, spans: _Spans, gone: list[int], *, flow: bool) -> None:
@@ -1260,7 +1312,7 @@ class _Patcher:
         if len(own) + len(merges) != len(children):
             raise _bad_graph("workflow", "The YAML has a repeated key.", "Remove one of them in the YAML view.")
         flow = bool(node.flow_style)
-        renames = self.renames if node is self.jobs else {}
+        renames = self.new_keys.get(id(node), {})
         taken = set(renames.values())
         names = {key: renames.get(key, key) for key in own if key in renames or key not in taken}
         names = {key: name for key, name in names.items() if name in new}
@@ -1294,7 +1346,8 @@ class _Patcher:
                 self.edits.append((key.start_mark.index, key.end_mark.index, self._key_text(name)))
             if not self._keeps(child, old[child.key], new[name]):
                 text = self._after_key(new[name], column, flow=flow)
-                self._replace(key.end_mark.index, child, text, survivors=_overlap(old[child.key], new[name]))
+                about = self._path_comment(child, old[child.key], new[name])
+                self._replace(key.end_mark.index, child, text, survivors=_overlap(old[child.key], new[name]), about=about)
         present = {*names.values(), *inherited}
         if not opened:
             present |= {key for key in old if key not in own and key in new and _identical(old[key], new[key])}
@@ -1331,7 +1384,8 @@ class _Patcher:
                 start = child.start - self._line_start(child.start)
                 space = " " * self.text[: child.start].endswith("-")  # an item without a value ends in its dash
                 text = space + self._item(new[j], start + len(space), flow=flow)
-                self._replace(child.start, child, text, survivors=_overlap(old[i], new[j]))
+                about = self._path_comment(child, old[i], new[j])
+                self._replace(child.start, child, text, survivors=_overlap(old[i], new[j]), about=about)
             changes[i] = self.edits[mark:]
         dash = "" if flow else "- "
         added = {
@@ -1448,12 +1502,13 @@ def apply_graph_to_yaml(original_yaml: str, graph: dict[str, Any]) -> str:
     _require_jobs(raw)
     _check_shape(raw)
     renames = _renames(raw, graph)
-    base = _renamed_document(raw, renames)
+    save_renames = _save_renames(raw, graph)
+    base = _renamed_document(_rename_rules(raw, save_renames), renames)
     target = _typed(base, _target_document(base, _renamed_graph(graph, renames)))
     if _identical(raw, target):
         return original_yaml
     try:
-        patcher = _Patcher(original_yaml, renames)
+        patcher = _Patcher(original_yaml, renames, save_renames)
         # Changing a value that other jobs reuse with an alias must not change them: they get their own copy.
         shared = patcher.shared()
     except (RuamelYAMLError, *_YAML_ERRORS) as exc:

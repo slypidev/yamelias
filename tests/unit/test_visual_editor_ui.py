@@ -544,6 +544,106 @@ class BrowserTests(MonitorCase):
         self.assertEqual(self.disk(), FLOW.replace("  tune:", "  fit:").replace("from: tune", "from: fit"))
         page.wait(f"document.querySelector('{NODE.format('fit')}') && document.querySelector('.ye-side h2')?.innerText === 'fit'")
 
+    def test_a_renamed_saved_result_keeps_its_comments_and_its_place(self) -> None:
+        final = "  # For the meeting\n  final:   # main\n    from: all   # everything\n    output: report\n    to: disk   # lasting\n"
+        final += "\n  # For the team\n  tuned: {from: tune, output: report, to: disk}   # only the model\n"
+        flow = FLOW.replace("  final: {from: all, output: report, to: disk}   # for the meeting\n", final)
+        self.path.write_bytes(flow.encode("utf-8"))
+        page = self.open()
+
+        def rename(old: str, new: str) -> None:
+            page.fill(f'[data-save="{old}"] input', new)
+            self.press_enter()
+            page.wait(f"document.querySelector('[data-save=\"{new}\"]')")
+
+        rename("final", "draft")
+        rename("draft", "best")
+        self.save()
+        expected = flow.replace("  final:", "  best:")
+        self.assertEqual(self.disk(), expected)
+        rename("tuned", "model")
+        rename("best", "final")
+        self.save()
+        self.assertEqual(self.disk(), flow.replace("  tuned:", "  model:"))
+
+    def test_private_can_be_turned_on_and_off_without_losing_comments(self) -> None:
+        text = (
+            "name: files\njobs:\n  clean:\n    step: preprocessing\n    inputs:\n      files:\n        - raw.csv   # old export\n"
+            "        - new.csv   # this year\n  fit:\n    step: classification\n    inputs:\n      data: b.csv   # old export\n"
+        )
+        self.path.write_bytes(text.encode("utf-8"))
+        page = self.open()
+        box = '.ye-slot[data-slot="{}"] .is-file input[type="checkbox"]'
+        for job, slot, path in (("clean", "files", "raw.csv"), ("fit", "data", "b.csv")):
+            page.click(f"{NODE.format(job)} .ye-node-name")
+            page.wait(f"document.querySelector('{box.format(slot)}')")
+            page.click(box.format(slot))
+            self.save()
+            self.assertIn({"path": path, "private": True}, yaml.safe_load(self.disk())["jobs"][job]["inputs"].values() if slot == "data" else yaml.safe_load(self.disk())["jobs"][job]["inputs"][slot])
+            self.assertEqual(re.findall("#.*", self.disk()), re.findall("#.*", text))
+            page.click(box.format(slot))
+            self.save()
+            self.assertEqual(self.disk(), text)
+        # A person usually writes the comment next to the path.
+        for old, block in (("- raw.csv   # old export\n", "- path: raw.csv   # old export\n          private: true\n"), ("data: b.csv   # old export\n", "data:\n        path: b.csv   # old export\n        private: true\n")):
+            text = text.replace(old, block)
+        self.path.write_bytes(text.encode("utf-8"))
+        page.call("Page.reload")
+        for job, slot in (("clean", "files"), ("fit", "data")):
+            page.wait(f"document.querySelector('{NODE.format(job)}') && {CLEAN}")
+            page.click(f"{NODE.format(job)} .ye-node-name")
+            page.wait(f"document.querySelector('{box.format(slot)}')?.checked")
+            page.click(box.format(slot))
+            self.save()
+        self.assertIn("        - raw.csv   # old export\n        - new.csv   # this year\n", self.disk())
+        self.assertTrue(self.disk().endswith("      data: b.csv   # old export\n"), self.disk())
+
+    def test_odd_names_and_inputs_do_not_break_the_page(self) -> None:
+        page = self.open()
+        odd = (
+            "name: odd\njobs:\n  constructor:\n    step: classification\n    inputs:\n      data: {from: workflow, input: {a: 1}}\n"
+            "  toString:\n    step: wordclouds\n    inputs: {data: x.csv}\n"
+        )
+        self.path.write_text(odd, encoding="utf-8")
+        page.call("Page.reload")
+        page.wait("document.querySelector('.ye-yaml textarea')")
+        page.click('.ye-toolbar input[value="canvas"]')
+        page.wait("document.querySelectorAll('.react-flow__node').length === 2")
+        places = page.js("return [...document.querySelectorAll('.react-flow__node')].map(node => node.style.transform)")
+        self.assertEqual(len(set(places)), 2, places)
+        self.assertNotIn("NaN", "".join(places))
+        page.click(f"{NODE.format('constructor')} .ye-node-name")
+        shown = page.wait("document.querySelector('.ye-slot[data-slot=\"data\"] textarea')?.value")
+        self.assertEqual(json.loads(shown), {"from": "workflow", "input": {"a": 1}})
+
+    def test_an_error_while_drawing_keeps_the_unsaved_changes(self) -> None:
+        page = self.open(expected=("on purpose",))
+        page.click(f"{NODE.format('tune')} .ye-node-name")
+        page.wait(f"document.querySelector('{setting('batch_size')}')")
+
+        def crash(value: str) -> None:
+            # Only the settings of `llm` use this function.
+            page.js("window.realAt = Array.prototype.at; Array.prototype.at = () => { throw new Error('Broken on purpose'); };")
+            page.fill(setting("batch_size"), value)
+            page.wait("document.querySelector('.ye-crash')?.innerText.includes('Broken on purpose')")
+
+        crash("8")
+        page.wait("document.querySelector('.ye-crash').innerText.includes('unsaved changes are still here')")
+        page.click(".ye-crash button.primary")
+        changed = FLOW.replace("batch_size: 4 ", "batch_size: 8 ")
+        page.wait(f"document.querySelector('.ye-yaml textarea')?.value === {json.dumps(changed)}")
+        page.js("Array.prototype.at = window.realAt")
+        self.save()
+        self.assertEqual(self.disk(), changed)
+
+        page.click('.ye-toolbar input[value="canvas"]')
+        page.wait(f"document.querySelector('{setting('batch_size')}')")
+        crash("16")
+        page.js("Array.prototype.at = window.realAt")
+        page.click(".ye-crash button:not(.primary)")
+        page.wait(f"!document.querySelector('.ye-crash') && {CLEAN} && document.querySelectorAll('.react-flow__node').length === 4")
+        self.assertEqual(self.disk(), changed)
+
     def test_wires_are_checked_while_they_are_drawn(self) -> None:
         page = self.open()
         page.wait("document.querySelectorAll('.react-flow__edge').length === 4")

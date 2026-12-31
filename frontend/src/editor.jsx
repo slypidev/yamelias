@@ -3,10 +3,12 @@
 import { useCallback, useEffect, useId, useImperativeHandle, useMemo, useRef, useState } from "react";
 
 import { Canvas } from "./canvas.jsx";
+import { CrashGuard } from "./crash.jsx";
 import { Unfinished } from "./fields.jsx";
 import { JobPanel, Problems, WirePanel, WorkflowPanel } from "./inspector.jsx";
 import {
-  badJobId, changeJob, deleteJob, deleteWire, freeJobId, graphToSend, heightOf, isChanged, jobOfOrigin, newJob, placeJobs, readModel, renameJob,
+  badJobId, changeJob, changeSave, deleteJob, deleteWire, freeJobId, graphToSend, heightOf, isChanged, jobOfOrigin, newJob, own, placeJobs, readModel,
+  renameJob, renameSave,
 } from "./model.js";
 
 const VALIDATE_AFTER = 350;
@@ -22,7 +24,7 @@ function learnTemplates(known, graph) {
   const next = { ...known };
   for (const node of graph?.nodes || []) {
     if (node.kind !== "workflow") continue;
-    const before = known[node.workflow]?.ports.outputs || [];
+    const before = own(known, node.workflow)?.ports.outputs || [];
     const outputs = node.ports.outputs.map((port) => ({ ...port, kind: port.kind ?? before.find((old) => old.name === port.name)?.kind ?? null }));
     next[node.workflow] = { ports: { ...node.ports, outputs }, summary: node.composite_summary };
   }
@@ -54,9 +56,9 @@ function useEditor(api) {
   const [unfinished, setUnfinished] = useState(() => new Set());
 
   const portsOf = useCallback((job) => (
-    job.workflow === null ? catalog?.steps.find((step) => step.name === job.step) || job.ports : templates[job.workflow]?.ports || NO_PORTS
+    job.workflow === null ? catalog?.steps.find((step) => step.name === job.step) || job.ports : own(templates, job.workflow)?.ports || NO_PORTS
   ), [catalog, templates]);
-  const summaryOf = useCallback((job) => templates[job.workflow]?.summary || null, [templates]);
+  const summaryOf = useCallback((job) => own(templates, job.workflow)?.summary || null, [templates]);
 
   const isGraphChanged = Boolean(file?.model && isChanged(file.model, file.baseline));
   const isDirty = Boolean(file) && (file.draft !== null || isGraphChanged);
@@ -83,16 +85,17 @@ function useEditor(api) {
     const saved = document.layout.nodes;
     // After saving, each box stays where it was, also those that were new or had another name.
     const kept = before ? Object.fromEntries(before.model.jobs.map((job) => [job.id, { place: before.places[job.uid], isCollapsed: before.collapsed[job.uid] }])) : {};
-    const folded = Object.fromEntries(next.model.jobs.map((job) => [job.uid, saved[job.id]?.collapsed ?? kept[job.id]?.isCollapsed ?? false]));
+    const folded = Object.fromEntries(next.model.jobs.map((job) => [job.uid, own(saved, job.id)?.collapsed ?? own(kept, job.id)?.isCollapsed ?? false]));
     const start = {};
     for (const job of next.model.jobs) {
-      const place = saved[job.id] ? { x: saved[job.id].x, y: saved[job.id].y } : kept[job.id]?.place;
+      const box = own(saved, job.id);
+      const place = box ? { x: box.x, y: box.y } : own(kept, job.id)?.place;
       if (place) start[job.uid] = place;
     }
     setCollapsed(folded);
     setPlaces(placeJobs(next.model, start, (job) => heightOf(
-      job, job.workflow === null ? steps.steps.find((step) => step.name === job.step) || job.ports : known[job.workflow]?.ports || NO_PORTS,
-      folded[job.uid] ? 0 : known[job.workflow]?.summary?.jobs.length,
+      job, job.workflow === null ? steps.steps.find((step) => step.name === job.step) || job.ports : own(known, job.workflow)?.ports || NO_PORTS,
+      folded[job.uid] ? 0 : own(known, job.workflow)?.summary?.jobs.length,
     )));
   };
 
@@ -241,7 +244,7 @@ function useEditor(api) {
   const add = (kind, id) => {
     const job = newJob(id, kind);
     const model = { ...file.model, jobs: [...file.model.jobs, job] };
-    setPlaces((known) => placeJobs(model, known, (item) => heightOf(item, portsOf(item), collapsed[item.uid] ? 0 : summaryOf(item)?.jobs.length)));
+    setPlaces((known) => placeJobs(model, known, (item) => heightOf(item, portsOf(item), own(collapsed, item.uid) ? 0 : summaryOf(item)?.jobs.length)));
     setModel(model);
     hasLayout.current = true;
     choose(job.uid, true);
@@ -261,7 +264,7 @@ function useEditor(api) {
     saveLayout();
   };
   const toggle = (uid) => {
-    setCollapsed((known) => ({ ...known, [uid]: !known[uid] }));
+    setCollapsed((known) => ({ ...known, [uid]: !own(known, uid) }));
     saveLayout();
   };
   const discard = () => {
@@ -381,10 +384,10 @@ function YamlView({ editor }) {
   );
 }
 
+/** The state lives here, outside of the guard, so that an error while drawing never loses unsaved changes. */
 export function Editor({ api, ref }) {
   const editor = useEditor(api);
-  const { catalog, file, view, chosen, busy, notice, isDirty, portsOf } = editor;
-  const [isAdding, setAdding] = useState(false);
+  const { isDirty, view, epoch } = editor;
   const latest = useRef(editor);
   latest.current = editor;
   useImperativeHandle(ref, () => ({ isDirty: () => latest.current.isDirty, fileTouched: (stamp) => latest.current.fileTouched(stamp) }), []);
@@ -394,13 +397,22 @@ export function Editor({ api, ref }) {
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
   }, [isDirty]);
+  return (
+    <CrashGuard resetKey={`${view}:${epoch}`} isDirty={isDirty} onYaml={() => editor.setView("yaml")} onReload={editor.load}>
+      <Workspace editor={editor} />
+    </CrashGuard>
+  );
+}
 
+function Workspace({ editor }) {
+  const { catalog, file, view, chosen, busy, notice, portsOf } = editor;
+  const [isAdding, setAdding] = useState(false);
   const isReadOnly = Boolean(file && file.draft !== null);
   const draftGraph = file?.draftGraph;
   // With unsaved text, the canvas only shows it: the server writes a graph over the file, and not over that text.
   const model = useMemo(() => (isReadOnly ? draftGraph && readModel(draftGraph) : file?.model), [isReadOnly, draftGraph, file?.model]);
   const places = useMemo(() => (isReadOnly && model
-    ? placeJobs(model, editor.places, (job) => heightOf(job, portsOf(job), editor.collapsed[job.uid] ? 0 : editor.summaryOf(job)?.jobs.length)) : editor.places), [isReadOnly, model, editor.places]);
+    ? placeJobs(model, editor.places, (job) => heightOf(job, portsOf(job), own(editor.collapsed, job.uid) ? 0 : editor.summaryOf(job)?.jobs.length)) : editor.places), [isReadOnly, model, editor.places]);
   const job = chosen?.type === "job" && model?.jobs.find((item) => item.uid === chosen.uid);
   const errors = file?.check.errors || [];
   const problem = errors.map((error) => jobOfOrigin(model?.jobs || [], error.origin)).find(Boolean);
@@ -414,7 +426,7 @@ export function Editor({ api, ref }) {
     }
     if (chosen?.type === "wire") return <WirePanel {...{ wire: chosen.wire, model, isReadOnly }} onDelete={() => editor.remove([], [chosen.wire])} onBack={() => editor.choose(null)} />;
     return <WorkflowPanel graph={draftGraph && isReadOnly ? draftGraph : file.document.graph} {...{ model, portsOf, isReadOnly }}
-      onSave={(save) => editor.update((current) => ({ ...current, save }))} onPick={(uid) => editor.choose(uid)} />;
+      onSave={(save) => editor.update((current) => changeSave(current, save))} onRenameSave={(old, name) => editor.update((current) => renameSave(current, old, name))} onPick={(uid) => editor.choose(uid)} />;
   };
 
   return (

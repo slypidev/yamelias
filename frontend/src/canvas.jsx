@@ -3,7 +3,7 @@
 import { Background, Controls, Handle, MarkerType, Position, ReactFlow } from "@xyflow/react";
 import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 
-import { connect, whyNot, wiresOf } from "./model.js";
+import { connect, own, whyNot, wiresOf } from "./model.js";
 
 const FAMILIES = [
   [/^html_report/, "report"], [/^(dataset|file)/, "data"], [/^(settings|manifest|json)/, "settings"], [/^(model|index)/, "model"], [/^(table|image)/, "table"],
@@ -100,7 +100,7 @@ export function Canvas({ model, places, collapsed, portsOf, summaryOf, problemUi
       const old = known.get(job.uid);
       return {
         type: "job", position: places[job.uid], selected: chosen?.type === "job" && chosen.uid === job.uid, ...old, id: job.uid, ariaLabel: `Job ${job.id}`,
-        data: { job, ports: portsOf(job), summary: summaryOf(job), isCollapsed: Boolean(collapsed[job.uid]), hasProblem: problemUid === job.uid },
+        data: { job, ports: portsOf(job), summary: summaryOf(job), isCollapsed: Boolean(own(collapsed, job.uid)), hasProblem: problemUid === job.uid },
       };
     });
   };

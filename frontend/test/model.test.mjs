@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  badJobId, changeJob, connect, deleteJob, deleteWire, freeJobId, graphToSend, isChanged, jobOfOrigin, newJob, placeJobs, readModel,
-  renameJob, whyNot, wiresOf,
+  badJobId, changeJob, changeSave, connect, deleteJob, deleteWire, freeJobId, graphToSend, isChanged, jobOfOrigin, newJob, placeJobs, readModel,
+  renameJob, renameSave, whyNot, wiresOf,
 } from "../src/model.js";
 import { describe, fits, inBounds, optionOf, presetValues } from "../src/schema.js";
 
@@ -56,6 +56,22 @@ test("deleting a job removes its wires and saved results", () => {
   const again = { ...model, jobs: [...model.jobs, newJob("b", { step: "y" })] };
   assert.equal(sent(again, base()).b.original_id, null);
   assert.ok("matrix" in sent(again, base()).b, "a new job never keeps the settings of a deleted one with its name");
+});
+
+test("a renamed saved result says its name in the file", () => {
+  const baseline = { ...base(), save: { final: wire("b", "report"), other: wire("a", "report") }, save_origins: { final: "final", other: "other" } };
+  const sentSave = (model) => { const { save, save_renames } = graphToSend(model, baseline); return [save && Object.keys(save), save_renames]; };
+  let model = renameSave(renameSave(baseline, "final", "draft"), "draft", "best");
+  assert.equal(isChanged(model, baseline), true);
+  assert.deepEqual(sentSave(model), [["best", "other"], { best: "final" }]);
+  assert.deepEqual(sentSave(renameJob(model, "b", "b2")), [["best", "other"], { best: "final" }]);
+  assert.deepEqual(sentSave(renameSave(model, "best", "final")), [undefined, undefined]);
+  const swapped = renameSave(renameSave(model, "other", "final"), "best", "other");
+  assert.deepEqual(sentSave(swapped), [["other", "final"], { other: "final", final: "other" }]);
+  assert.deepEqual(sentSave(deleteJob(model, "b")), [["other"], undefined]);
+  model = changeSave(model, { other: model.save.other });
+  model = changeSave(model, { ...model.save, best: wire("c", "report") });
+  assert.deepEqual(sentSave(model), [["other", "best"], undefined], "a new rule never takes the comments of a removed one");
 });
 
 test("wires can be removed one by one", () => {
@@ -109,6 +125,14 @@ test("new boxes do not cover others", () => {
   const places = placeJobs(base(), { a: { x: 0, y: 0 } }, () => 100);
   assert.deepEqual(places.a, { x: 0, y: 0 });
   assert.ok(places.a.x < places.b.x && places.b.x < places.c.x);
+});
+
+test("jobs can have the name of something that every object has", () => {
+  const model = readModel({ nodes: [node("constructor"), node("toString", { inputs: { data: wire("constructor", "corpus") } }), node("valueOf")] });
+  const places = placeJobs(model, {}, () => 100);
+  assert.deepEqual(Object.keys(places), ["constructor", "toString", "valueOf"]);
+  for (const { x, y } of Object.values(places)) assert.ok(Number.isFinite(x) && Number.isFinite(y));
+  assert.equal(new Set(Object.values(places).map(({ x, y }) => `${x},${y}`)).size, 3);
 });
 
 test("schemas choose their control", () => {
