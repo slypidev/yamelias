@@ -383,12 +383,39 @@ yamelias serve --experiments-dir experiments   # only the runs that already exis
 yamelias serve workflow.yml --check --json     # check the settings without starting
 ```
 
-It opens a page with the diagram of a `jobs:` workflow, the state of each job as it runs, transfers, logs, errors, the leaderboard and the HTML reports. Nothing else has to be installed. The page itself does not edit YAML files yet; programs can, with the [editor API](#editing-a-workflow-through-the-api).
+It opens a page with the diagram of a `jobs:` workflow, the state of each job as it runs, transfers, logs, errors, the leaderboard and the HTML reports. Nothing else has to be installed. With a workflow file, the page can also [edit it](#editing-a-workflow-in-the-browser).
 
 - **Signing in:** the command prints a link that signs you in. Programs can send `Authorization: Bearer <token>` to `/api/overview`, `/api/workflow` and `/api/runs/<workflow>/<run_id>`. Set your own token with `--token`.
 - **Who can connect:** only this machine. `--host 0.0.0.0 --allow-lan` opens it to the network. Whoever has the token can then run your workflow, and traffic is not encrypted, so use it only on networks you trust.
 - **Stopping:** Ctrl+C also cancels the runs started from the page. Continue them later with Resume. Runs started in a terminal are shown, but only that terminal can cancel them.
 - **Resuming:** it uses the workflow given to the command, or the copy saved in the run when there is none. That copy does not work for workflows that use templates by a relative path: give the workflow file for those.
+
+---
+
+### Editing a workflow in the browser
+
+Start the server with a workflow file and choose **Editor** at the top of the page:
+
+```bash
+yamelias serve workflow.yml
+```
+
+- **Diagram:** each job is a box, with its inputs on the left and its outputs on the right. Drag from an output to an input to connect them, or from `done` to `needs` to only fix the order. Wires with the wrong type, and cycles, are refused, and the bottom line says why. A `workflow:` job is a single box that opens to show the jobs inside. Its template is not edited there.
+- **Settings:** choose a box to see a form with every setting of its step, its limits and its defaults. Only the settings that you change are written. `llm` jobs also show the presets.
+- **YAML:** shows exactly what Save would write, and can be edited as text. While there is unsaved text, the diagram only shows it. A file with errors opens here, so that you can repair it.
+- **Saving:** nothing is written until you press **Save**, and the workflow must be valid. Comments and the order of the file are kept. The places of the boxes are saved by themselves in `workflow.layout.json`, never in the YAML.
+- **Conflicts:** if the file changes on disk meanwhile, for example because an agent edits it, the page says so and Save writes nothing. **Reload from disk** opens the new version and discards your unsaved changes.
+- **Plugins:** `plugins:` is only shown. Edit that section in the file.
+
+**Run** uses the file on disk, so save first. Nothing else has to be installed: the editor comes built in the package.
+
+**Changing the editor itself** needs [Node.js](https://nodejs.org) 20 or newer. Its source is in `frontend/` (React and [React Flow](https://reactflow.dev)), and the two built files, `editor.js` and `editor.css` in `src/yamelias/cli/web_assets/`, are committed. A test fails if they do not match the source.
+
+```bash
+npm --prefix frontend ci
+npm --prefix frontend run build   # or `run watch` while you work
+npm --prefix frontend test
+```
 
 ---
 

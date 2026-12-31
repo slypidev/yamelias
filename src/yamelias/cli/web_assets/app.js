@@ -14,7 +14,7 @@ const ARROW = { length: 9, width: 8, stub: 14 };
 const state = {
   overview: null, selected: null, run: null, graph: null, job: null, tab: "job",
   log: "stdout", collapsed: new Set(), view: { x: 0, y: 0, k: 1 }, stream: null, moved: false, busy: false,
-  yamlStamp: null, knownRuns: new Set(),
+  yamlStamp: null, knownRuns: new Set(), mode: "monitor",
 };
 
 // Small helpers
@@ -67,6 +67,7 @@ class ApiError extends Error {
     super([error.cause, error.hint].filter(Boolean).join(" "));
     this.status = status;
     this.code = error.code;
+    this.detail = error;
   }
 }
 
@@ -109,6 +110,8 @@ function showSignIn() {
   closeStream();
   state.overview = null;
   $("workspace").hidden = true;
+  $("editor").hidden = true;
+  $("mode").hidden = true;
   $("picker").hidden = true;
   for (const id of ["run-button", "resume-button", "cancel-button"]) $(id).hidden = true;
   $("signin").hidden = false;
@@ -167,11 +170,16 @@ $("run-select").addEventListener("change", (event) => {
   choose(workflow ? { workflow, run_id: run } : null);
 });
 
+function rememberChoice() {
+  const { selected } = state;
+  history.replaceState(null, "", selected ? `#${encodeURIComponent(selected.workflow)}/${encodeURIComponent(selected.run_id)}` : "#yaml");
+}
+
 async function choose(selection) {
   closeStream();
   const selected = selection && { workflow: selection.workflow, run_id: selection.run_id };
   Object.assign(state, { selected, run: null, graph: null, job: null });
-  history.replaceState(null, "", selected ? `#${encodeURIComponent(selected.workflow)}/${encodeURIComponent(selected.run_id)}` : "#yaml");
+  if (state.mode === "monitor") rememberChoice();
   $("graph-empty").hidden = true;
   render();
   if (selected) openStream();
@@ -184,6 +192,7 @@ async function loadGraph() {
     render();
     return;
   }
+  if (!selected && state.mode === "editor") return; // the editor shows the file, and what is wrong with it
   const query = selected ? `?workflow=${encodeURIComponent(selected.workflow)}&run_id=${encodeURIComponent(selected.run_id)}` : "";
   try {
     const { workflow } = await api(`/api/workflow${query}`);
@@ -270,6 +279,7 @@ async function pollOverview() {
     // Somebody may have resumed this run from a terminal.
     if (current && !state.stream && (current.active || !FINAL.has(current.status))) openStream();
     const stamp = state.overview.configured_workflow?.stamp || null;
+    if (stamp) editor?.fileTouched(stamp);
     if (!state.selected && stamp && stamp !== state.yamlStamp) {
       state.yamlStamp = stamp;
       await loadGraph();
@@ -282,6 +292,48 @@ async function pollOverview() {
     if (error.status !== 401) connection("Not connected");
   }
 }
+
+// The visual editor. Its files are only loaded when somebody opens it, and it stays open behind the monitor.
+
+let editor = null;
+let editorFiles = null;
+
+function loadEditorFiles() {
+  editorFiles ??= new Promise((resolve, reject) => {
+    const script = h("script", { src: "/assets/editor.js", onload: resolve, onerror: () => {
+      editorFiles = null;
+      script.remove();
+      reject(new ApiError(0, { cause: "The editor could not be loaded.", hint: "Check that the server is still running." }));
+    } });
+    document.head.append(h("link", { rel: "stylesheet", href: "/assets/editor.css" }), script);
+  });
+  return editorFiles;
+}
+
+async function setMode(mode) {
+  const isEditor = mode === "editor" && Boolean(state.overview?.configured_workflow);
+  state.mode = isEditor ? "editor" : "monitor";
+  document.body.dataset.mode = state.mode;
+  for (const option of $("mode").querySelectorAll("input")) option.checked = option.value === state.mode;
+  $("workspace").hidden = isEditor;
+  $("editor").hidden = !isEditor;
+  if (!isEditor) return;
+  history.replaceState(null, "", "#editor");
+  try {
+    await loadEditorFiles();
+    editor ??= window.YameliasEditor.mount($("editor"), { api });
+  } catch (error) {
+    complain(error);
+    setMode("monitor");
+  }
+}
+
+$("mode").addEventListener("change", (event) => {
+  setMode(event.target.value);
+  if (state.mode === "editor") return;
+  rememberChoice();
+  if (!state.selected) loadGraph();
+});
 
 // Actions
 
@@ -302,9 +354,11 @@ async function act(path, body) {
 }
 
 $("run-button").addEventListener("click", async () => {
+  if (editor?.isDirty() && !confirm("The editor has unsaved changes. Run the workflow as it is on disk?")) return;
   const run = await act("/api/workflows/run", {});
   if (!run) return;
   await pollOverview();
+  setMode("monitor");
   await choose(run);
   renderPicker();
 });
@@ -1004,7 +1058,12 @@ async function start() {
   connection("Connected");
   state.yamlStamp = state.overview.configured_workflow?.stamp || null;
   state.knownRuns = new Set(allRuns().map((item) => `${item.workflow}/${item.run_id}`));
-  $("workspace").hidden = false;
+  const canEdit = Boolean(state.overview.configured_workflow);
+  $("mode").hidden = false;
+  $("mode-editor").querySelector("input").disabled = !canEdit;
+  $("mode-editor").title = canEdit ? "" : "Start the server with a workflow file to edit it: yamelias serve workflow.yml";
+  // After signing in again, the editor still has its unsaved changes.
+  setMode(location.hash === "#editor" || state.mode === "editor" ? "editor" : "monitor");
   await choose(firstChoice());
   renderPicker();
 }

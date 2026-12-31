@@ -41,6 +41,10 @@ models/*
 *.joblib
 *.pkl
 
+# Visual editor packages (its built files are in src/yamelias/cli/web_assets/)
+frontend/node_modules/
+frontend/.cache/
+
 # Test & linter caches
 .pytest_cache/
 .ruff_cache/

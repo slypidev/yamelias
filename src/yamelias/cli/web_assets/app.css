@@ -232,6 +232,13 @@ fieldset.switch { display: flex; border: 0; padding: 0; margin: 0; }
 .report-head h2 { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .report iframe { flex: 1; width: 100%; border: 0; background: #ffffff; }
 
+.switch input:disabled { cursor: default; }
+.switch input:disabled + span { opacity: 0.55; }
+.editor { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+body[data-mode="editor"] :is(.picker, #resume-button, #cancel-button) { display: none; }
+/* Saving is the main action of the editor. */
+body[data-mode="editor"] #run-button { background: var(--surface); border-color: var(--control-line); color: inherit; font-weight: inherit; }
+
 @media (max-width: 860px) {
   .topbar { flex-wrap: wrap; gap: 0.5rem; padding-inline: 0.75rem; }
   .connection { order: 1; }
@@ -241,6 +248,11 @@ fieldset.switch { display: flex; border: 0; padding: 0; margin: 0; }
   .inspector { border-left: 0; border-top: 1px solid var(--line); }
   .graph-head { padding-inline: 0.75rem; }
   .legend { padding: 0.25rem 0.75rem; }
+}
+
+@media (max-width: 480px) {
+  #mode { order: 3; }
+  .picker { order: 4; flex: 1 1 10rem; }
 }
 
 @media (prefers-reduced-motion: reduce) {

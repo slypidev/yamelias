@@ -1,0 +1,166 @@
+/* The editor uses the colors and the controls of app.css. */
+@import "@xyflow/react/dist/style.css";
+
+.ye-toolbar { display: flex; align-items: center; gap: 0.75rem; padding: 0.5rem 1rem; background: var(--surface); border-bottom: 1px solid var(--line); }
+.ye-status { display: flex; gap: 1rem; margin-left: auto; white-space: nowrap; }
+.ye-status button.link { min-height: 0; color: inherit; }
+.ye-dirty[data-state="dirty"] { font-weight: 650; }
+.ye-dirty[data-state="saved"], .ye-dirty[data-state="busy"], .ye-muted { color: var(--muted); }
+.ye-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.ye-row.is-end { justify-content: flex-end; }
+.ye-row > input, .ye-row > select { flex: 1 1 8rem; min-width: 0; }
+
+.ye-notice, .ye-conflict { display: flex; align-items: center; gap: 0.75rem; padding: 0.5rem 1rem; background: var(--surface); border-bottom: 1px solid var(--line); }
+.ye-notice p { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ye-notice.is-failed { border-bottom: 2px solid var(--failed); color: inherit; }
+.ye-notice.is-ok { color: inherit; }
+.ye-conflict { padding-block: 0.75rem; background: color-mix(in srgb, var(--failed) 12%, var(--surface)); border-bottom: 2px solid var(--failed); }
+.ye-conflict > div { flex: 1; min-width: 0; }
+.ye-conflict p { max-width: 75ch; }
+
+.ye-body { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) clamp(22rem, 32vw, 32rem); }
+.ye-main { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.ye-side { position: relative; min-width: 0; min-height: 0; overflow: auto; padding: 1rem; background: var(--surface); border-left: 1px solid var(--line); }
+.ye-side > * + * { margin-top: 0.75rem; }
+.ye-empty { margin: auto; padding: 1rem; max-width: 40ch; color: var(--muted); text-align: center; }
+
+/* Diagram */
+.ye-canvas { flex: 1; min-height: 0; }
+.ye-canvas .react-flow {
+  --xy-background-color: var(--page);
+  --xy-background-pattern-color: var(--line);
+  --xy-edge-stroke: var(--edge);
+  --xy-edge-stroke-width: 1.75;
+  --xy-edge-stroke-selected: var(--accent);
+  --xy-connectionline-stroke: var(--accent);
+  --xy-connectionline-stroke-width: 2;
+  --xy-attribution-background-color: var(--page);
+}
+.ye-canvas .react-flow__edge.is-order .react-flow__edge-path { stroke-dasharray: 5 4; }
+.ye-canvas .react-flow__edge.selected .react-flow__edge-path, .ye-canvas .react-flow__edge:hover .react-flow__edge-path { stroke-width: 2.75; }
+.ye-canvas .react-flow__attribution a { color: var(--muted); }
+.ye-canvas .react-flow__controls { box-shadow: none; }
+.ye-canvas .react-flow__controls-button { width: 2rem; height: 2rem; min-height: 0; padding: 0.4rem; border: 1px solid var(--control-line); background: var(--surface); color: var(--ink); }
+.ye-canvas .react-flow__controls-button + .react-flow__controls-button { margin-left: -1px; }
+.ye-canvas .react-flow__controls-button:hover { background: var(--sunken); color: var(--ink); }
+.ye-canvas .react-flow__panel.top { margin: 0.75rem; }
+
+.ye-node { width: 248px; background: var(--surface); border: 1px solid var(--control-line); border-radius: 6px; font-size: var(--text-small); }
+.react-flow__node:hover .ye-node { border-color: var(--ink); }
+.react-flow__node.selected .ye-node, .react-flow__node:focus-visible .ye-node { border-color: var(--accent); outline: 2px solid var(--accent); outline-offset: 0; }
+.ye-node.has-problem { border-color: var(--failed); }
+/* A second sheet behind the box: there is a whole workflow inside. */
+.ye-node.is-composite { box-shadow: 5px 5px 0 -1px var(--sunken), 5px 5px 0 0 var(--control-line); }
+.ye-node-head { position: relative; display: flex; flex-direction: column; padding: 0.5rem 0.75rem; border-bottom: 1px solid var(--line); line-height: 1.4; }
+.is-composite .ye-node-head { padding-right: 2.75rem; }
+.ye-node-name { overflow: hidden; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+.ye-node-step { overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
+.ye-toggle { position: absolute; top: 0.7rem; right: 0.5rem; display: grid; place-items: center; width: 1.75rem; min-height: 1.75rem; padding: 0; }
+.ye-toggle path { fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+.ye-ports { padding-block: 0.25rem; }
+.ye-port-row { display: flex; justify-content: space-between; gap: 0.5rem; min-height: 26px; }
+.ye-port-row.is-order { color: var(--muted); }
+.ye-port { position: relative; display: flex; align-items: center; min-width: 0; padding-inline: 0.75rem; }
+.ye-port-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kind-data { --kind: var(--accent); }
+.kind-settings { --kind: var(--cached); }
+.kind-report { --kind: var(--running); }
+.kind-model { --kind: var(--cancelled); }
+.kind-table { --kind: var(--ok); }
+.ye-canvas .react-flow__handle { width: 11px; height: 11px; border: 2px solid var(--surface); background: var(--kind, var(--edge)); }
+.ye-canvas .react-flow__handle::after { content: ""; position: absolute; inset: -7px; }
+.ye-port-row.is-order .react-flow__handle { border-radius: 2px; }
+.ye-canvas .react-flow__handle.connectionindicator:hover { outline: 2px solid var(--accent); }
+.ye-canvas .react-flow__handle.connectingto { outline: 2px solid var(--failed); }
+.ye-canvas .react-flow__handle.connectingto.valid { outline-color: var(--ok); }
+.ye-children { padding: 0.5rem 0.75rem; border-top: 1px solid var(--line); background: var(--sunken); border-radius: 0 0 5px 5px; }
+.ye-children ul { padding: 0; list-style: none; }
+.ye-children li { overflow: hidden; line-height: 26px; text-overflow: ellipsis; white-space: nowrap; }
+
+.ye-legend { display: flex; align-items: center; gap: 0.5rem; min-height: 2.25rem; padding: 0.35rem 1rem; border-top: 1px solid var(--line); color: var(--muted); font-size: var(--text-small); }
+.ye-legend svg:not(:first-child), .ye-legend-tip { margin-left: 0.75rem; }
+.ye-legend.is-blocked { color: var(--failed); font-weight: 600; }
+
+/* Inspector */
+.ye-plain { min-width: 0; margin: 0.75rem 0 0; padding: 0; border: 0; }
+.ye-side section { padding-block: 1rem; border-bottom: 1px solid var(--line); }
+.ye-side section:first-child { padding-top: 0; }
+.ye-side section:last-child { border-bottom: 0; }
+.ye-side section > * + *, .ye-problems .problem + .problem { margin-top: 0.75rem; }
+.ye-side h2, .ye-side h3 { overflow-wrap: anywhere; }
+.ye-side :is(input:not([type="checkbox"], [type="radio"]), select, textarea), .ye-dialog input:not([type="radio"]) { width: 100%; min-width: 0; }
+.ye-side textarea, .ye-yaml textarea { padding: 0.5rem 0.75rem; border: 1px solid var(--control-line); border-radius: 4px; background: var(--surface); color: inherit; font-size: var(--text-small); line-height: 1.5; resize: vertical; }
+.ye-side textarea:not(.mono) { font-family: inherit; font-size: inherit; }
+.ye-side input.mono { font-size: var(--text-small); }
+:is(.ye-side, .ye-dialog) [aria-invalid="true"] { border-color: var(--failed); }
+:is(.ye-side, .ye-dialog) :is(input[type="checkbox"], input[type="radio"]) { min-height: 0; margin: 0; accent-color: var(--accent); }
+.ye-side :is(input, textarea)::placeholder { color: var(--muted); opacity: 1; }
+.ye-hint { max-width: 65ch; color: var(--muted); font-size: var(--text-small); }
+.ye-hint.is-failed { color: var(--failed); }
+.ye-readonly { padding: 0.5rem 1rem; background: var(--surface); border-bottom: 1px solid var(--line); }
+.ye-fields { display: grid; gap: 1rem; }
+.ye-field { display: grid; gap: 0.35rem; }
+.ye-control { display: grid; gap: 0.35rem; }
+.ye-label { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; }
+.ye-label button.link { min-height: 0; flex: none; }
+.ye-field.is-set > .ye-label label { font-weight: 700; }
+.ye-field.is-switch { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.ye-field.is-switch .ye-hint { grid-column: 1 / -1; }
+.ye-inner { display: grid; gap: 0.5rem; padding-left: 0.75rem; border-left: 2px solid var(--line); }
+.ye-side details > summary { padding-block: 0.35rem; cursor: pointer; }
+.ye-side details[open] > :not(summary) { margin-left: 0.25rem; padding-left: 0.75rem; border-left: 2px solid var(--line); }
+.ye-side details[open] > summary + * { margin-top: 0.35rem; }
+.ye-set { margin-left: 0.5rem; color: var(--accent); font-size: var(--text-small); font-weight: 600; }
+.ye-items { display: grid; gap: 0.5rem; }
+.ye-items > button, .ye-items details > button { justify-self: start; margin-top: 0.5rem; }
+.ye-find { display: grid; gap: 0.35rem; }
+
+.ye-side input.ye-switch { appearance: none; position: relative; width: 2.5rem; min-height: 1.4rem; height: 1.4rem; padding: 0; border-radius: 1rem; background: var(--sunken); cursor: pointer; transition: background-color 140ms var(--ease); }
+.ye-switch::before { content: ""; position: absolute; top: 2px; left: 2px; width: calc(1.4rem - 6px); height: calc(1.4rem - 6px); border-radius: 50%; background: var(--control-line); transition: transform 140ms var(--ease); }
+.ye-side input.ye-switch:checked { background: var(--accent); border-color: var(--accent); }
+.ye-switch:checked::before { background: var(--on-accent); transform: translateX(1.1rem); }
+
+.ye-tags { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+.ye-side .ye-tags input { flex: 1 1 8rem; width: auto; }
+.ye-tag { display: inline-flex; align-items: center; max-width: 100%; padding-left: 0.5rem; border-radius: 4px; background: var(--sunken); overflow-wrap: anywhere; }
+.ye-tag button { min-height: 1.75rem; padding: 0 0.5rem; border: 0; background: none; }
+.ye-checks { display: flex; flex-wrap: wrap; gap: 0.35rem 1rem; }
+.ye-checks label, .ye-inline { display: inline-flex; align-items: center; gap: 0.4rem; }
+
+.ye-slot { display: grid; gap: 0.5rem; }
+.ye-slot + .ye-slot { margin-top: 1rem; }
+.ye-item { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+.ye-item > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.ye-item.is-file { flex-wrap: wrap; }
+.ye-item.is-file > input { flex: 1 1 100%; }
+.ye-rule > button { justify-self: start; }
+.ye-jobs { padding: 0; list-style: none; line-height: 1.8; }
+.ye-danger { border-color: var(--failed); color: var(--failed); }
+
+.ye-presets { display: grid; gap: 0.5rem; margin: 0 0 1rem; padding: 0; border: 0; }
+.ye-presets legend { padding: 0; font-weight: 650; }
+.ye-presets label, .ye-palette label { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.6rem; align-items: baseline; cursor: pointer; }
+
+/* YAML */
+.ye-yaml { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 0.5rem; padding: 0.75rem 1rem 1rem; }
+.ye-yaml label { font-weight: 650; }
+.ye-yaml textarea { flex: 1; width: 100%; min-height: 0; resize: none; tab-size: 2; }
+.ye-yaml textarea:read-only { background: var(--sunken); }
+
+.ye-dialog { width: min(36rem, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem); padding: 1.25rem; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--ink); }
+.ye-dialog::backdrop { background: rgb(10 16 24 / 0.6); }
+.ye-dialog form { display: grid; gap: 1rem; }
+.ye-palette { display: grid; gap: 0.6rem; min-width: 0; margin: 0; padding: 0; border: 0; }
+.ye-palette span > span { display: block; }
+
+@media (max-width: 860px) {
+  .ye-toolbar { flex-wrap: wrap; gap: 0.5rem; padding-inline: 0.75rem; }
+  .ye-status { order: 3; flex: 1 0 100%; margin: 0; }
+  .ye-toolbar > .ye-row { margin-left: auto; flex-wrap: nowrap; }
+  .ye-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 11fr) minmax(0, 10fr); }
+  .ye-side { padding: 0.75rem; border-left: 0; border-top: 1px solid var(--line); }
+  .ye-conflict { flex-wrap: wrap; }
+  .ye-conflict > div { flex-basis: 100%; }
+  .ye-legend { padding-inline: 0.75rem; }
+  .ye-legend-tip { display: none; }
+}

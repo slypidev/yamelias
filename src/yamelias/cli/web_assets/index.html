@@ -11,6 +11,11 @@
 <body>
   <header class="topbar">
     <span class="wordmark">yamelias</span>
+    <fieldset class="switch" id="mode" hidden>
+      <legend class="visually-hidden">Mode</legend>
+      <label><input type="radio" name="mode" value="monitor" checked><span>Monitor</span></label>
+      <label id="mode-editor"><input type="radio" name="mode" value="editor"><span>Editor</span></label>
+    </fieldset>
     <label class="picker" id="picker" hidden>
       <span class="visually-hidden">Workflow and run</span>
       <select id="run-select"></select>
@@ -73,6 +78,8 @@
       <div class="panel" id="panel" role="tabpanel" tabindex="0"></div>
     </section>
   </main>
+
+  <main class="editor" id="editor" hidden></main>
 
   <dialog class="report" id="report" aria-labelledby="report-title">
     <div class="report-head">
