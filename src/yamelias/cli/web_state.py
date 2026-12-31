@@ -38,6 +38,13 @@ from yamelias.core.events import EventLog, summarize_run_events
 from yamelias.core.executor import Executor, LocalProcessExecutor
 from yamelias.core.inventory import InventoryConfig, load_inventory
 from yamelias.core.workflow import ValidatedWorkflow, load_and_validate_workflow
+from yamelias.core.workflow_editor import (
+    build_editor_catalog,
+    load_editor_document,
+    save_editor_workflow,
+    save_layout,
+    validate_editor_payload,
+)
 
 MAX_LOG_BYTES = 64 * 1024
 # How long a run may take to write its last events once its paid runtime is closed.
@@ -401,6 +408,61 @@ class MonitorState:
     @staticmethod
     def _run_snapshot(run_dir: Path) -> ValidatedWorkflow:
         return load_and_validate_workflow(resolve_inside(run_dir, "workflow.resolved.yml"))
+
+    # Editing the configured workflow, and no other file
+
+    def _editor_path(self) -> Path:
+        """Return the workflow given to the command, if it is still the same file."""
+        if self.workflow_path is None:
+            raise WebError(
+                404,
+                "YAM-DAT-007",
+                "No workflow YAML was given to this server.",
+                hint="Start 'yamelias serve <workflow.yml>' with a workflow file to use the editor API.",
+            )
+        if _norm_path(self.workflow_path) != self.workflow_path:
+            raise WebError(403, "YAM-SEC-004", "The workflow file is now a link to another place.", hint="Restart the server with the real file.")
+        if not self.workflow_path.is_file():
+            raise _not_found("The workflow file")
+        return self.workflow_path
+
+    def editor_catalog(self) -> dict[str, Any]:
+        """List the steps that can be added, with those of the plugins that the workflow already allows."""
+        path = self._editor_path()
+        try:
+            steps = load_workflow_for_inventory(path, self.inventory()).steps
+        except YameliasError:
+            steps = {}  # the built-in steps are enough to fix the workflow
+        return build_editor_catalog({name: spec for name, spec in steps.items() if spec.run_fn is not None})
+
+    def editor_document(self) -> dict[str, Any]:
+        return load_editor_document(self._editor_path(), inventory=self.inventory())
+
+    @staticmethod
+    def _one_source(given: dict[str, Any]) -> None:
+        if ("graph" in given) == ("yaml_text" in given):
+            raise WebError(400, "YAM-CFG-012", "Send either `graph` or `yaml_text`, and not both.")
+
+    def editor_validate(self, **given: Any) -> dict[str, Any]:
+        """Check a change without writing anything."""
+        path = self._editor_path()
+        self._one_source(given)
+        return validate_editor_payload(path, **given, inventory=self.inventory())
+
+    def editor_save(self, **given: Any) -> dict[str, Any]:
+        """Write the workflow, unless its file changed after the browser read it."""
+        path = self._editor_path()
+        self._one_source(given)
+        if "base_revision" not in given:
+            raise WebError(400, "YAM-CFG-012", "Send the `base_revision` of the workflow that was edited.")
+        return save_editor_workflow(path, **given, inventory=self.inventory())
+
+    def editor_layout(self, **given: Any) -> dict[str, Any]:
+        """Write where the boxes are, without touching the YAML."""
+        path = self._editor_path()
+        if "layout" not in given:
+            raise WebError(400, "YAM-CFG-012", "Send the `layout`.")
+        return {"layout": save_layout(path, given["layout"]).model_dump()}
 
     def run_detail(self, workflow: str, run_id: str) -> dict[str, Any]:
         """Return everything the inspector shows about one run, except its logs."""

@@ -26,10 +26,13 @@ from yamelias.cli.web_state import MAX_COLAB_UPLOAD_BYTES, MonitorState, WebErro
 from yamelias.cli.workflow_runner import load_workflow_for_inventory
 from yamelias.core.errors import ConfigError, StepExecutionError, YameliasError
 from yamelias.core.inventory import load_inventory
+from yamelias.core.workflow_editor import WorkflowConflictError, WorkflowSecurityError
 
 DEFAULT_PORT = 8765
 DEFAULT_EXPERIMENTS_DIR = "experiments"
 MAX_BODY_BYTES = 64 * 1024
+# The editor sends a whole workflow.
+MAX_EDITOR_BODY_BYTES = 256 * 1024
 # Workers list the files they already have.
 MAX_WORKER_BODY_BYTES = 1024 * 1024
 # A refused upload up to this size is read to the end, so that the worker gets the reason and not a broken connection.
@@ -404,6 +407,9 @@ class _Handler(BaseHTTPRequestHandler):
             work()
         except (WebError, HubError) as exc:
             self._send_json(exc.http_status, {"status": "error", "error": exc.to_dict()})
+        except (WorkflowConflictError, WorkflowSecurityError) as exc:
+            status = 409 if isinstance(exc, WorkflowConflictError) else 403
+            self._send_json(status, {"status": "error", "error": exc.to_dict()})
         except YameliasError as exc:
             self._send_json(422, {"status": "error", "error": exc.to_dict()})
         except (ConnectionError, TimeoutError):
@@ -471,6 +477,10 @@ class _Handler(BaseHTTPRequestHandler):
                 if ("workflow" in query) != ("run_id" in query):
                     raise WebError(400, "YAM-CFG-012", "Give both `workflow` and `run_id`, or neither.")
                 self._send_json(200, {"status": "ok", "workflow": state.graph(query.get("workflow"), query.get("run_id"))})
+            case ["editor", "catalog"]:
+                self._send_json(200, {"status": "ok", **state.editor_catalog()})
+            case ["editor", "workflow"]:
+                self._send_json(200, {"status": "ok", **state.editor_document()})
             case ["runs", workflow, run_id]:
                 self._send_json(200, {"status": "ok", "run": state.run_detail(workflow, run_id)})
             case ["runs", workflow, run_id, "stream"]:
@@ -490,6 +500,9 @@ class _Handler(BaseHTTPRequestHandler):
                 return
         if segments[:2] == ["api", "worker"]:
             self._post_worker(segments[2:])
+            return
+        if segments[:2] == ["api", "editor"]:
+            self._post_editor(segments[2:])
             return
         body = self._read_body()
         self._check_source()
@@ -516,6 +529,28 @@ class _Handler(BaseHTTPRequestHandler):
             case _:
                 self._require_login()
                 raise WebError(404, "YAM-CFG-012", "Unknown address.")
+
+    def _post_editor(self, rest: list[str]) -> None:
+        try:
+            body = self._read_body(MAX_EDITOR_BODY_BYTES)
+        except WebError:
+            self._drain_briefly()
+            raise
+        self._check_source()
+        self._check_post()
+        self._require_login()
+        state = self.server.state
+        change = {"graph": dict, "yaml_text": str}
+        match rest:
+            case ["validate"]:
+                reply = state.editor_validate(**self._options(body, change))
+            case ["save"]:
+                reply = state.editor_save(**self._options(body, {"base_revision": str, **change, "layout": dict}))
+            case ["layout"]:
+                reply = state.editor_layout(**self._options(body, {"layout": dict}))
+            case _:
+                raise WebError(404, "YAM-CFG-012", "Unknown address.")
+        self._send_json(200, {"status": "ok", **reply})
 
     def _manage_workers(self, rest: list[str], body: bytes) -> dict[str, Any]:
         hub = self.server.state.hub
@@ -571,6 +606,15 @@ class _Handler(BaseHTTPRequestHandler):
             return
         while length > 0 and (chunk := self.rfile.read(min(length, 64 * 1024))):
             length -= len(chunk)
+
+    def _drain_briefly(self) -> None:
+        """Read what is left of a refused request, without waiting for a client that sends less than it said."""
+        self.connection.settimeout(1)
+        try:
+            self._drain(int(self.headers.get("Content-Length") or 0))
+        except (TimeoutError, ValueError):
+            self.close_connection = True
+        self.connection.settimeout(self.timeout)
 
     def _receive_colab_results(self, workflow: str, run_id: str, job_id: str) -> None:
         """Check who sends the results and whether a job waits for them before reading them: they can be huge."""

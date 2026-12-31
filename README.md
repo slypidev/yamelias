@@ -383,7 +383,7 @@ yamelias serve --experiments-dir experiments   # only the runs that already exis
 yamelias serve workflow.yml --check --json     # check the settings without starting
 ```
 
-It opens a page with the diagram of a `jobs:` workflow, the state of each job as it runs, transfers, logs, errors, the leaderboard and the HTML reports. Nothing else has to be installed. The page never edits YAML files.
+It opens a page with the diagram of a `jobs:` workflow, the state of each job as it runs, transfers, logs, errors, the leaderboard and the HTML reports. Nothing else has to be installed. The page itself does not edit YAML files yet; programs can, with the [editor API](#editing-a-workflow-through-the-api).
 
 - **Signing in:** the command prints a link that signs you in. Programs can send `Authorization: Bearer <token>` to `/api/overview`, `/api/workflow` and `/api/runs/<workflow>/<run_id>`. Set your own token with `--token`.
 - **Who can connect:** only this machine. `--host 0.0.0.0 --allow-lan` opens it to the network. Whoever has the token can then run your workflow, and traffic is not encrypted, so use it only on networks you trust.
@@ -391,6 +391,22 @@ It opens a page with the diagram of a `jobs:` workflow, the state of each job as
 - **Resuming:** it uses the workflow given to the command, or the copy saved in the run when there is none. That copy does not work for workflows that use templates by a relative path: give the workflow file for those.
 
 ---
+
+### Editing a workflow through the API
+
+`yamelias serve workflow.yml` can also read, check and save that one file. These addresses need the token, like the others:
+
+| Address | What it does |
+| :--- | :--- |
+| `GET /api/editor/catalog` | The steps, their ports, the JSON schema of their settings and the `llm` presets. |
+| `GET /api/editor/workflow` | The YAML text, the same workflow as a graph, its errors, its `revision` and its layout. |
+| `POST /api/editor/validate` | Checks `{graph}` or `{yaml_text}` and returns the resulting YAML. Writes nothing. |
+| `POST /api/editor/save` | Saves `{base_revision, graph or yaml_text, layout?}`. |
+| `POST /api/editor/layout` | Saves only `{layout}`: where each box is drawn, in `workflow.layout.json`. |
+
+- **Your YAML stays yours:** saving a graph only rewrites what changed. Comments, blank lines, quotes and anchors elsewhere are kept (positions and new text come from `ruamel.yaml`).
+- **No lost changes:** if the file changed since `base_revision`, for example because an agent edited it, the answer is `409` (`YAM-DAT-008`) and nothing is written.
+- **Plugins:** the API never changes `plugins:` (`403`, `YAM-SEC-004`). Edit that section in the file.
 
 ### Running jobs on several machines
 
@@ -677,7 +693,7 @@ Allow-list it under `plugins.enabled: [word_count]` in a `jobs:` workflow (inclu
 - **No plaintext secrets**: literal `password` values in YAML fail pre-flight (`YAM-CFG-003`), and `manifest.json` / Colab bundles always use `redact_config`.
 - **Single-read SHA-256 model integrity**: `yamelias predict` reads `.joblib` bytes once, checks SHA-256 against the trusted `manifest.json` before unpickling from memory (eliminating TOCTOU drift). *Never load a `.joblib` + `manifest.json` pair from an untrusted third party.*
 - **Strict plugin allowlist**: `yamelias plugins list` and `PluginRegistry` never call `EntryPoint.load()` unless the plugin is explicitly allow-listed in `plugins.enabled`.
-- **Closed web monitor**: `yamelias serve` listens only on this machine unless `--allow-lan` is given, needs a token, refuses requests from other sites, never edits files chosen by the browser, and shows reports in a sandbox that cannot reach the server.
+- **Closed web monitor**: `yamelias serve` listens only on this machine unless `--allow-lan` is given, needs a token, refuses requests from other sites, never edits files chosen by the browser (the editor API only writes the workflow given to the command and its `.layout.json`, and never its `plugins:`), and shows reports in a sandbox that cannot reach the server.
 - **XSS-safe standalone reports**: Jinja2 `select_autoescape()` is enabled across all HTML templates, merged iframes run under `sandbox="allow-scripts"` (without `allow-same-origin`), and reports open without a server. Their text, numbers and tables work offline; the interactive charts (Plotly and pyLDAvis) load their scripts from the internet.
 
 ---
