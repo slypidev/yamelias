@@ -1,10 +1,11 @@
 // Web monitor. Every value that comes from a file is written as text, never as HTML.
 
 const $ = (id) => document.getElementById(id);
-const FINAL = new Set(["ok", "failed", "cancelled", "unreadable"]);
+const FINAL = new Set(["ok", "failed", "cancelled", "unreadable", "awaiting_handover"]);
 const STATE_WORDS = {
   ok: "Done", cached: "Reused", running: "Running", failed: "Failed", cancelled: "Cancelled",
   queued: "Queued", pending: "Starting", skipped: "Skipped", waiting: "Not started", unreadable: "Unreadable",
+  awaiting_handover: "Waiting for Colab",
 };
 const NODE = { width: 212, height: 56 };
 const GAP = { rank: 112, lane: 22, frame: 14, title: 28 };
@@ -69,10 +70,12 @@ class ApiError extends Error {
   }
 }
 
+/** Send a file as it is, or anything else as JSON. */
 async function api(path, body) {
+  const file = body instanceof Blob;
   const options = body === undefined
     ? {}
-    : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+    : { method: "POST", headers: { "Content-Type": file ? "application/octet-stream" : "application/json" }, body: file ? body : JSON.stringify(body) };
   let reply;
   try {
     reply = await fetch(path, options);
@@ -357,7 +360,7 @@ const statusOf = (job) => state.run?.jobs[job]?.status || (state.run && FINAL.ha
 
 function groupStatus(jobs) {
   const found = jobs.map(statusOf);
-  for (const status of ["failed", "running", "cancelled", "queued"]) if (found.includes(status)) return status;
+  for (const status of ["failed", "running", "cancelled", "awaiting_handover", "queued"]) if (found.includes(status)) return status;
   if (found.every((status) => status === "cached")) return "cached";
   if (found.every((status) => ["ok", "cached"].includes(status))) return "ok";
   if (found.some((status) => ["ok", "cached"].includes(status)) && !FINAL.has(state.run?.status)) return "running";
@@ -748,6 +751,36 @@ function allJobsPanel() {
   ];
 }
 
+// Colab free: a person carries the bundle there and the results back. The chosen file survives a redraw of the panel.
+const handover = { key: null, file: null, sending: false };
+
+async function uploadResults() {
+  const { selected, job } = state;
+  handover.sending = true;
+  renderPanel();
+  const reply = await act(`${runPath(selected)}/jobs/${encodeURIComponent(job)}/colab-results`, handover.file);
+  Object.assign(handover, { sending: false, file: reply ? null : handover.file });
+  if (isSelected(selected)) openStream();
+}
+
+function colabPanel(job) {
+  const key = JSON.stringify([state.selected, state.job]);
+  if (handover.key !== key && !handover.sending) Object.assign(handover, { key, file: null });
+  const { file, sending } = handover;
+  const send = h("button", { type: "button", "data-key": "colab-upload", disabled: !file || sending, onclick: uploadResults },
+    sending ? "Uploading" : "Upload Colab results");
+  return h("section", {},
+    h("h3", {}, "Run it on Colab"),
+    h("p", {}, "Extract ", h("code", {}, job.colab_notebook), " from the bundle, open it in Google Colab and choose Run all. Then upload its results here, and resume the run."),
+    h("p", {}, h("a", { href: `${runPath(state.selected)}/jobs/${encodeURIComponent(state.job)}/colab-bundle`, download: "colab_bundle.tar.gz", "data-key": "colab-bundle" }, "Download Colab bundle")),
+    h("p", {}, h("label", {}, "Results file ", h("input", {
+      type: "file", accept: ".gz,.zip", "data-key": "colab-file", disabled: sending,
+      onchange: (event) => { handover.file = event.target.files[0] || null; renderPanel(); },
+    }))),
+    file && h("p", {}, `Chosen: ${file.name} (${fileSize(file.size)})`),
+    send);
+}
+
 function jobPanel() {
   const { run, graph, job: id } = state;
   if (!id) return allJobsPanel();
@@ -764,6 +797,7 @@ function jobPanel() {
     h("button", { class: "link", type: "button", "data-key": "all-jobs", onclick: () => { state.job = null; render(); } }, "All jobs"),
     h("h2", { class: "mono" }, id),
     job?.error && problem(job.error),
+    job?.colab_bundle_available && colabPanel(job),
     facts([
       ["State", badge(statusOf(id))],
       ["Step", job?.step || node?.step],

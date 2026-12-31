@@ -8,10 +8,11 @@ import os
 import re
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from yamelias.cli.hub import DEFAULT_LEASE_SECONDS, WorkerHub
 from yamelias.cli.workflow_runner import (
@@ -19,6 +20,15 @@ from yamelias.cli.workflow_runner import (
     _load_runnable_workflow,
     load_workflow_for_inventory,
     run_workflow,
+)
+from yamelias.colab.handover import (
+    BUNDLE_ARCHIVE,
+    BUNDLE_DIR,
+    MAX_RESULTS_BYTES,
+    check_importable,
+    import_colab_results,
+    pending_ticket,
+    show_handovers,
 )
 from yamelias.core.cache import runs_root, safe_job_relpath
 from yamelias.core.errors import DataError, StepExecutionError, YameliasError
@@ -30,6 +40,7 @@ from yamelias.core.workflow import ValidatedWorkflow, load_and_validate_workflow
 MAX_LOG_BYTES = 64 * 1024
 MAX_ROWS = 500
 MAX_RUNS = 200
+MAX_COLAB_UPLOAD_BYTES = MAX_RESULTS_BYTES
 REPORT_SUFFIXES = (".html", ".htm")
 _SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _UNSAFE_CHARS = frozenset('/\\:\x00')
@@ -355,7 +366,7 @@ class MonitorState:
         """Return everything the inspector shows about one run, except its logs."""
         run_dir = self.run_dir(workflow, run_id)
         active = self.is_active(run_dir)
-        summary = _summarize(run_dir)
+        summary = show_handovers(_summarize(run_dir))
         manifest = _read_json(resolve_inside(run_dir, "manifest.json"))
         states = manifest.get("jobs") or {}
         if summary["status"] not in {"running", "pending"}:
@@ -391,7 +402,9 @@ class MonitorState:
         """List the HTML reports inside a run, placing merged reports first."""
         folders = {("jobs", *safe_job_relpath(jid).parts): jid for jid in jobs}
         found = []
-        for folder, _, files in os.walk(run_dir):
+        for folder, inside, files in os.walk(run_dir):
+            if BUNDLE_DIR in inside:  # it only has copies of the inputs of a job
+                inside.remove(BUNDLE_DIR)
             for name in files:
                 parts = (Path(folder) / name).relative_to(run_dir).parts
                 if not name.lower().endswith(REPORT_SUFFIXES):
@@ -413,14 +426,54 @@ class MonitorState:
             raise _not_found("That report")
         return path
 
-    def job_logs(self, workflow: str, run_id: str, job_id: str) -> dict[str, Any]:
-        """Return the end of the logs of one job, which are empty until it starts."""
+    def _job_dir(self, workflow: str, run_id: str, job_id: str) -> tuple[Path, Path]:
+        """Return the folders of a run and of one of its jobs. The second one may not exist."""
         run_dir = self.run_dir(workflow, run_id)
         try:
             relative = safe_job_relpath(job_id)
         except YameliasError as exc:
             raise WebError(403, "YAM-SEC-004", "That job id is not a safe path.") from exc
-        job_dir = resolve_inside(run_dir, "jobs", *relative.parts)
+        return run_dir, resolve_inside(run_dir, "jobs", *relative.parts)
+
+    def colab_bundle(self, workflow: str, run_id: str, job_id: str) -> Path:
+        """Return the bundle of a job that waits for a person to run it on Colab."""
+        _, job_dir = self._job_dir(workflow, run_id, job_id)
+        if pending_ticket(job_dir) is None:
+            raise _not_found(f"A Colab bundle of job '{job_id}'")
+        return resolve_inside(job_dir, BUNDLE_ARCHIVE)
+
+    def check_colab_results(self, workflow: str, run_id: str, job_id: str) -> None:
+        """Refuse results that nobody waits for, before receiving them."""
+        run_dir, _ = self._job_dir(workflow, run_id, job_id)
+        try:
+            check_importable(run_dir, job_id)
+        except StepExecutionError as exc:
+            raise WebError(409, exc.code, exc.cause, origin=exc.origin, hint=exc.hint) from exc
+
+    def import_colab_results(self, workflow: str, run_id: str, job_id: str, stream: BinaryIO, length: int) -> dict[str, Any]:
+        """Receive the results that a person brought from Colab, check them and finish the job."""
+        run_dir, job_dir = self._job_dir(workflow, run_id, job_id)
+        archive = job_dir / f".colab_upload_{uuid.uuid4().hex[:12]}"
+        try:
+            with archive.open("xb") as fh:
+                while length > 0:
+                    chunk = stream.read(min(length, 1024 * 1024))
+                    if not chunk:
+                        raise ConnectionError("The browser disconnected before the end of its upload.")
+                    fh.write(chunk)
+                    length -= len(chunk)
+            done = import_colab_results(run_dir, job_id, archive)
+        except StepExecutionError as exc:
+            raise WebError(409, exc.code, exc.cause, origin=exc.origin, hint=exc.hint) from exc
+        except DataError as exc:
+            raise WebError(400, exc.code, exc.cause, origin=exc.origin, hint=exc.hint) from exc
+        finally:
+            archive.unlink(missing_ok=True)
+        return {"job_id": job_id, "job_status": done.status, "error": done.error}
+
+    def job_logs(self, workflow: str, run_id: str, job_id: str) -> dict[str, Any]:
+        """Return the end of the logs of one job, which are empty until it starts."""
+        run_dir, job_dir = self._job_dir(workflow, run_id, job_id)
         if not job_dir.is_dir() and job_id not in _summarize(run_dir)["jobs"]:
             raise _not_found(f"Job '{job_id}'")
         return {

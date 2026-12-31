@@ -14,6 +14,17 @@ from typing import Any
 
 import yaml
 
+from yamelias.colab.handover import (
+    AWAITING,
+    BUNDLE_ARCHIVE,
+    ColabFreeExecutor,
+    Ticket,
+    announce_handover,
+    handed_over,
+    load_ticket,
+    save_ticket,
+)
+from yamelias.colab.paid import CHECKPOINT_DIR, CHECKPOINT_NOTE, ColabPaidExecutor
 from yamelias.core.cache import (
     SemanticCache,
     cache_root,
@@ -48,7 +59,7 @@ from yamelias.core.registry import StepDescriptor
 from yamelias.core.workflow import ExpandedJob, ValidatedWorkflow, load_and_validate_workflow
 
 # With these errors the machine was the problem, so a retry goes to another one if it can.
-_MACHINE_ERRORS = frozenset({"YAM-RUN-019", "YAM-RUN-020", "YAM-CFG-016"})
+_MACHINE_ERRORS = frozenset({"YAM-RUN-019", "YAM-RUN-020", "YAM-RUN-023", "YAM-CFG-016"})
 
 
 def open_inventory(inventory: InventoryConfig | str | Path | None, limit: str | None) -> InventoryConfig | None:
@@ -58,6 +69,13 @@ def open_inventory(inventory: InventoryConfig | str | Path | None, limit: str | 
             code="YAM-CFG-012", origin="--limit", cause="'--limit' needs an inventory.", hint="Pass it with -i inventory.yml."
         )
     return load_inventory(inventory) if isinstance(inventory, str | Path) else inventory
+
+
+def colab_backends(inventory: InventoryConfig) -> dict[str, Executor]:
+    """Return the executors of the kinds of Colab that the inventory has."""
+    kinds = {machine.kind for machine in inventory.machines.values()}
+    known: dict[str, Executor] = {"colab_free": ColabFreeExecutor(), "colab_paid": ColabPaidExecutor(inventory)}
+    return {kind: executor for kind, executor in known.items() if kind in kinds}
 
 
 def load_workflow_for_inventory(
@@ -203,6 +221,19 @@ def _cache_key(
     )
 
 
+def _handover_key(job: ExpandedJob, digests: dict[str, Any], random_state: int) -> str:
+    """Identify what a job does, whatever machine runs it: Colab rarely declares what a cache key needs."""
+    return compute_semantic_cache_key(
+        step_name=job.step,
+        step_version="handover",
+        with_config=job.with_config,
+        input_digests=digests,
+        random_state=random_state,
+        library_versions={},
+        redact_samples=job.redact_samples,
+    )
+
+
 def _preview_input_digests(
     job: ExpandedJob,
     spec: StepDescriptor,
@@ -215,6 +246,33 @@ def _preview_input_digests(
         return _job_digests(job, spec, staged)
     except Exception:
         return None
+
+
+def _previewed_ticket(
+    job: ExpandedJob,
+    run_dir: Path,
+    digests: dict[str, Any] | None,
+    prev: dict[str, Any] | None,
+    wf: ValidatedWorkflow,
+    assignment: MachineAssignment | None,
+) -> Ticket | None:
+    if prev is None or digests is None:
+        return None
+    key = _handover_key(job, digests, wf.config.runtime.random_state)
+    return _usable_ticket(run_dir / "jobs" / safe_job_relpath(job.job_id), key, prev, assignment)
+
+
+def _usable_ticket(
+    job_dir: Path, key: str, prev: dict[str, Any] | None, assignment: MachineAssignment | None
+) -> Ticket | None:
+    """Return the ticket of a job that Colab already did, or that still waits there while its machine is the same."""
+    ticket = handed_over(job_dir, key)
+    if ticket is None:
+        return None
+    if ticket.state == "imported":
+        done = prev is not None and prev.get("status") in {"ok", "cached"} and _outputs_exist(prev.get("outputs") or {})
+        return ticket if done else None
+    return ticket if assignment is not None and assignment.kind == "colab_free" else None
 
 
 def plan_workflow_run(
@@ -231,16 +289,14 @@ def plan_workflow_run(
     """
     machines = open_inventory(inventory, limit)
     wf = _load_runnable_workflow(workflow_path, check_files=True, inventory=machines)
-    router = DispatchRouter(machines, limit=limit) if machines else None
+    router = DispatchRouter(machines, limit=limit, backends=colab_backends(machines)) if machines else None
     assignments = router.plan(wf) if router else {}
     steps = wf.steps
     device_class = resolve_device_class(wf.config.runtime.device)
     cache = SemanticCache(cache_root(wf.config.runtime.experiments_dir))
     overwatch = ArtifactOverwatch(matrix_groups=wf.matrix_groups)
 
-    prev_jobs: dict[str, dict[str, Any]] = {}
-    if resume_run_id is not None:
-        _, prev_jobs = _load_resume_state(wf, resume_run_id)
+    run_dir, prev_jobs = _load_resume_state(wf, resume_run_id)
 
     known_outputs: dict[str, dict[str, Any]] = {}
     plan_jobs: list[dict[str, Any]] = []
@@ -255,9 +311,16 @@ def plan_workflow_run(
         cache_key = _cache_key(job, spec, digests, wf=wf, device_class=device_class, environment=environment)
         prev = prev_jobs.get(jid)
         action, reason = "execute", "not cached"
+        ticket = _previewed_ticket(job, run_dir, digests, prev, wf, assignments.get(jid))
         if upstream_invalid:
             action = "invalidated" if prev else "execute"
             reason = "upstream dependency invalidated"
+            invalidated.add(jid)
+        elif ticket is not None and ticket.state == "imported":
+            action, reason = "cached", "results imported from Colab"
+            known_outputs[jid] = dict(prev.get("outputs") or {})
+        elif ticket is not None:
+            action, reason = AWAITING, "waiting for its results from Colab"
             invalidated.add(jid)
         elif not spec.cacheable:
             action, reason = "execute", "step is not cacheable"
@@ -330,6 +393,22 @@ def _submit_job(
         return _fail_attempt(spec, exc, event_log), spec
 
 
+def _clear_job_dir(job_dir: Path) -> None:
+    """Remove any hardlinked file, so that running a job again never changes .cache or other runs (C3).
+
+    Checkpoints copied from Colab were paid for and are nowhere else, so they stay.
+    """
+    if (job_dir / CHECKPOINT_DIR / CHECKPOINT_NOTE).is_file():
+        for item in list(job_dir.iterdir()):
+            if item.is_dir() and item.name != CHECKPOINT_DIR:
+                shutil.rmtree(item)
+            elif not item.is_dir():
+                item.unlink()
+    elif job_dir.exists():
+        shutil.rmtree(job_dir)
+    job_dir.mkdir(parents=True, exist_ok=True)
+
+
 def _execute_with_retries(
     job: ExpandedJob,
     *,
@@ -355,10 +434,7 @@ def _execute_with_retries(
     }
     avoid: set[str] = set()
     for attempt in range(1, job.retries + 2):
-        # Clear any previously hardlinked files so re-execution never mutates .cache or other runs (C3).
-        if job_dir.exists():
-            shutil.rmtree(job_dir)
-        job_dir.mkdir(parents=True, exist_ok=True)
+        _clear_job_dir(job_dir)
         spec = JobSpec(
             job_id=job.job_id,
             step=job.step,
@@ -386,7 +462,7 @@ def _execute_with_retries(
         result, spec = _submit_job(
             spec, resolved_inputs, cache_key=place.cache_key, executor=executor, event_log=event_log, cancel_event=cancel_event
         )
-        if result.status in {"ok", "cancelled"}:
+        if result.status in {"ok", "cancelled", AWAITING}:
             break
         if spec.target_machine and (result.error or {}).get("code") in _MACHINE_ERRORS:
             avoid.add(spec.target_machine)
@@ -433,6 +509,9 @@ class _Placement:
         return _cache_key(
             self._job, self._spec, self._digests, wf=self._wf, device_class=self._device_class, environment=environment
         )
+
+    def handover_key(self) -> str:
+        return _handover_key(self._job, self._digests, self._wf.config.runtime.random_state)
 
     def assign(self, avoid: Collection[str]) -> MachineAssignment | None:
         if self._router is None:
@@ -522,6 +601,30 @@ def _try_cache_or_resume(
     return None
 
 
+def _continue_handover(
+    ticket: Ticket, job: ExpandedJob, job_dir: Path, prev_job: dict[str, Any], event_log: EventLog
+) -> dict[str, Any]:
+    """Use the results that came from Colab, or keep waiting for them with the same bundle."""
+    if ticket.state == "pending":
+        announce_handover(event_log, job_dir.resolve(), ticket)
+        return _awaiting_state(ticket, job_dir)
+    outputs = dict(prev_job["outputs"])
+    data = {"outputs": outputs, "source": "colab", **({"cache_key": ticket.cache_key} if ticket.cache_key else {})}
+    event_log.emit("cached", job_id=job.job_id, step=job.step, data=data)
+    return {"status": "cached", "step": job.step, "cache_key": ticket.cache_key, "outputs": outputs}
+
+
+def _awaiting_state(ticket: Ticket, job_dir: Path) -> dict[str, Any]:
+    bundle = str(job_dir.resolve() / BUNDLE_ARCHIVE)
+    return {"status": AWAITING, "step": ticket.step, "bundle": bundle, "notebook": ticket.notebook, "attempt_id": ticket.attempt_id}
+
+
+def _start_waiting(ticket: Ticket, job_dir: Path, known: dict[str, Any]) -> dict[str, Any]:
+    """Add to the ticket what the import needs and only the runner knows."""
+    save_ticket(job_dir, ticket.model_copy(update=known))
+    return _awaiting_state(ticket, job_dir)
+
+
 def _run_one_job(
     job: ExpandedJob,
     *,
@@ -560,6 +663,13 @@ def _run_one_job(
         job, spec, staged, wf=wf, device_class=device_class, executor=executor, assignments=assignments
     )
     cache_key = place.reusable_key(prev_job, cache if use_cache else None)
+    ticket = _usable_ticket(job_dir, place.handover_key(), prev_job, assignments.get(job.job_id))
+    if ticket is not None:
+        state = _continue_handover(ticket, job, job_dir, prev_job or {}, event_log)
+        if "outputs" in state:
+            produced[job.job_id] = state["outputs"]
+            return {**state, "tainted": staged.tainted}, _load_job_leaderboard_rows(job_dir, job.job_id), False
+        return state, [], False
     cached = _try_cache_or_resume(
         job,
         run_id=run_id,
@@ -608,6 +718,9 @@ def _run_one_job(
             )
         state = {"status": "ok", "step": job.step, "cache_key": cache_key, "outputs": res.outputs, "tainted": staged.tainted}
         return {**state, **ran_on}, res.leaderboard_rows, False
+    if res.status == AWAITING and (ticket := load_ticket(job_dir)) is not None:
+        known = {"resume_key": place.handover_key(), "use_cache": use_cache and spec.cacheable, "plugins": wf.active_plugins}
+        return {**_start_waiting(ticket, job_dir, known), **ran_on}, [], False
     if res.status == "cancelled":
         return {"status": "cancelled", "step": job.step, "error": res.error, **ran_on}, [], False
     return {"status": "failed", "step": job.step, "error": res.error, **ran_on}, [], not job.continue_on_error
@@ -670,7 +783,7 @@ def _open_run_executor(
     if inventory is None:
         return executor if executor is not None else LocalProcessExecutor()
     local = {"local": executor} if executor is not None else {}
-    return DispatchRouter(inventory, limit=limit, backends={**local, **(backends or {})})
+    return DispatchRouter(inventory, limit=limit, backends={**colab_backends(inventory), **local, **(backends or {})})
 
 
 def _init_workflow_run(
@@ -712,7 +825,7 @@ def _finish_run(
     manifest_path = _write_workflow_manifest(
         run_dir, wf=wf, run_id=run_id, run_status=run_status, job_states=job_states, leaderboard_path=lb_path, saved=saved
     )
-    final_event = {"ok": "run_finished", "failed": "run_failed", "cancelled": "run_cancelled"}[run_status]
+    final_event = {"failed": "run_failed", "cancelled": "run_cancelled"}.get(run_status, "run_finished")
     event_log.emit(final_event, status=run_status)
     write_latest_pointer(wf_root, run_id=run_id, run_dir=run_dir)
     return {
@@ -726,6 +839,19 @@ def _finish_run(
         "saved": saved,
         "jobs": job_states,
     }
+
+
+def _skipped_state(job: ExpandedJob, bad_deps: list[str], job_states: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    waiting = [dep for dep in bad_deps if job_states.get(dep, {}).get("status") == AWAITING]
+    reason = f"waiting for results from Colab: {waiting}" if waiting else f"upstream failed/skipped: {bad_deps}"
+    return {"status": "skipped", "step": job.step, "reason": reason}
+
+
+def _run_status(job_states: dict[str, dict[str, Any]], failed_blocking: list[str]) -> str:
+    states = {state["status"] for state in job_states.values()}
+    if "cancelled" in states:
+        return "cancelled"
+    return "failed" if failed_blocking else AWAITING if AWAITING in states else "ok"
 
 
 def run_workflow(
@@ -760,14 +886,13 @@ def run_workflow(
     redacted_reports: set[str] = set()
     job_states: dict[str, dict[str, Any]] = {}
     failed_blocking: list[str] = []
-    cancelled_any = False
     leaderboard_rows: list[dict[str, Any]] = []
 
     for jid in wf.execution_order:
         job = wf.jobs[jid]
         bad_deps = [d for d in wf.dependencies[jid] if job_states.get(d, {}).get("status") not in {"ok", "cached"}]
         if bad_deps:
-            job_states[jid] = {"status": "skipped", "step": job.step, "reason": f"upstream failed/skipped: {bad_deps}"}
+            job_states[jid] = _skipped_state(job, bad_deps, job_states)
             continue
         state, lb_rows, blocking_fail = _run_one_job(
             job,
@@ -794,10 +919,10 @@ def run_workflow(
             job, wf=wf, steps=steps, tainted_jobs=tainted_jobs, redacted_reports=redacted_reports
         ):
             redacted_reports.add(jid)
-        cancelled_any = cancelled_any or (state["status"] == "cancelled")
         if blocking_fail:
             failed_blocking.append(jid)
 
+    run_status = _run_status(job_states, failed_blocking)
     saved = (
         _promote_workflow_saves(
             wf,
@@ -810,10 +935,9 @@ def run_workflow(
             redacted_reports=redacted_reports,
             event_log=event_log,
         )
-        if (wf.config.save and not failed_blocking and not cancelled_any)
+        if (wf.config.save and run_status == "ok")
         else {}
     )
-    run_status = "cancelled" if cancelled_any else ("failed" if failed_blocking else "ok")
     return _finish_run(
         wf, run_dir=run_dir, wf_root=wf_root, run_status=run_status, job_states=job_states,
         leaderboard_rows=leaderboard_rows, saved=saved, event_log=event_log,

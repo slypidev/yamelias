@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from yamelias.cli.hub import DEFAULT_LEASE_SECONDS, MAX_UPLOAD_BYTES, HubError
 from yamelias.cli.step_command import json_text
-from yamelias.cli.web_state import MonitorState, WebError
+from yamelias.cli.web_state import MAX_COLAB_UPLOAD_BYTES, MonitorState, WebError
 from yamelias.cli.workflow_runner import load_workflow_for_inventory
 from yamelias.core.errors import ConfigError, StepExecutionError, YameliasError
 from yamelias.core.inventory import load_inventory
@@ -37,6 +37,10 @@ MAX_DRAIN_BYTES = 16 * 1024 * 1024
 # Anybody on the network can try tokens, so a short one is refused there.
 MIN_LAN_TOKEN = 16
 HEARTBEAT_SECONDS = 5.0
+
+JSON_TYPE = frozenset({"application/json"})
+# A form cannot send these, so a page of another site needs a permission that this server never gives.
+ARCHIVE_TYPES = frozenset({"application/gzip", "application/x-gzip", "application/zip", "application/octet-stream"})
 
 ASSETS = {
     "app.css": "text/css; charset=utf-8",
@@ -335,10 +339,10 @@ class _Handler(BaseHTTPRequestHandler):
         if origin is not None and not self.server.accepts_origin(origin, host):
             raise WebError(403, "YAM-SEC-003", "Requests from other sites are not allowed.")
 
-    def _check_post(self) -> None:
+    def _check_post(self, kinds: frozenset[str] = JSON_TYPE) -> None:
         """Refuse what a form or a page of another site could send."""
-        if self.headers.get("Content-Type", "").partition(";")[0].strip().lower() != "application/json":
-            raise WebError(403, "YAM-SEC-003", "Actions need `Content-Type: application/json`.")
+        if self.headers.get("Content-Type", "").partition(";")[0].strip().lower() not in kinds:
+            raise WebError(403, "YAM-SEC-003", f"This action needs `Content-Type: {' or '.join(sorted(kinds))}`.")
         if self.headers.get("Origin") is not None:
             return
         referer = self.headers.get("Referer")
@@ -473,11 +477,17 @@ class _Handler(BaseHTTPRequestHandler):
                 self._stream(workflow, run_id)
             case ["runs", workflow, run_id, "jobs", *job, "logs"] if job:
                 self._send_json(200, {"status": "ok", **state.job_logs(workflow, run_id, "/".join(job))})
+            case ["runs", workflow, run_id, "jobs", *job, "colab-bundle"] if job:
+                self._send_file(state.colab_bundle(workflow, run_id, "/".join(job)))
             case _:
                 raise WebError(404, "YAM-CFG-012", "Unknown address.")
 
     def _post(self) -> None:
         segments = self._segments()
+        match segments:
+            case ["api", "runs", workflow, run_id, "jobs", *job, "colab-results"] if job:
+                self._receive_colab_results(workflow, run_id, "/".join(job))
+                return
         if segments[:2] == ["api", "worker"]:
             self._post_worker(segments[2:])
             return
@@ -554,6 +564,28 @@ class _Handler(BaseHTTPRequestHandler):
                 raise WebError(404, "YAM-CFG-012", "Unknown address.")
         self._send_json(200, {"status": "ok", **reply})
 
+    def _drain(self, length: int) -> None:
+        """Read a refused upload if it is small, so that the client gets the reason and not a broken connection."""
+        if length > MAX_DRAIN_BYTES:
+            self.close_connection = True
+            return
+        while length > 0 and (chunk := self.rfile.read(min(length, 64 * 1024))):
+            length -= len(chunk)
+
+    def _receive_colab_results(self, workflow: str, run_id: str, job_id: str) -> None:
+        """Check who sends the results and whether a job waits for them before reading them: they can be huge."""
+        length = self._body_length(MAX_COLAB_UPLOAD_BYTES)
+        state = self.server.state
+        try:
+            self._check_source()
+            self._check_post(ARCHIVE_TYPES)
+            self._require_login()
+            state.check_colab_results(workflow, run_id, job_id)
+        except YameliasError:
+            self._drain(length)
+            raise
+        self._send_json(200, {"status": "ok", **state.import_colab_results(workflow, run_id, job_id, self.rfile, length)})
+
     def _receive_result(self, attempt_id: str) -> None:
         """Refuse a result that nobody waits for before reading it: it can be huge."""
         hub = self.server.state.hub
@@ -562,9 +594,7 @@ class _Handler(BaseHTTPRequestHandler):
             worker_id = self._worker_id()
             hub.check_current(worker_id, attempt_id)
         except (WebError, HubError):
-            if length <= MAX_DRAIN_BYTES:
-                while length > 0 and (chunk := self.rfile.read(min(length, 64 * 1024))):
-                    length -= len(chunk)
+            self._drain(length)
             raise
         sha256 = self.headers.get("X-Yamelias-SHA256", "")
         self._send_json(200, {"status": "ok", **hub.complete(worker_id, attempt_id, self.rfile, length, sha256)})
@@ -576,6 +606,19 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(os.fstat(fh.fileno()).st_size))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            shutil.copyfileobj(fh, self.wfile, 1024 * 1024)
+
+    def _send_file(self, path: Path) -> None:
+        """Send a file for the browser to save, never to show."""
+        with path.open("rb") as fh:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/gzip")
+            self.send_header("Content-Length", str(os.fstat(fh.fileno()).st_size))
+            self.send_header("Content-Disposition", f'attachment; filename="{path.name}"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
             self.end_headers()
             shutil.copyfileobj(fh, self.wfile, 1024 * 1024)
 

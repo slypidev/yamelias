@@ -328,6 +328,7 @@ colab:
 | `yamelias benchmark [--output-dir <dir>]` | Quick hardware and NLP throughput probe of this machine. |
 | `yamelias plugins list [--json]` | Inspect installed `yamelias.plugins` entry points safely without importing code. |
 | `yamelias colab pack <config.yml> --stage <stage>` | Generate redacted config, Parquet snapshot, and nbformat v4.5 notebook for Colab / `colab-mcp`. |
+| `yamelias colab import-results <run_dir> --job <job_id> --results <archive>` | Check the results of a workflow job that ran on Colab free, and add them to its run (`--json`). |
 | `yamelias-report merge <r1.html> <r2.html> ...` *(or `yamelias merge-reports`)* | Merge standalone HTML reports into a sandboxed viewer (`sandbox="allow-scripts"`). |
 | `yamelias-report compare <run_A> <run_B>` *(or `yamelias compare-runs`)* | Compare two runs (metric deltas, redacted config diff, input hashes) as HTML + JSON. |
 
@@ -347,6 +348,58 @@ It opens a page with the diagram of a `jobs:` workflow, the state of each job as
 - **Who can connect:** only this machine. `--host 0.0.0.0 --allow-lan` opens it to the network. Whoever has the token can then run your workflow, and traffic is not encrypted, so use it only on networks you trust.
 - **Stopping:** Ctrl+C also cancels the runs started from the page. Continue them later with Resume. Runs started in a terminal are shown, but only that terminal can cancel them.
 - **Resuming:** it uses the workflow given to the command, or the copy saved in the run when there is none. That copy does not work for workflows that use templates by a relative path: give the workflow file for those.
+
+---
+
+### Running jobs on several machines
+
+`runs_on:` in a `jobs:` workflow names a machine or a group of your private `inventory.yml`. Keep that file outside the repository.
+
+```yaml
+machines:
+  desktop:   {kind: worker, groups: [gpu], allow_private: true, capabilities: {gpu: true, extras: [llm]}}
+  notebook:  {kind: colab_free}
+  colab_pro: {kind: colab_paid, colab_accelerator: T4}   # T4, L4, G4, A100 or H100
+```
+
+```bash
+yamelias inventory check -i ~/inventory.yml
+yamelias run workflow.yml -i ~/inventory.yml --limit desktop --check   # which machine runs each job
+yamelias run workflow.yml -i ~/inventory.yml
+```
+
+Private data only goes to machines with `allow_private: true`. Colab can never be a `save:` target.
+
+**Workers** run the jobs of `yamelias serve workflow.yml -i ~/inventory.yml`. They connect to the server and open no port.
+
+```bash
+yamelias worker pair-token --hub <url> --token <server token> --worker-id desktop   # on the server: a token that works once
+yamelias worker pair --hub <url> --pairing-token <token> --name desktop             # on the other machine
+yamelias worker start --hub <url> --token <worker token>
+yamelias worker list --hub <url> --token <server token>                             # also: rename, revoke
+```
+
+**Colab free (`colab_free`)** does not allow automation, so you carry the files:
+
+1. The run prepares `colab_bundle.tar.gz` in the folder of the job and ends as `awaiting_handover`, with exit code 1 because it is not complete. Jobs that do not need that result still run.
+2. Extract `run_<job>_colab.ipynb` from the bundle, open it in Colab, choose **Run all**, and upload the bundle when asked. The bundle has the inputs, the code of yamelias and no tokens. Put tokens such as `HF_TOKEN` in Colab Secrets.
+3. Import the `colab_results.tar.gz` that it gives you, and resume the run:
+
+```bash
+yamelias colab import-results experiments/<workflow>/runs/<run_id> --job <job_id> --results colab_results.tar.gz
+yamelias run workflow.yml -i ~/inventory.yml --resume <run_id>
+```
+
+The job inspector of `yamelias serve` can also download the bundle and upload the results. Results that changed on the way, or that belong to an older attempt, are refused.
+
+**Colab paid (`colab_paid`)** is automatic. It needs Linux, macOS or WSL, because `google-colab-cli` does not work on Windows.
+
+- Install it with `pip install google-colab-cli`, and sign in once with `colab usage`.
+- A job starts only if you have compute units left. The run records a cost warning, and what the GPU spends per hour.
+- Each job gets its own runtime, which is closed at the end, also after errors, timeouts, cancellation or Ctrl+C. If closing cannot be confirmed, yamelias warns you: check `colab sessions`.
+- `checkpoint-*` folders that a job writes are copied to `checkpoints/` in its folder every 5 minutes. The `llm` step does not write checkpoints yet.
+- Tokens are not sent to Colab, so models that need one do not work there yet.
+- Custom steps from plugins cannot run on Colab.
 
 ---
 

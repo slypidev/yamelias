@@ -98,7 +98,11 @@ def validate_cmd(
     config_path: str, check_files: bool, inventory_path: str | None, limit: str | None, as_json: bool
 ) -> None:
     """Validate a pipeline or `jobs:` workflow YAML before executing any stage."""
-    from yamelias.cli.workflow_runner import load_workflow_for_inventory, open_inventory
+    from yamelias.cli.workflow_runner import (
+        colab_backends,
+        load_workflow_for_inventory,
+        open_inventory,
+    )
     from yamelias.core.config import read_config_file
     from yamelias.core.executor import DispatchRouter
     from yamelias.core.workflow import is_workflow_yaml
@@ -111,7 +115,7 @@ def validate_cmd(
             inventory = open_inventory(inventory_path, limit)
             wf = load_workflow_for_inventory(config_path, inventory, check_files=check_files)
             if inventory is not None:
-                plan = DispatchRouter(inventory, limit=limit).plan(wf)
+                plan = DispatchRouter(inventory, limit=limit, backends=colab_backends(inventory)).plan(wf)
                 machines.update({job_id: assigned.to_dict() for job_id, assigned in plan.items()})
             return "workflow", wf
         _reject_inventory_for_legacy(inventory_path, limit)
@@ -167,6 +171,15 @@ def validate_cmd(
         f"Valid config ({cfg.storage.backend} / write_mode={cfg.storage.write_mode}, "  # type: ignore[attr-defined]
         f"n_jobs={cfg.runtime.n_jobs}, enabled={enabled or ['none']})."  # type: ignore[attr-defined]
     )
+
+
+def _echo_handovers(result: dict[str, object]) -> None:
+    waiting = [(job_id, info) for job_id, info in result["jobs"].items() if info["status"] == "awaiting_handover"]  # type: ignore[attr-defined]
+    for job_id, info in waiting:
+        click.echo(f"Job '{job_id}' waits for you to run it on Colab: extract {info['notebook']} from {info['bundle']}, and run it there.", err=True)
+        click.echo(f'Then: yamelias colab import-results "{result["run_dir"]}" --job "{job_id}" --results colab_results.tar.gz', err=True)
+    if waiting:
+        click.echo(f"And continue with --resume {result['run_id']}", err=True)
 
 
 @cli.command("run", cls=_JsonCommand)
@@ -245,6 +258,7 @@ def run_cmd(
                 f"Workflow '{result['workflow']}' {result['run_id']} [{result['run_status']}]. Manifest: {result['manifest']}",
                 err=not run_ok,
             )
+            _echo_handovers(result)
         if not run_ok:
             sys.exit(1)
         return
@@ -269,9 +283,10 @@ def run_cmd(
 @click.option("--json", "as_json", is_flag=True, help="Output structured run status JSON.")
 def status_cmd(target: str, as_json: bool) -> None:
     """Inspect workflow run status, job states, transfers, and errors from events.jsonl."""
+    from yamelias.colab.handover import show_handovers
     from yamelias.core.events import summarize_run_events
 
-    summary = _run_cli_action("status", as_json, lambda: summarize_run_events(target))
+    summary = _run_cli_action("status", as_json, lambda: show_handovers(summarize_run_events(target)))
     if as_json:
         run_status = summary["status"]
         click.echo(json_text({"status": "ok", "run_status": run_status, **{k: v for k, v in summary.items() if k != "status"}}))
@@ -703,7 +718,7 @@ def worker_revoke_cmd(worker_id: str, hub_url: str, token: str, as_json: bool) -
 
 @cli.group("colab")
 def colab_group() -> None:
-    """Pack pipeline stages into private Google Colab notebooks (for colab-mcp or Colab UI)."""
+    """Pack pipeline stages into private Google Colab notebooks, and import the results of workflow jobs."""
 
 
 @colab_group.command("pack", cls=_JsonCommand)
@@ -744,6 +759,33 @@ def colab_pack_cmd(config_path: str, stage: str, output_dir: str, as_json: bool)
         f"Packed Colab bundle for '{bundle.stage}' at {bundle.bundle_dir} "
         f"(notebook: {bundle.notebook_path.name}). Open/run it via colab-mcp or Google Colab UI."
     )
+
+
+@colab_group.command("import-results", cls=_JsonCommand)
+@click.argument("run_dir", type=click.Path(exists=False))
+@click.option("--job", "job_id", required=True, help="Job of the workflow that ran on Colab.")
+@click.option("--results", "archive", required=True, type=click.Path(exists=False), help="The colab_results.tar.gz (or .zip) of the notebook.")
+@click.option("--json", "as_json", is_flag=True, help="Output structured JSON.")
+def colab_import_results_cmd(run_dir: str, job_id: str, archive: str, as_json: bool) -> None:
+    """Check the results of a job that you ran on Colab free, and add them to its run.
+
+    RUN_DIR is experiments/<workflow>/runs/<run_id>. Continue afterwards with `yamelias run <workflow.yml> --resume <run_id>`.
+    """
+    from pathlib import Path
+
+    from yamelias.colab.handover import import_colab_results
+
+    done = _run_cli_action("colab import-results", as_json, lambda: import_colab_results(run_dir, job_id, archive))
+    run_id = Path(run_dir).resolve().name
+    if as_json:
+        info = {"job_id": job_id, "run_id": run_id, "outputs": done.outputs, "metrics": done.metrics, "error": done.error}
+        click.echo(json_text({"status": done.status, **info}))
+    elif done.status == "ok":
+        click.echo(f"Imported the results of job '{job_id}'. Continue with --resume {run_id}")
+    else:
+        click.echo(f"Job '{job_id}' failed on Colab: [{done.error['code']}] {done.error['cause']}", err=True)  # type: ignore[index]
+    if done.status != "ok":
+        sys.exit(1)
 
 
 @cli.group("rag")
