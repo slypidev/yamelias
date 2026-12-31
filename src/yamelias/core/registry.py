@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import MutableMapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, MutableMapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
@@ -12,10 +14,17 @@ from yamelias.core.config import (
     LLMConfig,
     PreprocessingConfig,
     RAGConfig,
+    RuntimeConfig,
     TopicModelingConfig,
     WordcloudConfig,
 )
 from yamelias.core.errors import ConfigError
+
+# Input kinds that take several files, with the kinds of artifact that fit in them.
+LIST_PORT_ITEM_KINDS: dict[str, set[str]] = {
+    "file_list": {"file", "dataset"},
+    "html_report_list": {"html_report"},
+}
 
 
 class MergeReportsConfig(BaseModel):
@@ -37,6 +46,28 @@ class PortSpec:
 
 
 @dataclass(frozen=True)
+class StepRunContext:
+    """Everything a custom step receives. It writes its results inside ``job_dir``, an absolute path."""
+
+    job_id: str
+    job_dir: Path
+    config: Any  # an instance of the step's ``config_model``
+    inputs: dict[str, Any]  # slot -> path, or list of paths
+    runtime: RuntimeConfig
+    redact_samples: bool = False
+
+
+@dataclass(frozen=True)
+class StepRunResult:
+    """What a custom step returns. ``outputs`` maps each output port to files or folders inside ``job_dir``."""
+
+    outputs: dict[str, Any] = field(default_factory=dict)
+    metrics: dict[str, Any] = field(default_factory=dict)
+    leaderboard_rows: list[dict[str, Any]] = field(default_factory=list)
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class StepDescriptor:
     """Single source of truth for a step's config model, ports, extras, and telemetry metadata."""
 
@@ -52,6 +83,9 @@ class StepDescriptor:
     device_sensitive: bool = False
     supports_redaction: bool = False
     step_version: str = "1.0"
+    # Only custom steps have these. ``check_fn`` looks for problems without writing, in `yamelias step --check`.
+    run_fn: Callable[[StepRunContext], StepRunResult] | None = None
+    check_fn: Callable[[StepRunContext], dict[str, Any] | None] | None = None
 
 
 STEP_ORDER: tuple[str, ...] = (
@@ -219,7 +253,14 @@ WORKFLOW_EXTRA_STEPS: dict[str, StepDescriptor] = {
 def workflow_steps(
     *,
     registry: MutableMapping[str, StepDescriptor] | None = None,
+    extra_steps: Mapping[str, StepDescriptor] | None = None,
 ) -> dict[str, StepDescriptor]:
-    """Return all steps callable from ``jobs:`` workflows (pipeline stages + workflow utilities)."""
+    """Return all steps callable from ``jobs:`` workflows (pipeline stages + workflow utilities).
+
+    ``extra_steps`` are the custom steps of one workflow. They only go in the returned copy.
+    """
     base = BUILTIN_STEPS if registry is None else registry
-    return {**WORKFLOW_EXTRA_STEPS, **base}
+    steps = {**WORKFLOW_EXTRA_STEPS, **base}
+    for spec in (extra_steps or {}).values():
+        register_step(spec, registry=steps)
+    return steps

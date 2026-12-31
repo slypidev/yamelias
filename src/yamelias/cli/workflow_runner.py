@@ -21,6 +21,7 @@ from yamelias.core.cache import (
     resolve_device_class,
     runs_root,
     safe_job_relpath,
+    sha256_path,
     workflow_root,
     write_latest_pointer,
 )
@@ -29,8 +30,8 @@ from yamelias.core.events import EventLog, summarize_run_events
 from yamelias.core.executor import Executor, JobSpec, LocalProcessExecutor
 from yamelias.core.leaderboard import write_leaderboard_csv
 from yamelias.core.manifest import sha256_file
-from yamelias.core.overwatch import ArtifactOverwatch
-from yamelias.core.registry import workflow_steps
+from yamelias.core.overwatch import ArtifactOverwatch, StagedInputs
+from yamelias.core.registry import StepDescriptor
 from yamelias.core.workflow import ExpandedJob, ValidatedWorkflow, load_and_validate_workflow
 
 
@@ -92,15 +93,45 @@ def _load_job_leaderboard_rows(job_dir: Path, job_id: str) -> list[dict[str, Any
     return []
 
 
+def _digest_paths(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_digest_paths(item) for item in value]
+    if isinstance(value, dict):
+        return {name: _digest_paths(item) for name, item in value.items()}
+    return sha256_path(value)
+
+
+def _files_in_settings(value: Any, name: str = "with") -> dict[str, str]:
+    """Hash every setting that is the path of a file."""
+    if isinstance(value, dict | list):
+        inside = value.items() if isinstance(value, dict) else enumerate(value)
+        return {key: sha for part, item in inside for key, sha in _files_in_settings(item, f"{name}.{part}").items()}
+    try:
+        return {name: sha256_path(value)} if isinstance(value, str) and Path(value).is_file() else {}
+    except (OSError, ValueError):  # a long text is not a path
+        return {}
+
+
+def _job_digests(job: ExpandedJob, spec: StepDescriptor, staged: StagedInputs) -> dict[str, Any]:
+    """Return the content hash of everything ``job`` reads, for its cache key."""
+    digests = {**staged.digests, **extract_with_file_digests(job.step, job.with_config)}
+    if spec.run_fn is not None:
+        # Nobody knows which settings of a custom step are files, and it can read outputs that hold several paths.
+        digests.update(_files_in_settings(job.with_config))
+        digests.update({k: _digest_paths(v) for k, v in staged.resolved.items() if isinstance(v, list | dict)})
+    return digests
+
+
 def _preview_input_digests(
     job: ExpandedJob,
+    spec: StepDescriptor,
     produced_outputs: dict[str, dict[str, Any]],
     overwatch: ArtifactOverwatch,
 ) -> dict[str, Any] | None:
     """Compute input digests for ``--check``; returns None if any upstream output is not yet known."""
     try:
         staged = overwatch.stage_inputs(job, produced_outputs, event_log=None)
-        return {**staged.digests, **extract_with_file_digests(job.step, job.with_config)}
+        return _job_digests(job, spec, staged)
     except Exception:
         return None
 
@@ -113,7 +144,7 @@ def plan_workflow_run(
 ) -> dict[str, Any]:
     """Preview which workflow jobs will hit cache vs execute/invalidate without running compute."""
     wf = _load_runnable_workflow(workflow_path, check_files=True)
-    steps = workflow_steps()
+    steps = wf.steps
     device_class = resolve_device_class(wf.config.runtime.device)
     cache = SemanticCache(cache_root(wf.config.runtime.experiments_dir))
     overwatch = ArtifactOverwatch(matrix_groups=wf.matrix_groups)
@@ -130,7 +161,7 @@ def plan_workflow_run(
         job = wf.jobs[jid]
         spec = steps[job.step]
         upstream_invalid = any(dep in invalidated for dep in wf.dependencies[jid])
-        digests = None if upstream_invalid else _preview_input_digests(job, known_outputs, overwatch)
+        digests = None if upstream_invalid else _preview_input_digests(job, spec, known_outputs, overwatch)
         cache_key = (
             compute_semantic_cache_key(
                 step_name=job.step,
@@ -183,6 +214,7 @@ def plan_workflow_run(
         "workflow": wf.name,
         "resume_run_id": resume_run_id,
         "use_cache": use_cache,
+        "plugins": wf.active_plugins,
         "jobs": plan_jobs,
         "composite_groups": wf.composite_groups,
         "composite_outputs": wf.composite_outputs,
@@ -196,13 +228,19 @@ def _execute_with_retries(
     job_dir: Path,
     resolved_inputs: dict[str, Any],
     runtime_dump: dict[str, Any],
+    plugins_dump: dict[str, Any],
     cache_key: str | None,
     executor: Executor,
     event_log: EventLog,
     cancel_event: threading.Event | None,
 ) -> Any:
     timeout_s = job.timeout_minutes * 60.0 if job.timeout_minutes is not None else None
-    with_payload = {**job.with_config, "__runtime__": runtime_dump, "__redact_samples__": job.redact_samples}
+    with_payload = {
+        **job.with_config,
+        "__runtime__": runtime_dump,
+        "__redact_samples__": job.redact_samples,
+        "__plugins__": plugins_dump,
+    }
     last_result = None
     for attempt in range(1, job.retries + 2):
         # Clear any previously hardlinked files so re-execution never mutates .cache or other runs (C3).
@@ -246,6 +284,7 @@ def _write_workflow_manifest(
         "workflow": wf.name,
         "run_id": run_id,
         "status": run_status,
+        "plugins": wf.active_plugins,
         "execution_order": list(wf.execution_order),
         "jobs": job_states,
         "composite_groups": wf.composite_groups,
@@ -295,7 +334,7 @@ def _run_one_job(
     wf: ValidatedWorkflow,
     run_id: str,
     run_dir: Path,
-    spec: Any,
+    spec: StepDescriptor,
     device_class: str,
     runtime_dump: dict[str, Any],
     overwatch: ArtifactOverwatch,
@@ -319,7 +358,7 @@ def _run_one_job(
 
     if staged.tainted:
         tainted_jobs.add(job.job_id)
-    all_digests = {**staged.digests, **extract_with_file_digests(job.step, job.with_config)}
+    all_digests = _job_digests(job, spec, staged)
     cache_key = (
         compute_semantic_cache_key(
             step_name=job.step,
@@ -357,6 +396,7 @@ def _run_one_job(
         job_dir=job_dir,
         resolved_inputs=staged.resolved,
         runtime_dump=runtime_dump,
+        plugins_dump=wf.config.plugins.model_dump(mode="json"),
         cache_key=cache_key,
         executor=executor,
         event_log=event_log,
@@ -372,6 +412,7 @@ def _run_one_job(
                 outputs=res.outputs,
                 metrics=res.metrics,
                 leaderboard_rows=res.leaderboard_rows,
+                plugins=wf.active_plugins,
             )
         state = {"status": "ok", "step": job.step, "cache_key": cache_key, "outputs": res.outputs, "tainted": staged.tainted}
         return state, res.leaderboard_rows, False
@@ -456,7 +497,7 @@ def run_workflow(
     """Execute a validated ``jobs:`` workflow in 3-zone layout with Overwatch and caching."""
     wf, run_dir, wf_root, prev_jobs, event_log = _init_workflow_run(workflow_path, resume_run_id)
     run_id = run_dir.name
-    steps = workflow_steps()
+    steps = wf.steps
     exec_impl = executor if executor is not None else LocalProcessExecutor()
     cache = SemanticCache(cache_root(wf.config.runtime.experiments_dir))
     overwatch = ArtifactOverwatch(matrix_groups=wf.matrix_groups)

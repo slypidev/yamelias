@@ -9,6 +9,7 @@ from typing import NoReturn
 
 import click
 
+from yamelias.cli.plugin_step import plugin_step_cli
 from yamelias.cli.step_command import json_text
 from yamelias.core.config import load_and_validate_config
 from yamelias.core.errors import ConfigError, StepExecutionError, YameliasError
@@ -93,6 +94,7 @@ def validate_cmd(config_path: str, check_files: bool, as_json: bool) -> None:
                         "composite_groups": wf.composite_groups,  # type: ignore[attr-defined]
                         "composite_outputs": wf.composite_outputs,  # type: ignore[attr-defined]
                         "inputs": {k: v.model_dump() for k, v in wf.config.inputs.items()},  # type: ignore[attr-defined]
+                        "plugins": wf.active_plugins,  # type: ignore[attr-defined]
                         "save_targets": sorted(wf.config.save),  # type: ignore[attr-defined]
                     }
                 )
@@ -354,17 +356,24 @@ def predict_cmd(
         sys.exit(1)
 
 
+cli.add_command(plugin_step_cli)
+
+
 @cli.group("plugins")
 def plugins_group() -> None:
     """Inspect installed yamelias plugins without executing them."""
 
 
-@plugins_group.command("list")
-def plugins_list_cmd() -> None:
+@plugins_group.command("list", cls=_JsonCommand)
+@click.option("--json", "as_json", is_flag=True, help="Output structured JSON.")
+def plugins_list_cmd(as_json: bool) -> None:
     """List installed yamelias.plugins entry points safely (no code loaded)."""
     from yamelias.core.plugins import PluginRegistry
 
-    items = PluginRegistry.discover_available()
+    items = _run_cli_action("plugins list", as_json, PluginRegistry.discover_available)
+    if as_json:
+        click.echo(json_text({"status": "ok", "plugins": items}))
+        return
     if not items:
         click.echo("No external yamelias plugins installed.")
         return

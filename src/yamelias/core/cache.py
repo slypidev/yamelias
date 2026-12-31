@@ -308,6 +308,7 @@ class SemanticCache:
         outputs: dict[str, Any],
         metrics: dict[str, Any] | None = None,
         leaderboard_rows: list[dict[str, Any]] | None = None,
+        plugins: dict[str, str] | None = None,
     ) -> Path:
         """Persist job outputs into ``.cache/jobs/<cache_key>/`` with SHA-256 verification."""
         ed = self.entry_dir(cache_key)
@@ -344,6 +345,7 @@ class SemanticCache:
             "outputs_rel": rel_outputs,
             "metrics": dict(metrics or {}),
             "leaderboard_rows": list(leaderboard_rows or []),
+            "plugins": dict(plugins or {}),
             "artifact_hashes": artifact_hashes,
         }
         entry_file = ed / "cache_entry.json"
@@ -379,7 +381,7 @@ class SemanticCache:
         (target_dir / "leaderboard_rows.json").write_text(
             json.dumps(lb_rows, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
-        manifest_payload = {
+        manifest_payload: dict[str, Any] = {
             "schema_version": "1.0",
             "job_id": job_id or target_dir.name,
             "step": entry.get("step"),
@@ -389,6 +391,8 @@ class SemanticCache:
             "outputs": outputs,
             "artifacts": dict(entry.get("artifact_hashes") or {}),
         }
+        if entry.get("plugins"):
+            manifest_payload["plugins"] = dict(entry["plugins"])
         manifest_path = target_dir / "job_manifest.json"
         manifest_path.write_text(json.dumps(manifest_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         if "manifest" in outputs:

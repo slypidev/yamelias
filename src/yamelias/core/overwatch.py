@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +23,19 @@ class StagedInputs:
     digests: dict[str, Any]
     tainted: bool = False
     taint_sources: tuple[str, ...] = field(default_factory=tuple)
+
+
+def _digest_output_value(val: Any) -> str:
+    """Hash a single path or deterministically hash every file in a list/dict of output paths."""
+    if isinstance(val, str):
+        return sha256_path(val)
+    if isinstance(val, list):
+        nested = [_digest_output_value(item) for item in val]
+        return hashlib.sha256(json.dumps(nested, separators=(",", ":")).encode("utf-8")).hexdigest()
+    if isinstance(val, dict):
+        nested_map = {str(k): _digest_output_value(v) for k, v in sorted(val.items())}
+        return hashlib.sha256(json.dumps(nested_map, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return sha256_path(str(val))
 
 
 class ArtifactOverwatch:
@@ -73,7 +88,7 @@ class ArtifactOverwatch:
                         cause=f"Upstream job '{prod_id}' did not produce required output '{out_slot}'.",
                     )
                 val = prod_outs[out_slot]
-                digest = sha256_path(val) if isinstance(val, str) else sha256_path(str(val))
+                digest = _digest_output_value(val)
                 if event_log is not None:
                     event_log.emit(
                         "arrived_local",

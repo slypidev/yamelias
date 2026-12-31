@@ -311,8 +311,10 @@ colab:
 
 | Command | Purpose |
 | :--- | :--- |
-| `yamelias validate <config.yml> [--check-files]` | Validate YAML schema, env vars, sklearn combos, and input paths before execution. |
-| `yamelias run <config.yml> [--only <stage>] [--benchmark]` | Run all enabled stages or one isolated stage (`preprocessing`, `topic_modeling`, `classification`, `llm`, `rag`, `wordclouds`). `--benchmark` adds hardware and throughput results. |
+| `yamelias validate <config.yml> [--check-files] [--json]` | Validate a legacy pipeline or `jobs:` workflow (including composite templates and allowlisted plugins) before execution. |
+| `yamelias run <config.yml> [--only <stage>] [--check] [--resume <run>] [--no-cache] [--json]` | Run a legacy pipeline or a `jobs:` workflow with Overwatch staging, `.cache/` reuse, and `--resume`. `--check` previews cache hits without running compute. |
+| `yamelias status <run_dir_or_latest.json> [--json]` | Inspect workflow run status, job states, transfers, and errors from `events.jsonl`. |
+| `yamelias step <name> --enable-plugin <sel> [--input slot=path] [--output-dir <dir>]` | Run an allowlisted custom `step` plugin standalone (`--describe`, `--check`, `--set`, `--json`). |
 | `yamelias-preprocess --input <file> --output-dir <dir> [--set option=value]` | Clean and label files without a pipeline ([details](#using-one-step-on-its-own)). |
 | `yamelias-topic --input <file> --output-dir <dir> [--set option=value]` | Find the topics of each label without a pipeline ([details](#using-one-step-on-its-own)). |
 | `yamelias-classify --input <file> --output-dir <dir> [--set option=value]` | Train and compare text classifiers without a pipeline ([details](#using-one-step-on-its-own)). |
@@ -323,7 +325,7 @@ colab:
 | `yamelias rag query --index <dir>/index --question '...'` | Retrieve context from a saved index and answer (`--mode dense\|lexical\|hybrid`, `--top-k`, `--json`). |
 | `yamelias llm benchmark --base-model <id> [--adapter <dir>] (--prompt '...' \| --prompts <file>)` | Benchmark a base model, optionally against its LoRA/QLoRA adapter. |
 | `yamelias benchmark [--output-dir <dir>]` | Quick hardware and NLP throughput probe of this machine. |
-| `yamelias plugins list` | Inspect installed `yamelias.plugins` entry points safely without importing code. |
+| `yamelias plugins list [--json]` | Inspect installed `yamelias.plugins` entry points safely without importing code. |
 | `yamelias colab pack <config.yml> --stage <stage>` | Generate redacted config, Parquet snapshot, and nbformat v4.5 notebook for Colab / `colab-mcp`. |
 | `yamelias-report merge <r1.html> <r2.html> ...` *(or `yamelias merge-reports`)* | Merge standalone HTML reports into a sandboxed viewer (`sandbox="allow-scripts"`). |
 | `yamelias-report compare <run_A> <run_B>` *(or `yamelias compare-runs`)* | Compare two runs (metric deltas, redacted config diff, input hashes) as HTML + JSON. |
@@ -461,6 +463,37 @@ def register_strip_accents() -> PluginSpec:
 ```
 
 Enable it explicitly in YAML (`plugins.enabled: [strip_accents]`) and reference `"strip_accents"` in `config.transforms`.
+
+Custom workflow steps use `kind="step"` and return a `StepDescriptor` with a `run_fn(ctx: StepRunContext) -> StepRunResult`:
+
+```python
+from pydantic import BaseModel, ConfigDict
+from yamelias.core.plugins import PluginSpec
+from yamelias.core.registry import PortSpec, StepDescriptor, StepRunContext, StepRunResult
+
+class WordCountConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    column: str = "content"
+
+def run_word_count(ctx: StepRunContext) -> StepRunResult:
+    out = ctx.job_dir / "counts.json"
+    out.write_text('{"ok": true}\n', encoding="utf-8")
+    return StepRunResult(outputs={"counts": out}, metrics={"ok": 1})
+
+def register_word_count() -> PluginSpec:
+    desc = StepDescriptor(
+        name="word_count",
+        config_section="word_count",
+        config_model=WordCountConfig,
+        extras=(),
+        inputs=(PortSpec("data", "dataset"),),
+        outputs=(PortSpec("counts", "json"),),
+        run_fn=run_word_count,
+    )
+    return PluginSpec(name="word_count", kind="step", factory=lambda: desc, version="1.0.0")
+```
+
+Allow-list it under `plugins.enabled: [word_count]` in a `jobs:` workflow (including composite templates) or run it standalone with `yamelias step word_count --enable-plugin word_count --input data=corpus.parquet --output-dir out`.
 
 ---
 

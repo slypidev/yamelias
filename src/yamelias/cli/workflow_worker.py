@@ -15,6 +15,7 @@ from yamelias.core.config import (
     DatasetCleaningConfig,
     DatasetEntryConfig,
     LLMConfig,
+    PluginsConfig,
     PreprocessingConfig,
     RAGConfig,
     RuntimeConfig,
@@ -30,6 +31,8 @@ from yamelias.core.leaderboard import (
 )
 from yamelias.core.manifest import sha256_file
 from yamelias.core.options import validate_settings
+from yamelias.core.plugins import PluginRegistry, load_step_plugins, run_step_plugin
+from yamelias.core.registry import StepDescriptor, StepRunContext, workflow_steps
 
 
 def _write_settings(job_dir: Path, section: str, payload: dict[str, Any]) -> Path:
@@ -38,12 +41,12 @@ def _write_settings(job_dir: Path, section: str, payload: dict[str, Any]) -> Pat
     return path
 
 
-def _write_job_manifest(
+def write_job_manifest(
     job_dir: Path,
     *,
     job_id: str,
     step: str,
-    run_id: str,
+    run_id: str | None,
     attempt: int,
     outputs: dict[str, Any],
     extra: dict[str, Any] | None = None,
@@ -78,6 +81,7 @@ def _run_preprocessing_job(
     runtime: RuntimeConfig,
     *,
     redact_samples: bool = False,
+    plugin_registry: PluginRegistry | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     from yamelias.preprocessing.pipeline import run_preprocessing
     from yamelias.report.preprocessing import render_preprocessing_report
@@ -94,7 +98,9 @@ def _run_preprocessing_job(
             {"enabled": True, **rest, "datasets": [d.model_dump(mode="python") for d in datasets]},
         )
 
-    corpus_df, profiles = run_preprocessing(cfg, random_state=runtime.random_state, n_jobs=runtime.n_jobs)
+    corpus_df, profiles = run_preprocessing(
+        cfg, random_state=runtime.random_state, n_jobs=runtime.n_jobs, plugin_registry=plugin_registry
+    )
     corpus_path = job_dir / "corpus.parquet"
     corpus_df.to_parquet(corpus_path, index=False)
     settings_path = _write_settings(job_dir, "preprocessing", cfg.model_dump(mode="json"))
@@ -252,6 +258,26 @@ def _run_merge_reports_job(
     return {"report": str(merged)}, {"merged_count": len(report_paths)}, [], {}
 
 
+def _run_plugin_job(
+    spec: StepDescriptor,
+    job_id: str,
+    job_dir: Path,
+    with_cfg: dict[str, Any],
+    inputs: dict[str, Any],
+    runtime: RuntimeConfig,
+    *,
+    redact_samples: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    cfg = validate_settings(spec.config_model, with_cfg, origin=f"jobs.{job_id}.with")
+    job_dir = job_dir.resolve()
+    ctx = StepRunContext(job_id, job_dir, cfg, inputs, runtime, redact_samples)
+    provided = {"settings": str(job_dir / "settings.yml"), "manifest": str(job_dir / "job_manifest.json")}
+    result = run_step_plugin(spec, ctx, provided=provided)
+    _write_settings(job_dir, spec.name, cfg.model_dump(mode="json", by_alias=True))
+    extra = {"extra": result.extra} if result.extra else {}
+    return result.outputs, result.metrics, result.leaderboard_rows, extra
+
+
 def execute_job_request(req: dict[str, Any]) -> dict[str, Any]:
     """Execute one job request dict and return its structured ``job_result`` payload."""
     job_id = str(req["job_id"])
@@ -264,10 +290,15 @@ def execute_job_request(req: dict[str, Any]) -> dict[str, Any]:
     inputs = dict(req.get("resolved_inputs") or {})
     runtime = validate_settings(RuntimeConfig, with_cfg.pop("__runtime__", {}))
     redact_samples = bool(with_cfg.pop("__redact_samples__", False))
+    plugins_cfg = validate_settings(PluginsConfig, with_cfg.pop("__plugins__", {}), origin="plugins")
+    # Other built-in steps use no plugins, so their process does not even import them.
+    plugins, custom_steps = PluginRegistry(), {}
+    if step == "preprocessing" or step not in workflow_steps():
+        plugins, custom_steps = load_step_plugins(plugins_cfg)
 
     if step == "preprocessing":
         outputs, metrics, lb_rows, extra = _run_preprocessing_job(
-            job_dir, with_cfg, inputs, runtime, redact_samples=redact_samples
+            job_dir, with_cfg, inputs, runtime, redact_samples=redact_samples, plugin_registry=plugins
         )
     elif step == "classification":
         outputs, metrics, lb_rows, extra = _run_classification_job(
@@ -287,10 +318,16 @@ def execute_job_request(req: dict[str, Any]) -> dict[str, Any]:
         )
     elif step == "merge_reports":
         outputs, metrics, lb_rows, extra = _run_merge_reports_job(job_dir, inputs)
+    elif step in custom_steps:
+        outputs, metrics, lb_rows, extra = _run_plugin_job(
+            custom_steps[step], job_id, job_dir, with_cfg, inputs, runtime, redact_samples=redact_samples
+        )
     else:
         raise StepExecutionError(code="YAM-RUN-000", stage=step, origin=job_id, cause=f"Unsupported step '{step}'.")
 
-    manifest_path = _write_job_manifest(
+    if active := plugins.active_versions():
+        extra = {**extra, "plugins": active}
+    manifest_path = write_job_manifest(
         job_dir, job_id=job_id, step=step, run_id=run_id, attempt=attempt, outputs=outputs, extra=extra
     )
     (job_dir / "leaderboard_rows.json").write_text(

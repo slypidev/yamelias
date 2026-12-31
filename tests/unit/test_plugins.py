@@ -94,7 +94,7 @@ class TestPluginRegistry(unittest.TestCase):
             self.assertEqual(data["plugins"], {"custom_clean": "0.3.0"})
 
     def test_unwired_plugin_kinds_are_rejected(self):
-        for kind in ("step", "vectorizer", "model", "searcher", "splitter", "storage"):
+        for kind in ("vectorizer", "model", "searcher", "splitter", "storage"):
             with self.subTest(kind=kind):
                 ep = _FakeEntryPoint(
                     f"p_{kind}",

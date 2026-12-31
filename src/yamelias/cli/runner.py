@@ -22,7 +22,7 @@ from yamelias.core.config import (
     check_llm_data_file,
     load_and_validate_config,
 )
-from yamelias.core.errors import ConfigError
+from yamelias.core.errors import ConfigError, PluginError
 from yamelias.core.io import read_input_file
 from yamelias.core.leaderboard import (
     classification_leaderboard_rows,
@@ -529,6 +529,14 @@ def run_pipeline(
     registry = plugin_registry if plugin_registry is not None else PluginRegistry()
     if plugin_registry is None:
         registry.load_from_entry_points(cfg.plugins)
+    if step_plugins := registry.list_by_kind("step"):
+        names = ", ".join(p.name for p in step_plugins)
+        raise PluginError(
+            code="YAM-PLG-002",
+            origin="plugins",
+            cause=f"Step plugin(s) [{names}] cannot run in legacy single-pipeline mode.",
+            hint="Use a 'jobs:' workflow YAML or run standalone with 'yamelias step <name> --enable-plugin <name>'.",
+        )
 
     storage = StorageAdapter(cfg.storage)
     run_id = f"run_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}_{uuid.uuid4().hex[:6]}"

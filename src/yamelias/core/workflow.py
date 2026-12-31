@@ -6,11 +6,13 @@ import copy
 import itertools
 import re
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic_core import to_jsonable_python
 
 from yamelias.core.config import (
     DatasetCleaningConfig,
@@ -21,16 +23,14 @@ from yamelias.core.config import (
 )
 from yamelias.core.errors import ConfigError
 from yamelias.core.options import validate_settings
+from yamelias.core.plugins import load_step_plugins
+from yamelias.core.registry import LIST_PORT_ITEM_KINDS as _LIST_PORT_ITEM_KINDS
 from yamelias.core.registry import PortSpec, StepDescriptor, workflow_steps
 
 _LEGACY_STAGE_KEYS: frozenset[str] = frozenset(
     {"preprocessing", "wordclouds", "topic_modeling", "classification", "llm", "rag", "storage"}
 )
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_LIST_PORT_ITEM_KINDS: dict[str, set[str]] = {
-    "file_list": {"file", "dataset"},
-    "html_report_list": {"html_report"},
-}
 _SCALAR_COMPAT: dict[str, set[str]] = {
     "dataset": {"dataset", "file"},
     "settings": {"settings", "file"},
@@ -231,6 +231,9 @@ class ValidatedWorkflow:
     # Scoped id of each `workflow:` job -> every job inside it, and where each of its outputs comes from.
     composite_groups: dict[str, tuple[str, ...]] = field(default_factory=dict)
     composite_outputs: dict[str, dict[str, dict[str, str]]] = field(default_factory=dict)
+    # Every step this workflow can use, with those of its own plugins, and the version of each loaded plugin.
+    steps: dict[str, StepDescriptor] = field(default_factory=workflow_steps)
+    active_plugins: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -569,6 +572,9 @@ def _check_port_compatible(producer_kind: str, consumer_kind: str, *, origin: st
 
 
 def _validate_job_with(job: ExpandedJob, spec: StepDescriptor) -> None:
+    if spec.run_fn is not None:  # a custom step: its settings may be required
+        validate_settings(spec.config_model, job.with_config, origin=f"jobs.{job.job_id}.with")
+        return
     if not job.with_config:
         return
     if job.step == "preprocessing" and "config" in job.with_config and "datasets" not in job.with_config:
@@ -798,7 +804,8 @@ def _known_step(job: ExpandedJob, steps: dict[str, StepDescriptor]) -> StepDescr
         raise _config_error(
             f"jobs.{job.job_id}.step",
             f"Unknown workflow step '{job.step}'.",
-            f"Registered steps: {', '.join(sorted(steps))}.",
+            f"Registered steps: {', '.join(sorted(steps))}. "
+            "A step from a plugin must be listed under plugins.enabled in the top-level workflow.",
             code="YAM-CFG-001",
         )
     return steps[job.step]
@@ -883,19 +890,36 @@ def _parse_workflow(
     return cfg
 
 
+def _load_workflow_plugins(
+    config: PluginsConfig, entry_points: Iterable[Any] | None
+) -> tuple[dict[str, StepDescriptor], dict[str, str]]:
+    """Load the allow-listed plugins of a workflow. Return the steps it can use and the plugin versions."""
+    registry, custom = load_step_plugins(config, entry_points=entry_points)
+    steps = workflow_steps(extra_steps=custom)
+    preprocessors = [registry.fingerprint(spec) for spec in registry.list_by_kind("preprocessor")]
+    if preprocessors:
+        # They change the cleaned texts, so another version of a plugin must not reuse the cached ones.
+        clean = steps["preprocessing"]
+        steps["preprocessing"] = replace(clean, step_version="+".join([clean.step_version, *preprocessors]))
+    return steps, registry.active_versions()
+
+
 def validate_workflow_dict(
     raw: dict[str, Any],
     *,
     default_name: str = "workflow",
     check_files: bool = False,
     source_path: Path | None = None,
+    entry_points: Iterable[Any] | None = None,
 ) -> ValidatedWorkflow:
     """Validate an already-parsed workflow dictionary into an executable ``ValidatedWorkflow``.
 
     Composite ``workflow:`` jobs are replaced by the jobs of their template, with ids like ``bench/train``.
+    Only the plugins allow-listed under ``plugins:`` are loaded; ``entry_points`` replaces the installed ones.
     """
-    exp = _Expansion(steps=workflow_steps())
-    cfg = _parse_workflow(raw, exp.steps, default_name=default_name)
+    cfg = _parse_workflow(raw, workflow_steps(), default_name=default_name)
+    steps, active_plugins = _load_workflow_plugins(cfg.plugins, entry_points)
+    exp = _Expansion(steps=steps)
     source = source_path.resolve() if source_path else None
     scope = _Scope(
         cfg=cfg,
@@ -906,8 +930,11 @@ def validate_workflow_dict(
         bindings={slot: [{"from": "workflow", "input": slot}] for slot in cfg.inputs},
     )
     _expand_scope(scope, exp)
-    for job in exp.jobs.values():
+    for jid, job in exp.jobs.items():
         _validate_job_settings(job, exp.steps)
+        if exp.steps[job.step].run_fn is not None:
+            # YAML has values that JSON lacks, such as dates, and these settings travel to the worker as JSON.
+            exp.jobs[jid] = replace(job, with_config=to_jsonable_python(job.with_config))
     _scoped_outputs(scope, exp, origin="workflow")
     _check_given_inputs(exp, check_files=check_files)
     exp.jobs = {jid: _resolve_job_refs(job, exp) for jid, job in exp.jobs.items()}
@@ -928,6 +955,8 @@ def validate_workflow_dict(
         composite_outputs={
             cid: {slot: ref.model_dump(by_alias=True) for slot, ref in exp.outputs[cid].items()} for cid in exp.composites
         },
+        steps=exp.steps,
+        active_plugins=active_plugins,
     )
 
 
@@ -935,8 +964,15 @@ def load_and_validate_workflow(
     yaml_path: str | Path,
     *,
     check_files: bool = False,
+    entry_points: Iterable[Any] | None = None,
 ) -> ValidatedWorkflow:
     """Load UTF-8 YAML, expand env vars, reject mixed legacy sections, and validate the workflow DAG."""
     path = Path(yaml_path)
     raw = expand_env_vars(read_config_file(path))
-    return validate_workflow_dict(raw, default_name=path.stem, check_files=check_files, source_path=path.resolve())
+    return validate_workflow_dict(
+        raw,
+        default_name=path.stem,
+        check_files=check_files,
+        source_path=path.resolve(),
+        entry_points=entry_points,
+    )
