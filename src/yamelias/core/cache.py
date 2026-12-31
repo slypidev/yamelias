@@ -8,6 +8,9 @@ import json
 import os
 import re
 import shutil
+import threading
+import time
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -35,6 +38,28 @@ _STEP_CRITICAL_LIBS: dict[str, tuple[str, ...]] = {
     "rag": ("faiss-cpu", "sentence-transformers"),
 }
 _UNSAFE_DIR_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_ATOMIC_WRITE_LOCK = threading.Lock()
+
+
+def _atomic_write_text(target: Path, text: str) -> Path:
+    """Write ``text`` to ``target`` via a unique temp file and atomic replace (Windows/thread safe)."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        with _ATOMIC_WRITE_LOCK:
+            for attempt in range(10):
+                try:
+                    os.replace(tmp, target)
+                    return target
+                except PermissionError:
+                    if attempt == 9:
+                        raise
+                    time.sleep(0.005 * (attempt + 1))
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+    return target
 
 
 def workflow_root(experiments_dir: str | Path, workflow_name: str) -> Path:
@@ -78,17 +103,13 @@ def safe_job_relpath(job_id: str) -> Path:
 
 def write_latest_pointer(wf_root: Path, *, run_id: str, run_dir: Path) -> Path:
     """Atomically write a Windows-safe ``latest.json`` pointer for ``wf_root``."""
-    wf_root.mkdir(parents=True, exist_ok=True)
     target = wf_root / "latest.json"
-    tmp = wf_root / f".latest.{os.getpid()}.tmp"
     payload = {
         "run_id": run_id,
         "run_dir": str(run_dir.resolve()),
         "updated_at": datetime.now(UTC).isoformat(),
     }
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, target)
-    return target
+    return _atomic_write_text(target, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
 
 
 def sha256_path(path: str | Path) -> str:
@@ -350,10 +371,7 @@ class SemanticCache:
             "artifact_hashes": artifact_hashes,
         }
         entry_file = ed / "cache_entry.json"
-        tmp = ed / f".cache_entry.{os.getpid()}.tmp"
-        tmp.write_text(json.dumps(entry_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(tmp, entry_file)
-        return entry_file
+        return _atomic_write_text(entry_file, json.dumps(entry_payload, indent=2, ensure_ascii=False) + "\n")
 
     def materialize(
         self,

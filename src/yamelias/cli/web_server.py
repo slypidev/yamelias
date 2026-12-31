@@ -42,7 +42,7 @@ PAGE_CSP = (
 )
 REPORT_CSP = (
     "sandbox allow-scripts; default-src 'none'; "
-    "script-src 'unsafe-inline' 'unsafe-eval' https://cdn.plot.ly https://cdn.jsdelivr.net; "
+    "script-src 'unsafe-inline' 'unsafe-eval' https://cdn.plot.ly https://cdn.jsdelivr.net https://d3js.org/d3.v5.js; "
     "style-src 'unsafe-inline' https://cdn.jsdelivr.net; img-src data: blob:; "
     "font-src data: https://cdn.jsdelivr.net; connect-src 'none';"
 )

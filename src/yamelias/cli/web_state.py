@@ -44,14 +44,22 @@ def _not_found(what: str) -> WebError:
     return WebError(404, "YAM-DAT-007", f"{what} was not found.")
 
 
+def _norm_path(path: Path) -> Path:
+    """Resolve ``path`` and strip Windows extended-length ``\\\\?\\`` prefixes that can appear under concurrent mkdir."""
+    text = str(path.resolve())
+    if os.name == "nt" and text.startswith("\\\\?\\") and not text.startswith("\\\\?\\UNC\\"):
+        return Path(text[4:])
+    return Path(text)
+
+
 def resolve_inside(root: Path, *parts: str) -> Path:
     """Join untrusted path segments to ``root``. Links are followed first, so none can lead outside."""
     refused = WebError(403, "YAM-SEC-004", "The requested path is outside the folder it belongs to.")
     if not parts or any(part.strip() in {"", ".", ".."} or _UNSAFE_CHARS & set(part) for part in parts):
         raise refused
     try:
-        base = root.resolve()
-        target = base.joinpath(*parts).resolve()
+        base = _norm_path(root)
+        target = _norm_path(base.joinpath(*parts))
     except (OSError, ValueError) as exc:
         raise refused from exc
     if target == base or not target.is_relative_to(base):
@@ -197,8 +205,8 @@ class MonitorState:
     """Reads the runs under one experiments folder and controls those started here."""
 
     def __init__(self, experiments_dir: Path, workflow_path: Path | None = None, workflow_name: str | None = None) -> None:
-        self.experiments_dir = experiments_dir.resolve()
-        self.workflow_path = workflow_path.resolve() if workflow_path else None
+        self.experiments_dir = _norm_path(experiments_dir)
+        self.workflow_path = _norm_path(workflow_path) if workflow_path else None
         self.workflow_name = workflow_name
         self._lock = threading.Lock()
         self._active: dict[Path, ManagedRun] = {}
@@ -435,7 +443,7 @@ class MonitorState:
 
     def _check_owned(self, wf: ValidatedWorkflow, runs: Path) -> None:
         """Refuse a workflow whose results would go somewhere else than ``runs``."""
-        if runs_root(wf.config.runtime.experiments_dir, wf.name).resolve() != runs:
+        if _norm_path(runs_root(wf.config.runtime.experiments_dir, wf.name)) != runs:
             raise WebError(
                 409,
                 "YAM-CFG-012",
@@ -451,10 +459,11 @@ class MonitorState:
             )
         wf = _load_runnable_workflow(self.workflow_path, check_files=False)
         self.workflow_name = wf.name
-        self._check_owned(wf, resolve_inside(self.experiments_dir, wf.name, "runs"))
-        run_dir = _load_resume_state(wf, None)[0].resolve()
+        runs = resolve_inside(self.experiments_dir, wf.name, "runs")
+        self._check_owned(wf, runs)
+        run_dir = _norm_path(_load_resume_state(wf, None)[0])
         # Creating the run here gives its id at once. The runner then fills it as if it resumed an empty run.
-        run_dir.mkdir(parents=True)
+        run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "events.jsonl").touch()
         return self._launch(ManagedRun(wf.name, run_dir.name, run_dir, self.workflow_path, use_cache))
 

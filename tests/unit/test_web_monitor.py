@@ -626,6 +626,57 @@ class ActionTests(MonitorCase):
         fresh = self.finished(self.post("/api/workflows/run", {"use_cache": False})["run_id"])
         self.assertEqual(fresh["jobs"]["wait"]["status"], "ok")
 
+    def test_parallel_runs_in_one_server_do_not_collide(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.serve(self.workflow())
+
+        def _launch(_: int) -> str:
+            reply = self.ask("POST", "/api/workflows/run", body={"use_cache": False})
+            self.assertEqual(reply.status, 202, reply.text)
+            return str(reply.json["run_id"])
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            run_ids = list(pool.map(_launch, range(4)))
+        self.assertEqual(len(set(run_ids)), 4)
+        for run_id in run_ids:
+            run = self.finished(run_id)
+            self.assertEqual(run["status"], "ok", run["errors"])
+            self.assertEqual(run["jobs"]["wait"]["status"], "ok")
+        latest = json.loads((self.experiments / "demo" / "latest.json").read_text(encoding="utf-8"))
+        self.assertIn(latest["run_id"], run_ids)
+
+    def test_report_csp_covers_report_and_pyldavis_scripts(self) -> None:
+        import re
+        from urllib.parse import urlsplit
+
+        from yamelias.cli.web_server import REPORT_CSP
+
+        directives = dict(part.strip().split(" ", 1) for part in REPORT_CSP.split(";") if " " in part.strip())
+        allowed_scripts = directives["script-src"].split()
+
+        def is_allowed(url: str) -> bool:
+            parsed = urlsplit(url)
+            origin = f"{parsed.scheme}://{parsed.netloc}"
+            return url in allowed_scripts or origin in allowed_scripts
+
+        templates_dir = Path(__file__).resolve().parents[2] / "src" / "yamelias" / "report" / "templates"
+        urls: set[str] = {"https://d3js.org/d3.v5.js"}
+        for tpl in templates_dir.glob("*.j2"):
+            urls.update(re.findall(r'<script[^>]+src=["\'](https://[^"\']+)["\']', tpl.read_text(encoding="utf-8")))
+        try:
+            import pyLDAvis.urls as pyldavis_urls
+
+            for attr in ("D3_URL", "LDAVIS_URL"):
+                val = getattr(pyldavis_urls, attr, None)
+                if isinstance(val, str) and val.startswith("https://"):
+                    urls.add(val)
+        except ImportError:
+            pass
+        for url in sorted(urls):
+            with self.subTest(url=url):
+                self.assertTrue(is_allowed(url), f"{url} is blocked by REPORT_CSP script-src: {allowed_scripts}")
+
     def test_cancel_then_resume_only_once(self) -> None:
         path = self.workflow(seconds=60)
         self.serve(path)
