@@ -73,7 +73,7 @@ _XZ_MEMORY_BYTES = 128 * 1024**2
 _RESERVED = frozenset({BUNDLE_DIR, BUNDLE_ARCHIVE, RESULTS_ARCHIVE, TICKET_FILE, CLAIMED_TICKET, "job_request.json"})
 # The same rules as for the workers of a hub: files are sent, and each machine downloads its own models.
 _FILE_SETTINGS = frozenset({"file", "font_path"})
-_MODEL_SETTINGS = frozenset({"base_model", "model_name"})
+_MODEL_SETTINGS = frozenset({"base_model", "model_name", "sentence_model"})
 _SECRET_KEYS = frozenset(
     {"password", "passwd", "secret", "token", "api_key", "apikey", "access_token", "auth_token", "api_token", "hf_token", "private_key"}
 )
@@ -81,7 +81,7 @@ _URL_LOGIN = re.compile(r"(?<=://)[^/\s@]+@")
 # A model saved by one version of these may not load in another.
 _PINNED = ("scikit-learn", "joblib")
 # What some settings of a step need besides the extras of the step.
-_OPTIONAL_EXTRAS = {"classification": ("optuna", "embeddings")}
+_OPTIONAL_EXTRAS = {"classification": ("optuna", "embeddings"), "deep_learning": ("embeddings",)}
 _EXTRA_MARKER = re.compile(r"""\s*(?:and\s+)?extra\s*==\s*['"]([^'"]+)['"]""")
 
 
@@ -125,6 +125,12 @@ def _redacted(value: Any, key: str = "") -> Any:
     if key in _SECRET_KEYS or (len(value) >= 16 and value.startswith(_SECRET_TOKEN_PREFIXES)):
         return "***"
     return _URL_LOGIN.sub("***@", value)
+
+
+def _optional_extras(job: JobSpec) -> tuple[str, ...]:
+    if job.step == "deep_learning" and job.with_config.get("representation") != "sentence_transformer":
+        return ()
+    return _OPTIONAL_EXTRAS.get(job.step, ())
 
 
 def _secret_names(value: Any, key: str = "") -> set[str]:
@@ -411,7 +417,7 @@ def build_bundle(job: JobSpec, resolved_inputs: Mapping[str, Any]) -> tuple[Path
     }
     _write_json(bundle / "job_request.json", request)
     extras = dict.fromkeys(
-        [*workflow_steps()[job.step].extras, *job.required_extras, *_OPTIONAL_EXTRAS.get(job.step, ())]
+        [*workflow_steps()[job.step].extras, *job.required_extras, *_optional_extras(job)]
     )
     (bundle / "requirements.txt").write_text("\n".join(bundle_requirements(extras)) + "\n", encoding="utf-8")
     _pack_code(bundle / "yamelias_code.zip")

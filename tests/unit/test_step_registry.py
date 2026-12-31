@@ -31,7 +31,7 @@ class _DummyConfig(BaseModel):
 
 class TestStepRegistryAndCliJson(unittest.TestCase):
     def test_builtin_steps_cover_all_pipeline_stages_with_ports(self) -> None:
-        expected = ("preprocessing", "wordclouds", "topic_modeling", "classification", "llm", "rag")
+        expected = ("preprocessing", "wordclouds", "topic_modeling", "classification", "llm", "deep_learning", "rag")
         self.assertEqual(STEP_ORDER, expected)
         self.assertEqual(set(BUILTIN_STEPS), set(expected))
         for name in expected:

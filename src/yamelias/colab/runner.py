@@ -23,7 +23,7 @@ from yamelias.core.manifest import sha256_file
 from yamelias.core.registry import BUILTIN_STEPS
 from yamelias.core.storage import StorageAdapter
 
-StageName = Literal["preprocessing", "topic_modeling", "classification", "llm", "rag"]
+StageName = Literal["preprocessing", "topic_modeling", "classification", "llm", "deep_learning", "rag"]
 
 
 @dataclass(frozen=True)
@@ -283,6 +283,14 @@ def generate_colab_notebook(
     }
 
 
+def _with_stage_extras(colab_config: ColabConfig, cfg: PipelineConfig, stage: StageName) -> ColabConfig:
+    """Add what the settings of a stage need besides the extras of the stage."""
+    embeds = stage == "deep_learning" and cfg.deep_learning.representation == "sentence_transformer"
+    if not embeds or "embeddings" in colab_config.extras:
+        return colab_config
+    return colab_config.model_copy(update={"extras": [*colab_config.extras, "embeddings"]})
+
+
 def _bundle_llm_data(cfg: PipelineConfig, bundle_dir: Path) -> Path | None:
     """Copy the file of ``llm.data`` into the bundle, if there is one."""
     if cfg.llm.data is None:
@@ -339,7 +347,7 @@ class ColabStepRunner:
         With ``llm.data``, the LLM stage does not read the corpus: its file is bundled instead of a snapshot.
         """
         cfg: PipelineConfig = load_and_validate_config(config_path, check_files=False)
-        colab_cfg = self.resolve_config(cfg)
+        colab_cfg = _with_stage_extras(self.resolve_config(cfg), cfg, stage)
 
         bundle_dir = Path(output_dir).resolve()
         bundle_dir.mkdir(parents=True, exist_ok=True)

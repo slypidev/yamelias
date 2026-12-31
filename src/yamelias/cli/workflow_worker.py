@@ -14,6 +14,7 @@ from yamelias.core.config import (
     ClassificationConfig,
     DatasetCleaningConfig,
     DatasetEntryConfig,
+    DeepLearningConfig,
     LLMConfig,
     PluginsConfig,
     PreprocessingConfig,
@@ -26,6 +27,7 @@ from yamelias.core.errors import StepExecutionError, YameliasError
 from yamelias.core.io import read_input_file
 from yamelias.core.leaderboard import (
     classification_leaderboard_rows,
+    deep_learning_leaderboard_rows,
     llm_leaderboard_rows,
     rag_leaderboard_rows,
 )
@@ -221,6 +223,34 @@ def _run_llm_job(
     return outputs, result.metrics, lb_rows, {}
 
 
+def _run_deep_learning_job(
+    job_id: str,
+    job_dir: Path,
+    with_cfg: dict[str, Any],
+    inputs: dict[str, Any],
+    runtime: RuntimeConfig,
+    *,
+    redact_samples: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    from yamelias.deep_learning.pipeline import METRICS_FILE, run_deep_learning
+    from yamelias.report.deep_learning import render_deep_learning_report
+
+    cfg = validate_settings(DeepLearningConfig, {"enabled": True, **with_cfg})
+    df = read_input_file(inputs["data"])
+    result = run_deep_learning(df, cfg, runtime, output_dir=job_dir)
+    report_path = render_deep_learning_report(result, cfg, job_dir, redact_samples=redact_samples)
+    settings_path = _write_settings(job_dir, "deep_learning", cfg.model_dump(mode="json"))
+    lb_rows = deep_learning_leaderboard_rows(result.metrics, job_id=job_id)
+    outputs = {
+        "checkpoint": str(result.checkpoint_dir) if result.checkpoint_dir else None,
+        "metrics": str(job_dir / METRICS_FILE),
+        "settings": str(settings_path),
+        "report": str(report_path),
+    }
+    extra = {"cleaned_with": str(inputs["cleaned_with"])} if "cleaned_with" in inputs else {}
+    return outputs, result.metrics, lb_rows, extra
+
+
 def _run_rag_job(
     job_id: str,
     job_dir: Path,
@@ -310,6 +340,10 @@ def execute_job_request(req: dict[str, Any]) -> dict[str, Any]:
         outputs, metrics, lb_rows, extra = _run_topic_job(job_dir, with_cfg, inputs, runtime)
     elif step == "llm":
         outputs, metrics, lb_rows, extra = _run_llm_job(
+            job_id, job_dir, with_cfg, inputs, runtime, redact_samples=redact_samples
+        )
+    elif step == "deep_learning":
+        outputs, metrics, lb_rows, extra = _run_deep_learning_job(
             job_id, job_dir, with_cfg, inputs, runtime, redact_samples=redact_samples
         )
     elif step == "rag":

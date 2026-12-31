@@ -14,7 +14,7 @@ PACKAGE = ROOT / "src" / "yamelias"
 BASELINE = "tests/architecture_baseline.txt"
 MAX_FUNCTION_LINES = 100
 
-STEPS = {"preprocessing", "topic", "classification", "llm", "rag"}
+STEPS = {"preprocessing", "topic", "classification", "llm", "deep_learning", "rag"}
 # Package -> packages it may import, besides itself. A new package must be added here.
 ALLOWED = {
     "core": set(),

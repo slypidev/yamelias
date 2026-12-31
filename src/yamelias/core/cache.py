@@ -39,6 +39,7 @@ OPERATIONAL_FIELDS: frozenset[str] = frozenset(
 _STEP_CRITICAL_LIBS: dict[str, tuple[str, ...]] = {
     "classification": ("scikit-learn", "joblib"),
     "llm": ("torch", "transformers", "peft"),
+    "deep_learning": ("torch", "scikit-learn"),
     "rag": ("faiss-cpu", "sentence-transformers"),
 }
 # Libraries whose version decides the result of some step: a worker reports the ones it has.
@@ -395,6 +396,11 @@ def extract_with_file_digests(step_name: str, with_config: dict[str, Any]) -> di
         bm = with_config.get("base_model")
         if isinstance(bm, str) and bm.strip() and Path(bm).exists():
             digests["with.base_model"] = sha256_path(bm)
+    elif step_name == "deep_learning":
+        model = with_config.get("sentence_model")
+        used = with_config.get("representation") == "sentence_transformer"
+        if used and isinstance(model, str) and model.strip() and Path(model).exists():
+            digests["with.sentence_model"] = sha256_path(model)
     elif step_name == "wordclouds":
         fp = with_config.get("font_path")
         if isinstance(fp, str) and fp.strip() and Path(fp).exists():

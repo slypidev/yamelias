@@ -899,6 +899,130 @@ class LLMConfig(BaseModel):
         return self.model_copy(update={name: column for name, column in columns.items() if column is not None})
 
 
+DLArchitecture = Literal["mlp", "textcnn", "bilstm", "bigru"]
+DLRepresentation = Literal["embedding", "tfidf_svd", "sentence_transformer"]
+# What each architecture can read. The first one is used when the settings do not say.
+DL_REPRESENTATIONS: dict[str, tuple[str, ...]] = {
+    "mlp": ("tfidf_svd", "sentence_transformer"),
+    "textcnn": ("embedding",),
+    "bilstm": ("embedding",),
+    "bigru": ("embedding",),
+}
+
+
+class DLEarlyStoppingConfig(BaseModel):
+    """Stop when the validation rows no longer improve, and keep the weights of the best epoch."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(default=True, description="Without it, every epoch runs and the last weights are kept.")
+    patience: int = Field(default=3, ge=1, le=1000, description="Epochs in a row without improving before stopping.")
+    min_delta: float = Field(default=0.0, ge=0.0, description="Smallest change that counts as improving.")
+    monitor: Literal["val_loss", "val_f1_macro"] = Field(
+        default="val_loss", description="Score to watch, also for scheduler=reduce_on_plateau."
+    )
+
+
+class DeepLearningConfig(BaseModel):
+    """Neural text classifiers trained from scratch with PyTorch.
+
+    Settings of other architectures are ignored, so that a ``matrix:`` over ``architecture`` can share one ``with:``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    title_column: str | None = "title"
+    content_column: str = "content"
+    label_column: str = "label"
+
+    elements: int = Field(default=5000, ge=4, description="Most rows to train with, counting all labels.")
+    test_size: float = Field(default=0.2, gt=0.0, lt=1.0)
+    val_size: float = Field(
+        default=0.15, gt=0.0, lt=1.0, description="Part of the training rows used to follow the training, never the test rows."
+    )
+    balance_scope: Literal["train_only", "full_corpus"] = "train_only"
+    balance_strategy: BalanceStrategy = "cap_per_class"
+    min_class_samples: int = Field(default=2, ge=1)
+    split: SplitConfig = Field(default_factory=SplitConfig)
+
+    architecture: DLArchitecture = "textcnn"
+    representation: DLRepresentation = Field(
+        default="embedding", description="How the network reads a text. When it is not set, mlp uses tfidf_svd."
+    )
+
+    max_vocab_size: int = Field(default=20000, ge=2, le=1_000_000, description="embedding: most words to learn.")
+    min_token_freq: int = Field(default=2, ge=1, description="embedding: rarer words count as unknown.")
+    max_seq_len: int = Field(default=256, ge=1, le=8192, description="embedding: words read from each text.")
+    embedding_dim: int = Field(default=128, ge=1, le=4096)
+    lowercase: bool = Field(default=True, description="embedding and tfidf_svd: ignore capitals.")
+    tfidf_max_features: int = Field(default=20000, ge=2, le=1_000_000)
+    tfidf_ngram_range: tuple[int, int] = (1, 2)
+    svd_components: int = Field(default=128, ge=1, le=4096, description="tfidf_svd: size of each text vector.")
+    sentence_model: str = Field(
+        default="sentence-transformers/all-MiniLM-L6-v2", description="Hugging Face model ID or local folder."
+    )
+
+    num_filters: int = Field(default=100, ge=1, le=4096, description="textcnn: filters of each kernel size.")
+    kernel_sizes: list[int] = Field(default_factory=lambda: [3, 4, 5], min_length=1, description="textcnn: words per filter.")
+    hidden_dim: int = Field(default=128, ge=1, le=8192, description="bilstm and bigru: size in each direction.")
+    num_layers: int = Field(default=1, ge=1, le=8, description="bilstm and bigru: layers.")
+    bidirectional: bool = True
+    pooling: Literal["mean", "max", "last"] = Field(default="max", description="bilstm and bigru: how to join the words.")
+    hidden_dims: list[int] = Field(
+        default_factory=lambda: [128], description="Layers of the mlp, or of the classifier after the other architectures."
+    )
+    dropout: float = Field(default=0.3, ge=0.0, lt=1.0)
+    batch_norm: bool = Field(default=False, description="Normalize the hidden_dims layers by batch.")
+    layer_norm: bool = Field(default=False, description="Normalize the hidden_dims layers by text.")
+
+    optimizer: Literal["adamw", "adam", "sgd"] = "adamw"
+    learning_rate: float = Field(default=1e-3, gt=0.0, le=10.0)
+    weight_decay: float = Field(default=0.01, ge=0.0, le=1.0)
+    momentum: float = Field(default=0.9, ge=0.0, lt=1.0, description="sgd only.")
+    scheduler: Literal["none", "cosine", "linear", "reduce_on_plateau"] = "none"
+    batch_size: int = Field(default=32, ge=1, le=4096)
+    epochs: int = Field(default=20, ge=1, le=10_000)
+    grad_clip: float = Field(default=1.0, ge=0.0, description="Largest gradient norm. 0 turns it off.")
+    class_weight: Literal["none", "balanced"] = Field(default="none", description="balanced: rare labels count more.")
+    label_smoothing: float = Field(default=0.0, ge=0.0, lt=1.0)
+    precision: PrecisionMode = Field(default="auto", description="auto uses what the device supports.")
+    early_stopping: DLEarlyStoppingConfig = Field(default_factory=DLEarlyStoppingConfig)
+
+    save_checkpoint: bool = True
+    report_max_error_samples: int = Field(default=20, ge=0, le=1000, description="Wrong answers shown in the report.")
+
+    @model_validator(mode="after")
+    def _validate_representation(self) -> DeepLearningConfig:
+        valid = DL_REPRESENTATIONS[self.architecture]
+        if "representation" not in self.model_fields_set:
+            self.representation = valid[0]  # type: ignore[assignment]
+        elif self.representation not in valid:
+            raise ValueError(
+                f"deep_learning.architecture='{self.architecture}' cannot use representation='{self.representation}'. "
+                f"Use {' or '.join(valid)}, or leave representation out."
+            )
+        if self.representation == "sentence_transformer" and not self.sentence_model.strip():
+            raise ValueError("deep_learning.sentence_model must be a Hugging Face model ID or a local folder.")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_layers(self) -> DeepLearningConfig:
+        for name in ("kernel_sizes", "hidden_dims"):
+            if any(size < 1 for size in getattr(self, name)):
+                raise ValueError(f"deep_learning.{name} must only have numbers of 1 or more.")
+        if len(set(self.kernel_sizes)) != len(self.kernel_sizes):
+            raise ValueError("deep_learning.kernel_sizes must not repeat a size: raise num_filters instead.")
+        low, high = self.tfidf_ngram_range
+        if not 1 <= low <= high:
+            raise ValueError("deep_learning.tfidf_ngram_range must be [smallest, largest], starting at 1, such as [1, 2].")
+        if self.batch_norm and self.layer_norm:
+            raise ValueError("Use only one of deep_learning.batch_norm and deep_learning.layer_norm.")
+        if self.batch_norm and self.batch_size < 2:
+            raise ValueError("deep_learning.batch_norm needs a batch_size of 2 or more.")
+        return self
+
+
 RAGChunkStrategy = Literal["words", "sentences", "characters"]
 RAGEmbeddingBackend = Literal["tfidf", "sentence_transformers"]
 RAGVectorStoreBackend = Literal["numpy", "faiss", "chroma"]
@@ -1134,6 +1258,7 @@ class PipelineConfig(BaseModel):
     topic_modeling: TopicModelingConfig = Field(default_factory=TopicModelingConfig)
     classification: ClassificationConfig = Field(default_factory=ClassificationConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
+    deep_learning: DeepLearningConfig = Field(default_factory=DeepLearningConfig)
     rag: RAGConfig = Field(default_factory=RAGConfig)
     wordclouds: WordcloudConfig = Field(default_factory=WordcloudConfig)
     colab: ColabConfig = Field(default_factory=ColabConfig)

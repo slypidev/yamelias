@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>YAML-driven, leak-free NLP experimentation pipeline</strong><br/>
-  Preprocessing · Topic Modeling (LDA &amp; NMF) · Classification (Optuna / Halving / Embeddings / Ensembles) · LLM Fine-Tuning · RAG · Wordclouds · Standalone HTML Reports · Private Colab
+  Preprocessing · Topic Modeling (LDA &amp; NMF) · Classification (Optuna / Halving / Embeddings / Ensembles) · Deep Learning (MLP / TextCNN / BiLSTM / BiGRU) · LLM Fine-Tuning · RAG · Wordclouds · Standalone HTML Reports · Private Colab
 </p>
 
 ---
@@ -36,6 +36,7 @@ python -m spacy download en_core_web_sm
 # Optional extras (install only what you need):
 pip install -e ".[optuna,embeddings]"
 pip install -e ".[llm]"   # LLM fine-tuning and prompt benchmarks
+pip install -e ".[dl]"    # Neural text classifiers with PyTorch
 pip install -e ".[rag]"   # RAG with sentence-transformers and FAISS
 ```
 
@@ -46,7 +47,7 @@ yamelias validate pipeline.yml --check-files
 # 3. Execute all enabled stages (writes manifest.json, models, and HTML/JSON reports)
 yamelias run pipeline.yml
 
-# 4. Run one stage of the pipeline (preprocessing, topic_modeling, classification, llm, rag or wordclouds)
+# 4. Run one stage of the pipeline (preprocessing, topic_modeling, classification, llm, deep_learning, rag or wordclouds)
 yamelias run pipeline.yml --only classification
 
 # Or use one step without any pipeline: see "Using one step on its own"
@@ -260,7 +261,33 @@ llm:
     prompts: []                      # At least one prompt is required when enabled
   hf_token_env: null                 # NAME of an env var such as HF_TOKEN, never the token itself
 
-# 9. RAG (chunk, index, retrieve and answer over the corpus)
+# 9. Neural text classifier trained from scratch (needs the `dl` extra)
+deep_learning:
+  enabled: false
+  architecture: textcnn              # textcnn | bilstm | bigru | mlp
+  # representation: embedding        # textcnn, bilstm and bigru: embedding. mlp: tfidf_svd (default) | sentence_transformer
+  content_column: content
+  label_column: label
+  val_size: 0.15                     # Taken from the training rows, never from the test rows
+  embedding_dim: 128
+  max_seq_len: 256
+  kernel_sizes: [3, 4, 5]            # textcnn
+  hidden_dim: 128                    # bilstm and bigru
+  pooling: max                       # bilstm and bigru: mean | max | last
+  hidden_dims: [128]                 # Layers of the mlp, or of the classifier after the others
+  dropout: 0.3
+  optimizer: adamw                   # adamw | adam | sgd
+  learning_rate: 0.001
+  scheduler: none                    # none | cosine | linear | reduce_on_plateau
+  batch_size: 32
+  epochs: 20
+  class_weight: none                 # none | balanced
+  precision: auto                    # auto | fp32 | fp16 | bf16
+  early_stopping:
+    patience: 3
+    monitor: val_loss                # val_loss | val_f1_macro
+
+# 10. RAG (chunk, index, retrieve and answer over the corpus)
 rag:
   enabled: false
   content_column: content
@@ -283,7 +310,7 @@ rag:
     enabled: true
     auto_sample_queries: 10          # Self-retrieval queries sampled from the corpus
 
-# 10. Wordclouds (Unicode-safe PNGs saved to experiments/run_<id>/artifacts/wordclouds/)
+# 11. Wordclouds (Unicode-safe PNGs saved to experiments/run_<id>/artifacts/wordclouds/)
 wordclouds:
   enabled: false
   corpus_wide: true
@@ -295,7 +322,7 @@ wordclouds:
   colormap: viridis
   font_path: null                    # A .ttf, .otf or .ttc file, for alphabets that the default font lacks
 
-# 11. Private Colab bundle settings (used by `yamelias colab pack`)
+# 12. Private Colab bundle settings (used by `yamelias colab pack`)
 colab:
   repo_url: https://github.com/slypidev/yamelias.git
   branch: main
@@ -320,6 +347,7 @@ colab:
 | `yamelias-topic --input <file> --output-dir <dir> [--set option=value]` | Find the topics of each label without a pipeline ([details](#using-one-step-on-its-own)). |
 | `yamelias-classify --input <file> --output-dir <dir> [--set option=value]` | Train and compare text classifiers without a pipeline ([details](#using-one-step-on-its-own)). |
 | `yamelias-llm --input <file> --output-dir <dir> [--set option=value]` | Fine-tune a language model without a pipeline ([details](#using-one-step-on-its-own)). |
+| `yamelias-dl --input <file> --output-dir <dir> [--set option=value]` | Train a neural text classifier without a pipeline ([details](#using-one-step-on-its-own)). |
 | `yamelias-rag --input <file> --output-dir <dir> [--set option=value]` | Build and test a searchable index without a pipeline ([details](#using-one-step-on-its-own)). |
 | `yamelias-wordclouds --input <file> --output-dir <dir> [--set option=value]` | Draw the most used words of a file and of each label without a pipeline ([details](#using-one-step-on-its-own)). |
 | `yamelias predict --model <m.joblib> (--text '...' \| --input <file>)` | SHA-256 verified inference with the training's columns, cleaning & plugins (`--text-column`, `--title-column` and `--no-clean` to change it). |
@@ -441,7 +469,7 @@ Any language works with your own words, even one that yamelias does not know. Ea
 
 ### Using one step on its own
 
-Preprocessing, topic modeling, classification, LLM fine-tuning, RAG and word clouds work without a pipeline YAML.
+Preprocessing, topic modeling, classification, LLM fine-tuning, deep learning, RAG and word clouds work without a pipeline YAML.
 
 These commands share these flags: `--set option=value`, `--step-config settings.yml`, `--describe` (every option, with its type and default), `--check` (find problems, write no results) and `--json` (one JSON document on standard output, also for errors, with any `warnings`). The exit code is 0 when it worked and 1 when it failed. Each run saves `settings.yml` with the exact options used, which can be reused or pasted into a pipeline. Use one output folder for each step.
 
@@ -490,6 +518,36 @@ yamelias-llm --input qa.csv --output-dir tuned-qa --set task=instruction_sft \
 ```
 
 It learns to classify texts, or to answer with `task=instruction_sft`. It writes the trained model in `adapter/`, `llm_metrics.csv` and an HTML report. The first run downloads the base model. Without a GPU, use a small model and few rows. An adapter cannot be trained further: start from its base model.
+
+**Train a neural text classifier** (needs `.[dl]`)
+
+```bash
+yamelias-dl --input out/corpus.parquet --output-dir cnn --check
+yamelias-dl --input out/corpus.parquet --cleaned-with out/settings.yml --output-dir cnn
+yamelias-dl --input out/corpus.parquet --output-dir gru --set architecture=bigru \
+  --set pooling=mean --set class_weight=balanced --set early_stopping.monitor=val_f1_macro
+yamelias-dl --input out/corpus.parquet --output-dir mlp --set architecture=mlp --set hidden_dims=[256,64]
+```
+
+It trains one network from scratch: `textcnn`, `bilstm`, `bigru`, or `mlp` on TF-IDF. With `.[dl,embeddings]`, `mlp` can also read sentence embeddings (`--set representation=sentence_transformer`). It uses the GPU when there is one. It writes `checkpoint/`, `dl_metrics.csv`, `dl_meta.json`, `manifest.json` and an HTML report with the training curves. `--cleaned-with` only records in `manifest.json` how the texts were cleaned. `yamelias predict` does not read these models: open them from Python, with texts cleaned the same way.
+
+```python
+from yamelias.deep_learning import load_checkpoint
+
+load_checkpoint("cnn/checkpoint").predict(["A new text"])
+```
+
+In a `jobs:` workflow, a matrix compares architectures. Each network ignores the options of the others:
+
+```yaml
+jobs:
+  net:
+    step: deep_learning
+    matrix: {architecture: [mlp, textcnn, bilstm, bigru]}
+    inputs:
+      data: {from: clean, output: corpus}
+    with: {epochs: 15, batch_size: 64}
+```
 
 **Build an index and ask it**
 

@@ -1,4 +1,4 @@
-"""Standalone per-step CLI entry points (yamelias-preprocess, -topic, -classify, -llm, -rag, -wordclouds, -report)."""
+"""Standalone per-step CLI entry points (yamelias-preprocess, -topic, -classify, -llm, -dl, -rag, -wordclouds, -report)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import sys
 import click
 
 from yamelias.cli.classify import classify_cli
+from yamelias.cli.dl import dl_cli
 from yamelias.cli.llm import llm_cli
 from yamelias.cli.preprocess import preprocess_cli
 from yamelias.cli.rag import rag_cli
@@ -14,7 +15,16 @@ from yamelias.cli.topic import topic_cli
 from yamelias.cli.wordclouds import wordclouds_cli
 from yamelias.core.errors import YameliasError
 
-__all__ = ["classify_cli", "llm_cli", "preprocess_cli", "rag_cli", "report_cli", "topic_cli", "wordclouds_cli"]
+__all__ = [
+    "classify_cli",
+    "dl_cli",
+    "llm_cli",
+    "preprocess_cli",
+    "rag_cli",
+    "report_cli",
+    "topic_cli",
+    "wordclouds_cli",
+]
 
 
 @click.group("yamelias-report")

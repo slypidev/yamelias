@@ -28,7 +28,7 @@ from yamelias.core.registry import LIST_PORT_ITEM_KINDS as _LIST_PORT_ITEM_KINDS
 from yamelias.core.registry import PortSpec, StepDescriptor, workflow_steps
 
 _LEGACY_STAGE_KEYS: frozenset[str] = frozenset(
-    {"preprocessing", "wordclouds", "topic_modeling", "classification", "llm", "rag", "storage"}
+    {"preprocessing", "wordclouds", "topic_modeling", "classification", "llm", "deep_learning", "rag", "storage"}
 )
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _SCALAR_COMPAT: dict[str, set[str]] = {
@@ -820,7 +820,7 @@ def _validate_save_rules(
                     code="YAM-CFG-015",
                     origin=origin,
                     cause=f"save.{save_name}.redact_samples=true requires job '{prod_id}' (and any merged report producers) to set redact_samples: true.",
-                    hint=f"Set redact_samples: true on job '{prod_id}' (supported on preprocessing, classification, llm, rag).",
+                    hint=f"Set redact_samples: true on job '{prod_id}' (supported on preprocessing, classification, llm, deep_learning, rag).",
                 )
         resolved[save_name] = rule.model_copy(update={"from_job": prod_id, "output": ref.output})
     return resolved

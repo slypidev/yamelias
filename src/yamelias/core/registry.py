@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict
 
 from yamelias.core.config import (
     ClassificationConfig,
+    DeepLearningConfig,
     LLMConfig,
     PreprocessingConfig,
     RAGConfig,
@@ -94,6 +95,7 @@ STEP_ORDER: tuple[str, ...] = (
     "topic_modeling",
     "classification",
     "llm",
+    "deep_learning",
     "rag",
 )
 
@@ -170,6 +172,25 @@ BUILTIN_STEPS: dict[str, StepDescriptor] = {
             PortSpec("settings", "settings"),
             PortSpec("report", "html_report"),
         ),
+        device_sensitive=True,
+        supports_redaction=True,
+    ),
+    "deep_learning": StepDescriptor(
+        name="deep_learning",
+        config_section="deep_learning",
+        config_model=DeepLearningConfig,
+        extras=("dl",),
+        inputs=(
+            PortSpec("data", "dataset"),
+            PortSpec("cleaned_with", "settings", required=False),
+        ),
+        outputs=(
+            PortSpec("checkpoint", "model_dir", required=False),
+            PortSpec("metrics", "table"),
+            PortSpec("settings", "settings"),
+            PortSpec("report", "html_report"),
+        ),
+        supports_colab=True,
         device_sensitive=True,
         supports_redaction=True,
     ),

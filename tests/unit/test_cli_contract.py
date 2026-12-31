@@ -20,6 +20,7 @@ import yaml
 from click.testing import CliRunner
 
 from yamelias.cli.classify import classify_cli
+from yamelias.cli.dl import dl_cli
 from yamelias.cli.llm import llm_cli
 from yamelias.cli.main import cli
 from yamelias.cli.preprocess import preprocess_cli
@@ -64,6 +65,12 @@ STEP_COMMANDS = {
         "content_column",
         ["--input", "data.csv"],
     ),
+    "deep_learning": (
+        dl_cli,
+        ["--input", "data.csv", "--set", "content_column=content_text", "--set", "runtime.device=cpu"],
+        "content_column",
+        ["--input", "data.csv"],
+    ),
     "rag": (
         rag_cli,
         ["--input", "data.csv", "--set", "content_column=content_text"],
@@ -91,6 +98,18 @@ def fake_training(split, config, runtime, *, device, adapter_dir, hf_token) -> d
     return {"y_test_pred": [0] * len(split.y_test), "y_train_pred": [0] * len(split.y_train), "epoch_history": [{"epoch": 1.0, "train_loss": 0.5}]}
 
 
+def fake_network(plan, config, runtime, *, checkpoint_dir) -> dict:
+    """Stand in for training with PyTorch, which is not installed everywhere: always answers the first label."""
+    proba = np.eye(len(plan.split.label_encoder.classes_))[[0] * len(plan.split.y_test)]
+    history = [{"epoch": 1, "train_loss": 0.5, "val_loss": 0.6, "val_f1_macro": 0.4}]
+    seconds = {"encode_seconds": 0.1, "fit_seconds": 0.1, "predict_seconds": 0.1}
+    sizes = {"input_size": 9, "total_params": 9, "trainable_params": 9, "peak_vram_mb": None}
+    return {
+        "test_proba": proba, "train_pred": [0] * len(plan.fit_rows), "epoch_history": history, "best_epoch": 1,
+        "stopped_early": False, "precision_used": "fp32", **seconds, **sizes,
+    }  # fmt: skip
+
+
 def save_tiny_tokenizer(folder: str) -> None:
     from tokenizers import Tokenizer, models, pre_tokenizers
     from transformers import PreTrainedTokenizerFast
@@ -112,6 +131,10 @@ class ContractCase(unittest.TestCase):
         for name, stand_in in (("_check_model", None), ("_run_hf_encoder_backend", fake_training)):
             patch = mock.patch(f"yamelias.llm.pipeline.{name}", side_effect=stand_in)
             setattr(self, name, patch.start())
+            self.addCleanup(patch.stop)
+        for name, stand_in in (("_check_libraries", None), ("_run_torch_backend", fake_network)):
+            patch = mock.patch(f"yamelias.deep_learning.pipeline.{name}", side_effect=stand_in)
+            patch.start()
             self.addCleanup(patch.stop)
         data = {"title": ["A title"] * 12, "content_text": texts, "label": ["real", "fake"] * 6}
         pd.DataFrame(data).to_csv("data.csv", index=False)

@@ -153,6 +153,32 @@ def llm_leaderboard_rows(
     return [row]
 
 
+def deep_learning_leaderboard_rows(
+    metrics: dict[str, Any],
+    *,
+    job_id: str = "deep_learning",
+    shared_split: bool = False,
+) -> list[dict[str, Any]]:
+    """Convert the metrics of a neural classifier into a unified leaderboard row keyed by ``job_id``."""
+    architecture = str(metrics.get("architecture") or "deep_learning")
+    representation = str(metrics.get("representation") or "")
+    f1 = _num(metrics.get("test_f1_macro"))
+    row = _blank_row(
+        job_id=job_id,
+        stage="deep_learning",
+        entry_id=architecture,
+        model_id=f"{architecture} · {representation}" if representation else architecture,
+        primary_metric="test_f1_macro",
+        primary_score=f1,
+        device=str(metrics.get("device_used") or ""),
+        shared_split=shared_split,
+    )
+    row["test_f1_macro"] = f1
+    row["test_accuracy"] = _num(metrics.get("test_accuracy"))
+    row["fit_seconds"] = _num(metrics.get("fit_seconds"))
+    return [row]
+
+
 def rag_leaderboard_rows(
     metrics: dict[str, Any],
     *,

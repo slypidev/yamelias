@@ -72,7 +72,7 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _POLL_SECONDS = 0.1
 # Settings of the built-in steps that name a file to send, or a model that each machine must download itself.
 _FILE_SETTINGS = frozenset({"file", "font_path"})
-_MODEL_SETTINGS = frozenset({"base_model", "model_name"})
+_MODEL_SETTINGS = frozenset({"base_model", "model_name", "sentence_model"})
 _MANIFEST_BASE = frozenset({"schema_version", "job_id", "step", "run_id", "attempt", "outputs", "artifacts"})
 
 

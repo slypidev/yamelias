@@ -58,6 +58,7 @@ EXTRA_PACKAGES: dict[str, tuple[str, ...]] = {
     "optuna": ("optuna",),
     "embeddings": ("sentence-transformers",),
     "llm": ("accelerate", "peft", "scikit-learn", "torch", "transformers"),
+    "dl": ("scikit-learn", "torch"),
     "rag": ("faiss-cpu", "sentence-transformers"),
 }
 

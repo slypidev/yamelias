@@ -26,6 +26,7 @@ from yamelias.core.errors import ConfigError, PluginError
 from yamelias.core.io import read_input_file
 from yamelias.core.leaderboard import (
     classification_leaderboard_rows,
+    deep_learning_leaderboard_rows,
     llm_leaderboard_rows,
     rag_leaderboard_rows,
     write_leaderboard_csv,
@@ -36,7 +37,7 @@ from yamelias.core.registry import BUILTIN_STEPS
 from yamelias.core.splitting import SplitBundle, save_split_artifact, split_corpus
 from yamelias.core.storage import StorageAdapter
 
-StageName = Literal["preprocessing", "topic_modeling", "classification", "llm", "rag", "wordclouds"]
+StageName = Literal["preprocessing", "topic_modeling", "classification", "llm", "deep_learning", "rag", "wordclouds"]
 
 
 def _execute_topic_stage(
@@ -142,6 +143,37 @@ def _execute_llm_stage(
         "hardware_stats": llm_result.hardware_stats,
         "prompt_benchmark": llm_result.prompt_benchmark.summary_metrics if llm_result.prompt_benchmark else None,
         "leaderboard_rows": llm_leaderboard_rows(llm_result.metrics, job_id="llm", shared_split=use_shared),
+    }
+
+
+def _execute_deep_learning_stage(
+    corpus_df: pd.DataFrame,
+    cfg: PipelineConfig,
+    runtime: RuntimeConfig,
+    run_dir: Path,
+    *,
+    precomputed_split: SplitBundle | None = None,
+    shared_split_details: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    from yamelias.deep_learning.pipeline import run_deep_learning
+    from yamelias.report.deep_learning import render_deep_learning_report
+
+    folder = run_dir / "deep_learning"
+    result = run_deep_learning(
+        corpus_df.copy(),
+        cfg.deep_learning,
+        runtime,
+        output_dir=folder,
+        precomputed_split=precomputed_split,
+        shared_split_details=shared_split_details,
+    )
+    return {
+        "report": str(render_deep_learning_report(result, cfg.deep_learning, folder)),
+        "artifacts": {f"deep_learning:{name}": info["sha256"] for name, info in result.artifacts.items()},
+        "checkpoint_dir": str(result.checkpoint_dir) if result.checkpoint_dir else None,
+        "metrics": result.metrics,
+        "hardware_stats": result.hardware_stats,
+        "leaderboard_rows": deep_learning_leaderboard_rows(result.metrics, shared_split=precomputed_split is not None),
     }
 
 
@@ -325,10 +357,48 @@ def _record_stage_output(
         summary["llm_metrics"] = out["metrics"]
         if out.get("prompt_benchmark") is not None:
             summary["llm_prompt_benchmark"] = out["prompt_benchmark"]
+    elif stage == "deep_learning":
+        if out.get("checkpoint_dir"):
+            summary["dl_checkpoint_dir"] = out["checkpoint_dir"]
+        summary["dl_metrics"] = out["metrics"]
     elif stage == "rag":
         if out.get("index_dir"):
             summary["rag_index_dir"] = out["index_dir"]
         summary["rag_metrics"] = out["metrics"]
+
+
+def _split_stages(active: set[str], cfg: PipelineConfig) -> dict[str, Any]:
+    """Return the settings of the active stages that classify the corpus. The first one decides the shared split."""
+    stages = {name: getattr(cfg, name) for name in ("classification", "llm", "deep_learning") if name in active}
+    if cfg.llm.task != "classification" or cfg.llm.data is not None:
+        stages.pop("llm", None)
+    return stages
+
+
+def _check_same_split(source: str, source_cfg: Any, other: str, other_cfg: Any) -> None:
+    """Refuse stages that cannot share rows, and warn about the options that the shared split overrides."""
+    columns = ("title_column", "content_column", "label_column")
+    if any(getattr(source_cfg, name) != getattr(other_cfg, name) for name in columns):
+        raise ConfigError(
+            code="YAM-CFG-013",
+            origin="runtime.shared_split",
+            cause=f"{source} and {other} stages use different text or label columns under runtime.shared_split=true.",
+            hint=f"Match title_column, content_column, and label_column across {source} and {other}, or disable runtime.shared_split.",
+        )
+    if source_cfg.split != other_cfg.split:
+        raise ConfigError(
+            code="YAM-CFG-013",
+            origin="runtime.shared_split",
+            cause=f"{source} and {other} stages configure different split policies under runtime.shared_split=true.",
+            hint=f"Align {source}.split and {other}.split (strategy/date/cutoff), or set runtime.shared_split: false.",
+        )
+    options = ("test_size", "elements", "balance_scope", "balance_strategy", "min_class_samples")
+    overridden = [name for name in options if getattr(source_cfg, name) != getattr(other_cfg, name)]
+    if overridden:
+        logging.getLogger(__name__).warning(
+            "runtime.shared_split=true uses %s's split for %s; overriding %s %s.",
+            source, other, other, ", ".join(overridden),
+        )  # fmt: skip
 
 
 def _prepare_shared_split(
@@ -343,39 +413,12 @@ def _prepare_shared_split(
     """Compute and persist one shared train/test split when ``runtime.shared_split`` is enabled."""
     if not cfg.runtime.shared_split or corpus_df is None:
         return None, None
-    cls_active = "classification" in active
-    llm_cls_active = "llm" in active and cfg.llm.task == "classification" and cfg.llm.data is None
-    if not (cls_active or llm_cls_active):
+    stages = _split_stages(active, cfg)
+    if not stages:
         return None, None
-    if cls_active and llm_cls_active:
-        cls_cols = (cfg.classification.title_column, cfg.classification.content_column, cfg.classification.label_column)
-        llm_cols = (cfg.llm.title_column, cfg.llm.content_column, cfg.llm.label_column)
-        if cls_cols != llm_cols:
-            raise ConfigError(
-                code="YAM-CFG-013",
-                origin="runtime.shared_split",
-                cause="classification and llm stages use different text or label columns under runtime.shared_split=true.",
-                hint="Match title_column, content_column, and label_column across classification and llm, or disable runtime.shared_split.",
-            )
-        if cfg.classification.split != cfg.llm.split:
-            raise ConfigError(
-                code="YAM-CFG-013",
-                origin="runtime.shared_split",
-                cause="classification and llm stages configure different split policies under runtime.shared_split=true.",
-                hint="Align classification.split and llm.split (strategy/date/cutoff), or set runtime.shared_split: false.",
-            )
-        overridden = [
-            f
-            for f in ("test_size", "elements", "balance_scope", "balance_strategy", "min_class_samples")
-            if getattr(cfg.classification, f) != getattr(cfg.llm, f)
-        ]
-        if overridden:
-            logging.getLogger(__name__).warning(
-                "runtime.shared_split=true uses classification's split for llm; overriding llm %s.",
-                ", ".join(overridden),
-            )
-    source_name = "classification" if cls_active else "llm"
-    source_cfg = cfg.classification if cls_active else cfg.llm
+    source_name, source_cfg = next(iter(stages.items()))
+    for other in list(stages)[1:]:
+        _check_same_split(source_name, source_cfg, other, stages[other])
     split = split_corpus(corpus_df, source_cfg, cfg.runtime.random_state)
     split_path = save_split_artifact(
         split,
@@ -444,6 +487,9 @@ def _execute_corpus_stages(
             precomputed_split=shared_split,
             shared_split_details=shared_split_details,
         ),
+        "deep_learning": lambda rt: _execute_deep_learning_stage(
+            corpus_df, cfg, rt, run_dir, precomputed_split=shared_split, shared_split_details=shared_split_details
+        ),
         "rag": lambda rt: _execute_rag_stage(
             corpus_df, cfg, rt, run_dir, embed_fn=rag_embed_fn, rerank_fn=rag_rerank_fn, generate_fn=rag_generate_fn
         ),
@@ -464,9 +510,9 @@ def _execute_corpus_stages(
                 _record_stage_output(
                     name, futs[name].result(), summary, artifacts_map, model_metadata, leaderboard_rows, tracker
                 )
-        remaining = ("llm", "rag")
+        remaining = ("llm", "deep_learning", "rag")
     else:
-        remaining = ("topic_modeling", "classification", "llm", "rag")
+        remaining = ("topic_modeling", "classification", "llm", "deep_learning", "rag")
 
     for name in remaining:
         if name in active:
