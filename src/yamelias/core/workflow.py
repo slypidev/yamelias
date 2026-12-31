@@ -6,7 +6,7 @@ import copy
 import itertools
 import re
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -753,8 +753,21 @@ def _job_produces_redacted_report(
     return bool(job.redact_samples and steps[job.step].supports_redaction)
 
 
+def _add_inventory_roots(cfg: WorkflowConfig, roots: Mapping[str, StorageRootConfig]) -> WorkflowConfig:
+    """Add the private roots that ``save:`` uses, and only those, because the run keeps a copy of its settings."""
+    used = sorted({rule.to for rule in cfg.save.values()} & set(roots))
+    for name in used:
+        if name in cfg.storage_roots and cfg.storage_roots[name] != roots[name]:
+            raise _config_error(
+                f"storage_roots.{name}",
+                f"Storage root '{name}' has other settings in the inventory.",
+                "Define it only in one place, or give one of them another name.",
+            )
+    return cfg.model_copy(update={"storage_roots": {**cfg.storage_roots, **{name: roots[name] for name in used}}})
+
+
 def _validate_save_rules(
-    scope: _Scope, exp: _Expansion, deps: dict[str, tuple[str, ...]]
+    scope: _Scope, exp: _Expansion, deps: dict[str, tuple[str, ...]], remote_roots: Mapping[str, str]
 ) -> dict[str, SaveRuleConfig]:
     """Check ``save:`` and return its rules pointing at the jobs that really produce each output."""
     cfg = scope.cfg
@@ -775,6 +788,12 @@ def _validate_save_rules(
                 origin=origin,
                 cause=f"Storage root '{rule.to}' is marked ephemeral=true and cannot be used as a 'save:' target.",
             )
+        if root is None and rule.to in remote_roots:
+            raise _config_error(
+                origin,
+                f"Storage root '{rule.to}' is on machine '{remote_roots[rule.to]}', and 'save:' writes on this computer.",
+                "Use a root declared under the top-level 'storage_roots:' of the inventory or the workflow.",
+            )
         if root is None:
             raise ConfigError(
                 code="YAM-CFG-015",
@@ -783,7 +802,7 @@ def _validate_save_rules(
                 hint=(
                     f"Defined storage_roots: {', '.join(sorted(cfg.storage_roots))}."
                     if cfg.storage_roots
-                    else "Declare durable destinations under top-level 'storage_roots:'."
+                    else "Declare durable destinations under top-level 'storage_roots:', or pass your inventory with -i."
                 ),
             )
         ref = InputRef(from_job=_scoped_id(rule.from_job, scope, origin=origin), output=rule.output)
@@ -919,13 +938,17 @@ def validate_workflow_dict(
     check_files: bool = False,
     source_path: Path | None = None,
     entry_points: Iterable[Any] | None = None,
+    inventory_roots: Mapping[str, StorageRootConfig] | None = None,
+    remote_roots: Mapping[str, str] | None = None,
 ) -> ValidatedWorkflow:
     """Validate an already-parsed workflow dictionary into an executable ``ValidatedWorkflow``.
 
     Composite ``workflow:`` jobs are replaced by the jobs of their template, with ids like ``bench/train``.
     Only the plugins allow-listed under ``plugins:`` are loaded; ``entry_points`` replaces the installed ones.
+    ``save:`` can also use ``inventory_roots``; ``remote_roots`` are those it cannot reach, with their machine.
     """
     cfg = _parse_workflow(raw, workflow_steps(), default_name=default_name)
+    cfg = _add_inventory_roots(cfg, inventory_roots or {})
     steps, active_plugins = _load_workflow_plugins(cfg.plugins, entry_points)
     exp = _Expansion(steps=steps)
     source = source_path.resolve() if source_path else None
@@ -958,7 +981,7 @@ def validate_workflow_dict(
         execution_order=order,
         edges=edges,
         source_path=source_path,
-        save_rules=_validate_save_rules(scope, exp, deps),
+        save_rules=_validate_save_rules(scope, exp, deps, remote_roots or {}),
         composite_groups=exp.composites,
         composite_outputs={
             cid: {slot: ref.model_dump(by_alias=True) for slot, ref in exp.outputs[cid].items()} for cid in exp.composites
@@ -973,6 +996,8 @@ def load_and_validate_workflow(
     *,
     check_files: bool = False,
     entry_points: Iterable[Any] | None = None,
+    inventory_roots: Mapping[str, StorageRootConfig] | None = None,
+    remote_roots: Mapping[str, str] | None = None,
 ) -> ValidatedWorkflow:
     """Load UTF-8 YAML, expand env vars, reject mixed legacy sections, and validate the workflow DAG."""
     path = Path(yaml_path)
@@ -983,4 +1008,6 @@ def load_and_validate_workflow(
         check_files=check_files,
         source_path=path.resolve(),
         entry_points=entry_points,
+        inventory_roots=inventory_roots,
+        remote_roots=remote_roots,
     )

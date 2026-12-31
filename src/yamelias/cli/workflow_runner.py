@@ -6,6 +6,7 @@ import json
 import shutil
 import threading
 import uuid
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,15 @@ from yamelias.core.cache import (
 )
 from yamelias.core.errors import ConfigError, DataError, YameliasError
 from yamelias.core.events import EventLog, summarize_run_events
-from yamelias.core.executor import Executor, JobSpec, LocalProcessExecutor
+from yamelias.core.executor import (
+    DispatchRouter,
+    Executor,
+    JobResult,
+    JobSpec,
+    LocalProcessExecutor,
+    MachineAssignment,
+)
+from yamelias.core.inventory import InventoryConfig, describe_inventory, load_inventory
 from yamelias.core.leaderboard import write_leaderboard_csv
 from yamelias.core.manifest import sha256_file
 from yamelias.core.overwatch import ArtifactOverwatch, StagedInputs
@@ -35,8 +44,31 @@ from yamelias.core.registry import StepDescriptor
 from yamelias.core.workflow import ExpandedJob, ValidatedWorkflow, load_and_validate_workflow
 
 
-def _load_runnable_workflow(workflow_path: str | Path, *, check_files: bool) -> ValidatedWorkflow:
-    wf = load_and_validate_workflow(workflow_path, check_files=check_files)
+def open_inventory(inventory: InventoryConfig | str | Path | None, limit: str | None) -> InventoryConfig | None:
+    """Read the inventory given with ``-i``, if any. ``--limit`` means nothing without one."""
+    if inventory is None and limit is not None:
+        raise ConfigError(
+            code="YAM-CFG-012", origin="--limit", cause="'--limit' needs an inventory.", hint="Pass it with -i inventory.yml."
+        )
+    return load_inventory(inventory) if isinstance(inventory, str | Path) else inventory
+
+
+def load_workflow_for_inventory(
+    workflow_path: str | Path, inventory: InventoryConfig | None, *, check_files: bool = False
+) -> ValidatedWorkflow:
+    """Validate a workflow whose ``save:`` rules can use the storage roots of the inventory."""
+    return load_and_validate_workflow(
+        workflow_path,
+        check_files=check_files,
+        inventory_roots=inventory.save_roots() if inventory else None,
+        remote_roots=inventory.remote_roots() if inventory else None,
+    )
+
+
+def _load_runnable_workflow(
+    workflow_path: str | Path, *, check_files: bool, inventory: InventoryConfig | None = None
+) -> ValidatedWorkflow:
+    wf = load_workflow_for_inventory(workflow_path, inventory, check_files=check_files)
     if wf.config.inputs:
         raise ConfigError(
             code="YAM-CFG-015",
@@ -136,6 +168,24 @@ def _job_digests(job: ExpandedJob, spec: StepDescriptor, staged: StagedInputs) -
     return digests
 
 
+def _cache_key(
+    job: ExpandedJob, spec: StepDescriptor, digests: dict[str, Any] | None, *, wf: ValidatedWorkflow, device_class: str
+) -> str | None:
+    if digests is None or not spec.cacheable:
+        return None
+    return compute_semantic_cache_key(
+        step_name=job.step,
+        step_version=spec.step_version,
+        with_config=job.with_config,
+        input_digests=digests,
+        random_state=wf.config.runtime.random_state,
+        device_class=device_class,
+        device_sensitive=spec.device_sensitive,
+        redact_samples=job.redact_samples,
+        strip_operational=spec.run_fn is None,
+    )
+
+
 def _preview_input_digests(
     job: ExpandedJob,
     spec: StepDescriptor,
@@ -155,9 +205,16 @@ def plan_workflow_run(
     *,
     resume_run_id: str | None = None,
     use_cache: bool = True,
+    inventory: InventoryConfig | str | Path | None = None,
+    limit: str | None = None,
 ) -> dict[str, Any]:
-    """Preview which workflow jobs will hit cache vs execute/invalidate without running compute."""
-    wf = _load_runnable_workflow(workflow_path, check_files=True)
+    """Preview which workflow jobs will hit cache vs execute/invalidate without running compute.
+
+    With an ``inventory``, also show the machine of each job, or fail if a job has no valid one.
+    """
+    machines = open_inventory(inventory, limit)
+    wf = _load_runnable_workflow(workflow_path, check_files=True, inventory=machines)
+    assignments = DispatchRouter(machines, limit=limit).plan(wf) if machines else {}
     steps = wf.steps
     device_class = resolve_device_class(wf.config.runtime.device)
     cache = SemanticCache(cache_root(wf.config.runtime.experiments_dir))
@@ -176,21 +233,7 @@ def plan_workflow_run(
         spec = steps[job.step]
         upstream_invalid = any(dep in invalidated for dep in wf.dependencies[jid])
         digests = None if upstream_invalid else _preview_input_digests(job, spec, known_outputs, overwatch)
-        cache_key = (
-            compute_semantic_cache_key(
-                step_name=job.step,
-                step_version=spec.step_version,
-                with_config=job.with_config,
-                input_digests=digests,
-                random_state=wf.config.runtime.random_state,
-                device_class=device_class,
-                device_sensitive=spec.device_sensitive,
-                redact_samples=job.redact_samples,
-                strip_operational=spec.run_fn is None,
-            )
-            if (digests is not None and spec.cacheable)
-            else None
-        )
+        cache_key = _cache_key(job, spec, digests, wf=wf, device_class=device_class)
         prev = prev_jobs.get(jid)
         action, reason = "execute", "not cached"
         if upstream_invalid:
@@ -221,6 +264,7 @@ def plan_workflow_run(
                 "reason": reason,
                 "cache_key": cache_key,
                 "dependencies": list(wf.dependencies[jid]),
+                **(assignments[jid].to_dict() if jid in assignments else {}),
             }
         )
 
@@ -233,12 +277,36 @@ def plan_workflow_run(
         "jobs": plan_jobs,
         "composite_groups": wf.composite_groups,
         "composite_outputs": wf.composite_outputs,
+        **({"inventory": describe_inventory(machines, limit=limit)} if machines else {}),
     }
+
+
+def _submit_job(
+    spec: JobSpec,
+    resolved_inputs: dict[str, Any],
+    *,
+    executor: Executor,
+    event_log: EventLog,
+    cancel_event: threading.Event | None,
+) -> JobResult:
+    """Run one attempt. A job that no machine may run fails alone, like any other failed job."""
+    try:
+        return executor.submit(spec, resolved_inputs, event_log=event_log, cancel_event=cancel_event)
+    except YameliasError as exc:
+        error = exc.to_dict()
+        where = {"runs_on": spec.runs_on, "target_machine": spec.target_machine}
+        if exc.code == "YAM-SEC-001":
+            event_log.emit("taint_blocked", job_id=spec.job_id, step=spec.step, attempt=spec.attempt, data=where)
+        event_log.emit("failed", job_id=spec.job_id, step=spec.step, attempt=spec.attempt, error=error, data=where)
+        return JobResult(spec.job_id, "failed", spec.attempt, -1, 0.0, error=error)
 
 
 def _execute_with_retries(
     job: ExpandedJob,
     *,
+    step: StepDescriptor,
+    private: bool,
+    target_machine: str | None,
     run_id: str,
     job_dir: Path,
     resolved_inputs: dict[str, Any],
@@ -262,7 +330,14 @@ def _execute_with_retries(
         if job_dir.exists():
             shutil.rmtree(job_dir)
         job_dir.mkdir(parents=True, exist_ok=True)
-        event_log.emit("queued", job_id=job.job_id, step=job.step, attempt=attempt)
+        attempt_id = uuid.uuid4().hex
+        event_log.emit(
+            "queued",
+            job_id=job.job_id,
+            step=job.step,
+            attempt=attempt,
+            data={"attempt_id": attempt_id, **({"target_machine": target_machine} if target_machine else {})},
+        )
         spec = JobSpec(
             job_id=job.job_id,
             step=job.step,
@@ -273,8 +348,14 @@ def _execute_with_retries(
             timeout_seconds=timeout_s,
             runs_on=job.runs_on,
             cache_key=cache_key,
+            attempt_id=attempt_id,
+            target_machine=target_machine,
+            private=private,
+            required_extras=step.extras,
         )
-        last_result = executor.submit(spec, resolved_inputs, event_log=event_log, cancel_event=cancel_event)
+        last_result = _submit_job(
+            spec, resolved_inputs, executor=executor, event_log=event_log, cancel_event=cancel_event
+        )
         if last_result.status in {"ok", "cancelled"}:
             return last_result
     return last_result
@@ -361,6 +442,7 @@ def _run_one_job(
     executor: Executor,
     event_log: EventLog,
     cancel_event: threading.Event | None,
+    assignment: MachineAssignment | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
     """Execute or reuse one job, returning ``(job_state, leaderboard_rows, blocking_failure)``."""
     job_dir = run_dir / "jobs" / safe_job_relpath(job.job_id)
@@ -373,22 +455,7 @@ def _run_one_job(
 
     if staged.tainted:
         tainted_jobs.add(job.job_id)
-    all_digests = _job_digests(job, spec, staged)
-    cache_key = (
-        compute_semantic_cache_key(
-            step_name=job.step,
-            step_version=spec.step_version,
-            with_config=job.with_config,
-            input_digests=all_digests,
-            random_state=wf.config.runtime.random_state,
-            device_class=device_class,
-            device_sensitive=spec.device_sensitive,
-            redact_samples=job.redact_samples,
-            strip_operational=spec.run_fn is None,
-        )
-        if spec.cacheable
-        else None
-    )
+    cache_key = _cache_key(job, spec, _job_digests(job, spec, staged), wf=wf, device_class=device_class)
     cached = _try_cache_or_resume(
         job,
         run_id=run_id,
@@ -406,8 +473,12 @@ def _run_one_job(
         state = {"status": "cached", "step": job.step, "cache_key": cache_key, "outputs": outputs, "tainted": staged.tainted}
         return state, lb_rows, False
 
+    target = assignment.target_machine if assignment else None
     res = _execute_with_retries(
         job,
+        step=spec,
+        private=staged.tainted,
+        target_machine=target,
         run_id=run_id,
         job_dir=job_dir,
         resolved_inputs=staged.resolved,
@@ -418,6 +489,7 @@ def _run_one_job(
         event_log=event_log,
         cancel_event=cancel_event,
     )
+    ran_on = {"target_machine": target} if target else {}
     if res.status == "ok":
         produced[job.job_id] = res.outputs
         if use_cache and spec.cacheable and cache_key:
@@ -431,10 +503,10 @@ def _run_one_job(
                 plugins=wf.active_plugins,
             )
         state = {"status": "ok", "step": job.step, "cache_key": cache_key, "outputs": res.outputs, "tainted": staged.tainted}
-        return state, res.leaderboard_rows, False
+        return {**state, **ran_on}, res.leaderboard_rows, False
     if res.status == "cancelled":
-        return {"status": "cancelled", "step": job.step, "error": res.error}, [], False
-    return {"status": "failed", "step": job.step, "error": res.error}, [], not job.continue_on_error
+        return {"status": "cancelled", "step": job.step, "error": res.error, **ran_on}, [], False
+    return {"status": "failed", "step": job.step, "error": res.error, **ran_on}, [], not job.continue_on_error
 
 
 def _is_report_redacted(
@@ -484,11 +556,28 @@ def _promote_workflow_saves(
         raise
 
 
+def _open_run_executor(
+    inventory: InventoryConfig | None,
+    limit: str | None,
+    executor: Executor | None,
+    backends: Mapping[str, Executor] | None,
+) -> Executor:
+    """Without an inventory every job runs here. With one, ``executor`` is the one for local machines."""
+    if inventory is None:
+        return executor if executor is not None else LocalProcessExecutor()
+    local = {"local": executor} if executor is not None else {}
+    return DispatchRouter(inventory, limit=limit, backends={**local, **(backends or {})})
+
+
 def _init_workflow_run(
     workflow_path: str | Path,
     resume_run_id: str | None,
-) -> tuple[ValidatedWorkflow, Path, Path, dict[str, dict[str, Any]], EventLog]:
-    wf = _load_runnable_workflow(workflow_path, check_files=False)
+    inventory: InventoryConfig | None,
+    executor: Executor,
+) -> tuple[ValidatedWorkflow, Path, Path, dict[str, dict[str, Any]], EventLog, dict[str, MachineAssignment]]:
+    wf = _load_runnable_workflow(workflow_path, check_files=False, inventory=inventory)
+    # A job without a valid machine, or private data without a trusted one, stops the run before it starts.
+    assignments = executor.plan(wf) if isinstance(executor, DispatchRouter) else {}
     run_dir, prev_jobs = _load_resume_state(wf, resume_run_id)
     run_dir.mkdir(parents=True, exist_ok=True)
     wf_root = workflow_root(wf.config.runtime.experiments_dir, wf.name)
@@ -499,7 +588,40 @@ def _init_workflow_run(
     )
     event_log = EventLog(run_dir / "events.jsonl", run_id=run_dir.name)
     event_log.emit("run_started", data={"workflow": wf.name, "resumed": resume_run_id is not None})
-    return wf, run_dir, wf_root, prev_jobs, event_log
+    return wf, run_dir, wf_root, prev_jobs, event_log, assignments
+
+
+def _finish_run(
+    wf: ValidatedWorkflow,
+    *,
+    run_dir: Path,
+    wf_root: Path,
+    run_status: str,
+    job_states: dict[str, dict[str, Any]],
+    leaderboard_rows: list[dict[str, Any]],
+    saved: dict[str, dict[str, Any]],
+    event_log: EventLog,
+) -> dict[str, Any]:
+    """Write the files and events that close a run, and return its summary."""
+    run_id = run_dir.name
+    lb_path = write_leaderboard_csv(leaderboard_rows, run_dir / "leaderboard.csv") if leaderboard_rows else None
+    manifest_path = _write_workflow_manifest(
+        run_dir, wf=wf, run_id=run_id, run_status=run_status, job_states=job_states, leaderboard_path=lb_path, saved=saved
+    )
+    final_event = {"ok": "run_finished", "failed": "run_failed", "cancelled": "run_cancelled"}[run_status]
+    event_log.emit(final_event, status=run_status)
+    write_latest_pointer(wf_root, run_id=run_id, run_dir=run_dir)
+    return {
+        "mode": "workflow",
+        "workflow": wf.name,
+        "run_id": run_id,
+        "run_dir": str(run_dir),
+        "run_status": run_status,
+        "manifest": str(manifest_path),
+        "leaderboard": str(lb_path) if lb_path else None,
+        "saved": saved,
+        "jobs": job_states,
+    }
 
 
 def run_workflow(
@@ -509,12 +631,21 @@ def run_workflow(
     use_cache: bool = True,
     executor: Executor | None = None,
     cancel_event: threading.Event | None = None,
+    inventory: InventoryConfig | str | Path | None = None,
+    limit: str | None = None,
+    backends: Mapping[str, Executor] | None = None,
 ) -> dict[str, Any]:
-    """Execute a validated ``jobs:`` workflow in 3-zone layout with Overwatch and caching."""
-    wf, run_dir, wf_root, prev_jobs, event_log = _init_workflow_run(workflow_path, resume_run_id)
+    """Execute a validated ``jobs:`` workflow in 3-zone layout with Overwatch and caching.
+
+    With an ``inventory``, each job goes to the executor in ``backends`` for the kind of its machine.
+    """
+    machines = open_inventory(inventory, limit)
+    exec_impl = _open_run_executor(machines, limit, executor, backends)
+    wf, run_dir, wf_root, prev_jobs, event_log, assignments = _init_workflow_run(
+        workflow_path, resume_run_id, machines, exec_impl
+    )
     run_id = run_dir.name
     steps = wf.steps
-    exec_impl = executor if executor is not None else LocalProcessExecutor()
     cache = SemanticCache(cache_root(wf.config.runtime.experiments_dir))
     overwatch = ArtifactOverwatch(matrix_groups=wf.matrix_groups)
     device_class = resolve_device_class(wf.config.runtime.device)
@@ -551,6 +682,7 @@ def run_workflow(
             executor=exec_impl,
             event_log=event_log,
             cancel_event=cancel_event,
+            assignment=assignments.get(jid),
         )
         job_states[jid] = state
         leaderboard_rows.extend(lb_rows)
@@ -578,22 +710,7 @@ def run_workflow(
         else {}
     )
     run_status = "cancelled" if cancelled_any else ("failed" if failed_blocking else "ok")
-    lb_path = write_leaderboard_csv(leaderboard_rows, run_dir / "leaderboard.csv") if leaderboard_rows else None
-    manifest_path = _write_workflow_manifest(
-        run_dir, wf=wf, run_id=run_id, run_status=run_status, job_states=job_states, leaderboard_path=lb_path, saved=saved
+    return _finish_run(
+        wf, run_dir=run_dir, wf_root=wf_root, run_status=run_status, job_states=job_states,
+        leaderboard_rows=leaderboard_rows, saved=saved, event_log=event_log,
     )
-    event_log.emit(
-        "run_cancelled" if cancelled_any else ("run_failed" if failed_blocking else "run_finished"), status=run_status
-    )
-    write_latest_pointer(wf_root, run_id=run_id, run_dir=run_dir)
-    return {
-        "mode": "workflow",
-        "workflow": wf.name,
-        "run_id": run_id,
-        "run_dir": str(run_dir),
-        "run_status": run_status,
-        "manifest": str(manifest_path),
-        "leaderboard": str(lb_path) if lb_path else None,
-        "saved": saved,
-        "jobs": job_states,
-    }

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import redirect_stdout
 from typing import NoReturn
 
@@ -58,6 +58,31 @@ def _run_cli_action[T](stage: str, as_json: bool, work: Callable[[], T]) -> T:
         )
 
 
+_inventory_option = click.option(
+    "-i", "--inventory", "inventory_path", default=None, type=click.Path(exists=False),
+    help="Private inventory.yml with your machines and storage roots (`jobs:` workflows only).",
+)
+_limit_option = click.option(
+    "--limit", default=None, help="Use only these machines or groups of the inventory, separated by commas."
+)
+
+
+def _reject_inventory_for_legacy(inventory_path: str | None, limit: str | None) -> None:
+    if inventory_path is not None or limit is not None:
+        raise ConfigError(
+            code="YAM-CFG-012",
+            origin="--inventory" if inventory_path is not None else "--limit",
+            cause="'--inventory' and '--limit' require a 'jobs:' workflow YAML.",
+            hint="A legacy pipeline always runs on this computer.",
+        )
+
+
+def _echo_warnings(machines: Iterable[tuple[str, dict[str, object]]]) -> None:
+    for job_id, info in machines:
+        for warning in info.get("warnings") or ():  # type: ignore[attr-defined]
+            click.echo(f"Warning: {job_id}: {warning}", err=True)
+
+
 @click.group()
 def cli() -> None:
     """yamelias: YAML-driven NLP experimentation pipeline."""
@@ -66,16 +91,30 @@ def cli() -> None:
 @cli.command("validate", cls=_JsonCommand)
 @click.argument("config_path", type=click.Path(exists=False))
 @click.option("--check-files", is_flag=True, help="Verify that configured dataset files exist.")
+@_inventory_option
+@_limit_option
 @click.option("--json", "as_json", is_flag=True, help="Output structured JSON.")
-def validate_cmd(config_path: str, check_files: bool, as_json: bool) -> None:
+def validate_cmd(
+    config_path: str, check_files: bool, inventory_path: str | None, limit: str | None, as_json: bool
+) -> None:
     """Validate a pipeline or `jobs:` workflow YAML before executing any stage."""
+    from yamelias.cli.workflow_runner import load_workflow_for_inventory, open_inventory
     from yamelias.core.config import read_config_file
-    from yamelias.core.workflow import is_workflow_yaml, load_and_validate_workflow
+    from yamelias.core.executor import DispatchRouter
+    from yamelias.core.workflow import is_workflow_yaml
+
+    machines: dict[str, dict[str, object]] = {}
 
     def _validate() -> tuple[str, object]:
         raw = read_config_file(config_path)
         if is_workflow_yaml(raw):
-            return "workflow", load_and_validate_workflow(config_path, check_files=check_files)
+            inventory = open_inventory(inventory_path, limit)
+            wf = load_workflow_for_inventory(config_path, inventory, check_files=check_files)
+            if inventory is not None:
+                plan = DispatchRouter(inventory, limit=limit).plan(wf)
+                machines.update({job_id: assigned.to_dict() for job_id, assigned in plan.items()})
+            return "workflow", wf
+        _reject_inventory_for_legacy(inventory_path, limit)
         return "legacy", load_and_validate_config(config_path, check_files=check_files)
 
     mode, obj = _run_cli_action("validate", as_json, _validate)
@@ -96,6 +135,7 @@ def validate_cmd(config_path: str, check_files: bool, as_json: bool) -> None:
                         "inputs": {k: v.model_dump() for k, v in wf.config.inputs.items()},  # type: ignore[attr-defined]
                         "plugins": wf.active_plugins,  # type: ignore[attr-defined]
                         "save_targets": sorted(wf.config.save),  # type: ignore[attr-defined]
+                        **({"machines": machines} if machines else {}),
                     }
                 )
             )
@@ -104,6 +144,9 @@ def validate_cmd(config_path: str, check_files: bool, as_json: bool) -> None:
             f"Valid workflow '{wf.name}' ({len(wf.jobs)} job(s), "  # type: ignore[attr-defined]
             f"order={list(wf.execution_order)})."  # type: ignore[attr-defined]
         )
+        for job_id, info in machines.items():
+            click.echo(f"  - {job_id}: {info['target_machine']} ({info['machine_kind']})")
+        _echo_warnings(machines.items())
         return
 
     cfg = obj
@@ -144,6 +187,8 @@ def validate_cmd(config_path: str, check_files: bool, as_json: bool) -> None:
 @click.option("--resume", "resume_run_id", default=None, help="Resume a `jobs:` workflow run in place by run_id or path.")
 @click.option("--no-cache", "no_cache", is_flag=True, default=False, help="Disable cross-run `.cache/` lookup for `jobs:` workflows.")
 @click.option("--check", "check_only", is_flag=True, default=False, help="Preview cache hits vs executions without running jobs.")
+@_inventory_option
+@_limit_option
 @click.option("--json", "as_json", is_flag=True, help="Print run summary as JSON (messages go to stderr).")
 def run_cmd(
     config_path: str,
@@ -152,6 +197,8 @@ def run_cmd(
     resume_run_id: str | None,
     no_cache: bool,
     check_only: bool,
+    inventory_path: str | None,
+    limit: str | None,
     as_json: bool,
 ) -> None:
     """Validate and execute a legacy pipeline or a `jobs:` workflow."""
@@ -170,9 +217,11 @@ def run_cmd(
                     cause="'--only' is only supported for legacy single-pipeline YAMLs, not 'jobs:' workflows.",
                     hint="Use '--resume' or standalone step CLIs to re-run individual jobs.",
                 )
-            if check_only:
-                return plan_workflow_run(config_path, resume_run_id=resume_run_id, use_cache=not no_cache)
-            return run_workflow(config_path, resume_run_id=resume_run_id, use_cache=not no_cache)
+            start = plan_workflow_run if check_only else run_workflow
+            return start(
+                config_path, resume_run_id=resume_run_id, use_cache=not no_cache, inventory=inventory_path, limit=limit
+            )
+        _reject_inventory_for_legacy(inventory_path, limit)
         if resume_run_id or no_cache or check_only:
             raise ConfigError(
                 code="YAM-CFG-012",
@@ -205,7 +254,9 @@ def run_cmd(
     if result.get("mode") == "check":
         click.echo(f"Workflow '{result['workflow']}' check preview:")
         for j in result.get("jobs") or []:  # type: ignore[union-attr]
-            click.echo(f"  - {j['job_id']} ({j['step']}): {j['action']} ({j['reason']})")
+            on = f" on {j['target_machine']}" if "target_machine" in j else ""
+            click.echo(f"  - {j['job_id']} ({j['step']}): {j['action']}{on} ({j['reason']})")
+        _echo_warnings((j["job_id"], j) for j in result.get("jobs") or [])  # type: ignore[union-attr]
         return
     click.echo(
         f"Completed {result['run_id']} ({result['corpus_rows']} corpus rows). "
@@ -443,6 +494,41 @@ def plugins_list_cmd(as_json: bool) -> None:
     for item in items:
         dist = item["distribution"] or "unknown"
         click.echo(f"{dist}:{item['name']} (v{item['version']})")
+
+
+@cli.group("inventory")
+def inventory_group() -> None:
+    """Check the private inventory.yml with your machines."""
+
+
+@inventory_group.command("check", cls=_JsonCommand)
+@click.option("-i", "--inventory", "inventory_path", required=True, type=click.Path(exists=False), help="Private inventory.yml to check.")
+@_limit_option
+@click.option("--json", "as_json", is_flag=True, help="Output structured JSON.")
+def inventory_check_cmd(inventory_path: str, limit: str | None, as_json: bool) -> None:
+    """Check an inventory and show its machines, groups and storage roots. It connects to nothing."""
+    from yamelias.core.inventory import describe_inventory, load_inventory
+
+    info = _run_cli_action("inventory check", as_json, lambda: describe_inventory(load_inventory(inventory_path), limit=limit))
+    if as_json:
+        click.echo(json_text({"status": "ok", "mode": "check", "inventory": inventory_path, **info}))
+        return
+    click.echo(f"Valid inventory '{inventory_path}' ({len(info['machines'])} machine(s)).")
+    for name, machine in info["machines"].items():
+        has = machine["capabilities"]
+        gpu = (has["gpu_name"] or "yes") if has["gpu"] else "no"
+        click.echo(
+            f"  {'*' if machine['selected'] else '-'} {name} ({machine['kind']}): allow_private={machine['allow_private']}, "
+            f"ephemeral={machine['ephemeral']}, gpu={gpu}, extras={', '.join(has['extras']) or 'not declared'}"
+        )
+        for root_name, root in machine["storage_roots"].items():
+            click.echo(f"      root {root_name}: {root['path']} (allow_private={root['allow_private']}, ephemeral={root['ephemeral']})")
+    for group, members in info["groups"].items():
+        click.echo(f"  group {group}: {', '.join(members) or 'empty'}")
+    for root_name, root in info["storage_roots"].items():
+        click.echo(f"  root {root_name}: {root['path']} (allow_private={root['allow_private']}, ephemeral={root['ephemeral']})")
+    if limit is not None:
+        click.echo(f"Selected by --limit '{limit}' (*): {', '.join(info['selected_machines'])}")
 
 
 @cli.group("colab")

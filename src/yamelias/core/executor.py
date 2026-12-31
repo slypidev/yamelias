@@ -1,4 +1,4 @@
-"""Executor protocol and isolated per-job subprocess executor (D2)."""
+"""Executor protocol, isolated per-job subprocess executor, and routing of jobs to machines (D2, S5)."""
 
 from __future__ import annotations
 
@@ -9,12 +9,22 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+import uuid
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-from yamelias.core.errors import StepExecutionError
+from yamelias.core.errors import ConfigError, StepExecutionError
 from yamelias.core.events import EventLog
+from yamelias.core.inventory import (
+    InventoryConfig,
+    compatibility_warnings,
+    machine_library_version,
+    resolve_target_machines,
+    select_machines,
+)
+from yamelias.core.workflow import ValidatedWorkflow
 
 JobStatus = Literal["ok", "failed", "cancelled", "cached"]
 _POLL_INTERVAL_SECONDS = 0.05
@@ -35,6 +45,11 @@ class JobSpec:
     cache_key: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     entrypoint: list[str] | None = None
+    # Unique for every try of a job: a lost machine that comes back late must not replace a newer result.
+    attempt_id: str = ""
+    target_machine: str | None = None
+    private: bool = False
+    required_extras: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -253,6 +268,7 @@ class LocalProcessExecutor:
             "step": job.step,
             "run_id": job.run_id,
             "attempt": job.attempt,
+            "attempt_id": job.attempt_id,
             "job_dir": str(job_dir),
             "with_config": job.with_config,
             "resolved_inputs": resolved_inputs,
@@ -381,3 +397,151 @@ class LocalProcessExecutor:
             err = StepExecutionError(code="YAM-RUN-000", stage=job.step, origin=job.job_id, cause=cause).to_dict()
         self._emit(event_log, "failed", job, error=err, data={"duration_seconds": duration, "exit_code": exit_code})
         return JobResult(job.job_id, "failed", job.attempt, exit_code, duration, error=err, stdout_log=stdout_log, stderr_log=stderr_log)
+
+
+@dataclass(frozen=True)
+class MachineAssignment:
+    """Machine chosen for one job, and every machine that could run it."""
+
+    target_machine: str
+    kind: str
+    candidate_machines: tuple[str, ...]
+    private: bool = False
+    warnings: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target_machine": self.target_machine,
+            "machine_kind": self.kind,
+            "candidate_machines": list(self.candidate_machines),
+            "private": self.private,
+            "warnings": list(self.warnings),
+        }
+
+
+def _tainted_jobs(wf: ValidatedWorkflow) -> set[str]:
+    """Return the jobs that will read private data, as Overwatch marks them during a run."""
+    sources: dict[str, set[str]] = {}
+    for edge in wf.edges:
+        sources.setdefault(edge["to"], set()).add(edge["from"])
+    tainted: set[str] = set()
+    for job_id in wf.execution_order:
+        if wf.jobs[job_id].private or sources.get(job_id, set()) & tainted:
+            tainted.add(job_id)
+    return tainted
+
+
+class DispatchRouter:
+    """Send each job to the executor of the kind of machine that ``runs_on``, the inventory and ``--limit`` choose.
+
+    ``backends`` maps a machine kind to its executor. ``local`` runs subprocesses here unless it is replaced.
+    """
+
+    def __init__(
+        self,
+        inventory: InventoryConfig,
+        *,
+        limit: str | None = None,
+        backends: Mapping[str, Executor] | None = None,
+    ) -> None:
+        select_machines(inventory, limit)  # a wrong limit fails now, not in the middle of a run
+        self.inventory = inventory
+        self.limit = limit
+        self._backends: dict[str, Executor] = {"local": LocalProcessExecutor(), **(backends or {})}
+
+    def assign(
+        self,
+        runs_on: str,
+        *,
+        private: bool = False,
+        required_extras: Iterable[str] = (),
+        required_versions: Mapping[str, str] | None = None,
+        origin: str = "runs_on",
+    ) -> MachineAssignment:
+        """Choose the first allowed machine, preferring one whose executor is attached."""
+        extras, versions = tuple(required_extras), dict(required_versions or {})
+        candidates = resolve_target_machines(
+            self.inventory,
+            runs_on,
+            limit=self.limit,
+            private=private,
+            required_extras=extras,
+            required_versions=versions,
+            origin=origin,
+        )
+        machines = self.inventory.machines
+        target = next((name for name in candidates if machines[name].kind in self._backends), candidates[0])
+        kind = machines[target].kind
+        warnings = compatibility_warnings(self.inventory, target, extras, versions)
+        if kind not in self._backends:
+            warnings.append(f"Machine '{target}' ({kind}) cannot run jobs yet: no executor is attached for it.")
+        return MachineAssignment(target, kind, candidates, private, tuple(warnings))
+
+    def plan(self, wf: ValidatedWorkflow) -> dict[str, MachineAssignment]:
+        """Assign every job of a workflow before anything runs, or raise for the first one with no valid machine."""
+        tainted = _tainted_jobs(wf)
+        assignments: dict[str, MachineAssignment] = {}
+        for job_id in wf.execution_order:
+            job = wf.jobs[job_id]
+            assignments[job_id] = self.assign(
+                job.runs_on,
+                private=job_id in tainted,
+                required_extras=wf.steps[job.step].extras,
+                required_versions=self._model_versions(wf, job_id, assignments),
+                origin=f"jobs.{job_id}.runs_on",
+            )
+        return assignments
+
+    def _model_versions(
+        self, wf: ValidatedWorkflow, job_id: str, assignments: Mapping[str, MachineAssignment]
+    ) -> dict[str, str]:
+        """Return the scikit-learn that wrote the ``.joblib`` models a job reads: another one may not load them."""
+        versions: dict[str, str] = {}
+        for edge in wf.edges:
+            if edge["to"] != job_id:
+                continue
+            ports = {port.name: port.kind for port in wf.steps[wf.jobs[edge["from"]].step].outputs}
+            if ports.get(edge["output"]) not in {"model", "model_map"}:
+                continue
+            producer = assignments[edge["from"]].target_machine
+            version = machine_library_version(self.inventory.machines[producer], "scikit-learn")
+            if version is not None and versions.setdefault("scikit-learn", version) != version:
+                raise ConfigError(
+                    code="YAM-CFG-016",
+                    origin=f"jobs.{job_id}.inputs",
+                    cause=f"This job reads models made with scikit-learn {versions['scikit-learn']} and {version}.",
+                    hint="Train them on machines with the same major.minor version of scikit-learn.",
+                )
+        return versions
+
+    def submit(
+        self,
+        job: JobSpec,
+        resolved_inputs: dict[str, Any],
+        *,
+        event_log: EventLog | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> JobResult:
+        """Check again that the machine may run ``job``, now that its real inputs are known, and send it there."""
+        origin = f"jobs.{job.job_id}.runs_on"
+        assignment = self.assign(job.runs_on, private=job.private, required_extras=job.required_extras, origin=origin)
+        target = job.target_machine or assignment.target_machine
+        if target not in assignment.candidate_machines:
+            raise ConfigError(
+                code="YAM-SEC-001" if job.private else "YAM-CFG-016",
+                origin=origin,
+                cause=f"Machine '{target}' may not run this job.",
+                hint=f"Allowed machines: {', '.join(assignment.candidate_machines)}.",
+            )
+        kind = self.inventory.machines[target].kind
+        backend = self._backends.get(kind)
+        if backend is None:
+            raise StepExecutionError(
+                code="YAM-RUN-019",
+                stage=job.step,
+                origin=job.job_id,
+                cause=f"Machine '{target}' ({kind}) cannot run jobs yet: no executor is attached for it.",
+                hint="Use runs_on or --limit to choose a machine of kind 'local'.",
+            )
+        routed = replace(job, target_machine=target, attempt_id=job.attempt_id or uuid.uuid4().hex)
+        return backend.submit(routed, resolved_inputs, event_log=event_log, cancel_event=cancel_event)
