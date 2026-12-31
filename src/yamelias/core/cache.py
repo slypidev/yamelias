@@ -8,14 +8,16 @@ import json
 import os
 import re
 import shutil
+import tarfile
 import threading
 import time
 import uuid
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from yamelias.core.errors import ConfigError
+from yamelias.core.errors import ConfigError, DataError
 from yamelias.core.manifest import sha256_file
 
 OPERATIONAL_FIELDS: frozenset[str] = frozenset(
@@ -37,7 +39,10 @@ _STEP_CRITICAL_LIBS: dict[str, tuple[str, ...]] = {
     "llm": ("torch", "transformers", "peft"),
     "rag": ("faiss-cpu", "sentence-transformers"),
 }
+# Libraries whose version decides the result of some step: a worker reports the ones it has.
+CRITICAL_LIBRARIES: tuple[str, ...] = tuple(dict.fromkeys(lib for libs in _STEP_CRITICAL_LIBS.values() for lib in libs))
 _UNSAFE_DIR_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_WINDOWS_DEVICE = re.compile(r"(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)", re.IGNORECASE)
 _ATOMIC_WRITE_LOCK = threading.Lock()
 
 
@@ -119,8 +124,8 @@ def sha256_path(path: str | Path) -> str:
         return sha256_file(p)
     if p.is_dir():
         digest = hashlib.sha256()
-        for child in sorted(f for f in p.rglob("*") if f.is_file()):
-            rel = child.relative_to(p).as_posix()
+        # Sort by text: Windows and Linux order paths differently, and both must get the same hash.
+        for rel, child in sorted((f.relative_to(p).as_posix(), f) for f in p.rglob("*") if f.is_file()):
             digest.update(rel.encode("utf-8"))
             digest.update(b"\0")
             digest.update(sha256_file(child).encode("ascii"))
@@ -150,6 +155,65 @@ def link_or_copy(src: str | Path, dst: str | Path) -> Path:
     except OSError:
         shutil.copy2(src_path, dst_path)
     return dst_path
+
+
+def safe_relative_path(name: str) -> Path:
+    """Return an untrusted POSIX path as a relative one, or raise if it could leave its folder on any system."""
+    for part in name.split("/"):
+        if part in {"", ".", ".."} or part[-1] in ". " or _UNSAFE_DIR_CHARS.search(part) or _WINDOWS_DEVICE.match(part):
+            raise DataError(
+                code="YAM-SEC-004", origin="artifact", cause=f"Unsafe file path {name[:200]!r}: it could leave the folder it belongs to."
+            )
+    return Path(*name.split("/"))
+
+
+def pack_files(archive: Path, files: Mapping[str, Path]) -> Path:
+    """Write ``files`` (name inside the archive -> file) to a plain tar. The same files always give the same bytes."""
+    with tarfile.open(archive, "w", format=tarfile.PAX_FORMAT) as tar:
+        for name, path in sorted(files.items()):
+            safe_relative_path(name)
+            info = tarfile.TarInfo(name)
+            with path.open("rb") as fh:
+                info.size = os.fstat(fh.fileno()).st_size
+                tar.addfile(info, fh)
+    return archive
+
+
+def unpack_files(archive: Path, target: Path) -> dict[str, Path]:
+    """Extract an untrusted tar into the new folder ``target``. Only plain files with safe names are accepted."""
+    target.mkdir(parents=True)
+    found: dict[str, Path] = {}
+    seen: set[str] = set()
+    limit = archive.stat().st_size
+    try:
+        with tarfile.open(archive, "r:") as tar:
+            for member in tar:
+                relative = safe_relative_path(member.name)
+                # Links could lead outside, and a sparse file can claim to be far bigger than the archive.
+                plain = member.type in {tarfile.REGTYPE, tarfile.AREGTYPE} and not member.issparse() and member.size <= limit
+                if not plain or member.name.lower() in seen:
+                    raise DataError(
+                        code="YAM-SEC-004", origin="artifact", cause=f"Refused archive entry {member.name[:200]!r}: only plain files are allowed, once each."
+                    )
+                seen.add(member.name.lower())
+                path = target / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                source = tar.extractfile(member)
+                with path.open("xb") as fh:
+                    shutil.copyfileobj(source, fh)  # type: ignore[arg-type]
+                found[member.name] = path
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        raise DataError(code="YAM-DAT-007", origin="artifact", cause=f"Could not read the archive: {type(exc).__name__}: {exc}") from exc
+    return found
+
+
+def map_strings(value: Any, change: Callable[[str], Any]) -> Any:
+    """Return a copy of a JSON-like value with ``change`` applied to every string that is not a key."""
+    if isinstance(value, dict):
+        return {key: map_strings(item, change) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [map_strings(item, change) for item in value]
+    return change(value) if isinstance(value, str) else value
 
 
 def _strip_operational(value: Any) -> Any:
@@ -183,6 +247,11 @@ def resolve_device_class(requested_device: str) -> str:
         return "cpu"
 
 
+def is_environment_sensitive(step_name: str, device_sensitive: bool) -> bool:
+    """Return True when the device or the libraries of a machine can change the result of a step."""
+    return device_sensitive or step_name in _STEP_CRITICAL_LIBS
+
+
 def compute_semantic_cache_key(
     *,
     step_name: str,
@@ -194,13 +263,17 @@ def compute_semantic_cache_key(
     device_sensitive: bool = False,
     redact_samples: bool = False,
     strip_operational: bool = True,
+    library_versions: Mapping[str, str] | None = None,
 ) -> str:
-    """Hash scientific inputs into a deterministic 64-char SHA-256 semantic cache key (C4)."""
-    libs = {
-        pkg: ver
-        for pkg in _STEP_CRITICAL_LIBS.get(step_name, ())
-        if (ver := _major_minor(pkg)) is not None
-    }
+    """Hash scientific inputs into a deterministic 64-char SHA-256 semantic cache key (C4).
+
+    ``device_class`` and ``library_versions`` describe the machine that runs the job. Without versions, it is this one.
+    """
+    libs = {}
+    for pkg in _STEP_CRITICAL_LIBS.get(step_name, ()):
+        found = _major_minor(pkg) if library_versions is None else library_versions.get(pkg)
+        if found is not None:
+            libs[pkg] = ".".join(found.split(".")[:2])
     payload: dict[str, Any] = {
         "schema": "semantic_cache_v1",
         "step_name": step_name,

@@ -20,14 +20,20 @@ from socketserver import TCPServer
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+from yamelias.cli.hub import DEFAULT_LEASE_SECONDS, MAX_UPLOAD_BYTES, HubError
 from yamelias.cli.step_command import json_text
 from yamelias.cli.web_state import MonitorState, WebError
+from yamelias.cli.workflow_runner import load_workflow_for_inventory
 from yamelias.core.errors import ConfigError, StepExecutionError, YameliasError
-from yamelias.core.workflow import load_and_validate_workflow
+from yamelias.core.inventory import load_inventory
 
 DEFAULT_PORT = 8765
 DEFAULT_EXPERIMENTS_DIR = "experiments"
 MAX_BODY_BYTES = 64 * 1024
+# Workers list the files they already have.
+MAX_WORKER_BODY_BYTES = 1024 * 1024
+# A refused upload up to this size is read to the end, so that the worker gets the reason and not a broken connection.
+MAX_DRAIN_BYTES = 16 * 1024 * 1024
 # Anybody on the network can try tokens, so a short one is refused there.
 MIN_LAN_TOKEN = 16
 HEARTBEAT_SECONDS = 5.0
@@ -68,6 +74,8 @@ class ServeConfig:
     experiments_dir: Path
     workflow_path: Path | None = None
     workflow_name: str | None = None
+    inventory_path: Path | None = None
+    lease_seconds: float = DEFAULT_LEASE_SECONDS
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -79,6 +87,8 @@ class ServeConfig:
             "experiments_dir_exists": self.experiments_dir.is_dir(),
             "workflow": self.workflow_name,
             "workflow_path": str(self.workflow_path) if self.workflow_path else None,
+            "inventory": str(self.inventory_path) if self.inventory_path else None,
+            "lease_seconds": self.lease_seconds,
         }
 
 
@@ -106,6 +116,8 @@ def resolve_serve_config(
     port: int = DEFAULT_PORT,
     token: str | None = None,
     allow_lan: bool = False,
+    inventory: str | None = None,
+    lease_seconds: float = DEFAULT_LEASE_SECONDS,
 ) -> ServeConfig:
     """Check every setting without opening a port."""
     host = host.strip()
@@ -130,7 +142,8 @@ def resolve_serve_config(
                 cause=f"The token needs at least {shortest} character(s) for this host.",
                 hint="Leave out --token to get a random one.",
             )
-    wf = load_and_validate_workflow(workflow_path) if workflow_path else None
+    machines = load_inventory(inventory) if inventory else None
+    wf = load_workflow_for_inventory(workflow_path, machines) if workflow_path else None
     folder = _resolve_experiments_dir(experiments_dir, wf.config.runtime.experiments_dir if wf else None)
     return ServeConfig(
         host=host,
@@ -139,6 +152,8 @@ def resolve_serve_config(
         experiments_dir=folder,
         workflow_path=Path(workflow_path).resolve() if workflow_path else None,
         workflow_name=wf.name if wf else None,
+        inventory_path=Path(inventory).resolve() if inventory else None,
+        lease_seconds=lease_seconds,
     )
 
 
@@ -167,7 +182,13 @@ class MonitorServer(ThreadingHTTPServer):
         self.session = secrets.token_urlsafe(32)
         self.closing = threading.Event()
         self.heartbeat = HEARTBEAT_SECONDS
-        self.state = MonitorState(config.experiments_dir, config.workflow_path, config.workflow_name)
+        self.state = MonitorState(
+            config.experiments_dir,
+            config.workflow_path,
+            config.workflow_name,
+            inventory_path=config.inventory_path,
+            lease_seconds=config.lease_seconds,
+        )
         host = "127.0.0.1" if config.host.lower() == "localhost" else config.host
         self.address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
         try:
@@ -282,9 +303,13 @@ class _Handler(BaseHTTPRequestHandler):
     def _token_matches(self, given: str) -> bool:
         return hmac.compare_digest(given.encode("utf-8", "surrogatepass"), self.server.token.encode("utf-8"))
 
-    def _has_bearer(self) -> bool:
+    def _bearer(self) -> str | None:
         scheme, _, given = self.headers.get("Authorization", "").partition(" ")
-        return scheme.lower() == "bearer" and self._token_matches(given.strip())
+        return given.strip() if scheme.lower() == "bearer" else None
+
+    def _has_bearer(self) -> bool:
+        given = self._bearer()
+        return given is not None and self._token_matches(given)
 
     def _has_session(self) -> bool:
         try:
@@ -295,6 +320,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _require_login(self) -> None:
         if not (self._has_bearer() or self._has_session()):
+            if self.server.state.hub.is_worker_token(self._bearer() or ""):
+                raise WebError(403, "YAM-SEC-002", "The token of a worker only lets it run jobs.", hint="Use the token of the server.")
             raise WebError(
                 401, "YAM-SEC-002", "Sign in first.", hint="Send `Authorization: Bearer <token>`, or open the link that the server printed."
             )
@@ -324,17 +351,20 @@ class _Handler(BaseHTTPRequestHandler):
 
     # Reading requests
 
-    def _read_body(self) -> bytes:
-        """Read the body before any check, so that a refused client still gets its answer."""
+    def _body_length(self, limit: int) -> int:
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
         if length < 0 or self.headers.get("Transfer-Encoding"):
             raise WebError(400, "YAM-CFG-012", "The request needs a valid Content-Length.")
-        if length > MAX_BODY_BYTES:
+        if length > limit:
             raise WebError(413, "YAM-CFG-012", "The request is too large.")
-        return self.rfile.read(length)
+        return length
+
+    def _read_body(self, limit: int = MAX_BODY_BYTES) -> bytes:
+        """Read the body before any check, so that a refused client still gets its answer."""
+        return self.rfile.read(self._body_length(limit))
 
     @staticmethod
     def _options(body: bytes, allowed: dict[str, type]) -> dict[str, Any]:
@@ -368,7 +398,7 @@ class _Handler(BaseHTTPRequestHandler):
     def _answer(self, work: Any) -> None:
         try:
             work()
-        except WebError as exc:
+        except (WebError, HubError) as exc:
             self._send_json(exc.http_status, {"status": "error", "error": exc.to_dict()})
         except YameliasError as exc:
             self._send_json(422, {"status": "error", "error": exc.to_dict()})
@@ -400,6 +430,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._home()
             case ["assets", name] if name in ASSETS:
                 self._send(200, files("yamelias.cli.web_assets").joinpath(name).read_bytes(), ASSETS[name])
+            case ["api", "worker", "blobs", sha256]:
+                self._send_blob(sha256)
             case ["api", *rest]:
                 self._require_login()
                 self._get_api(rest)
@@ -428,6 +460,8 @@ class _Handler(BaseHTTPRequestHandler):
         match rest:
             case ["overview"]:
                 self._send_json(200, {"status": "ok", **state.overview()})
+            case ["workers"]:
+                self._send_json(200, {"status": "ok", "workers": state.hub.list_workers()})
             case ["workflow"]:
                 query = self._query()
                 if ("workflow" in query) != ("run_id" in query):
@@ -443,11 +477,18 @@ class _Handler(BaseHTTPRequestHandler):
                 raise WebError(404, "YAM-CFG-012", "Unknown address.")
 
     def _post(self) -> None:
+        segments = self._segments()
+        if segments[:2] == ["api", "worker"]:
+            self._post_worker(segments[2:])
+            return
         body = self._read_body()
         self._check_source()
         self._check_post()
         state = self.server.state
-        match self._segments():
+        match segments:
+            case ["api", "workers", *rest]:
+                self._require_login()
+                self._send_json(200, {"status": "ok", **self._manage_workers(rest, body)})
             case ["api", "auth", "login"]:
                 if not self._token_matches(self._options(body, {"token": str}).get("token", "")):
                     raise WebError(401, "YAM-SEC-002", "That token is not correct.", hint="Copy it from the terminal where the server runs.")
@@ -465,6 +506,78 @@ class _Handler(BaseHTTPRequestHandler):
             case _:
                 self._require_login()
                 raise WebError(404, "YAM-CFG-012", "Unknown address.")
+
+    def _manage_workers(self, rest: list[str], body: bytes) -> dict[str, Any]:
+        hub = self.server.state.hub
+        match rest:
+            case ["pair-token"]:
+                allowed = {"worker_id": str, "groups": list, "allow_private": bool, "ttl_seconds": int}
+                return hub.create_pairing_token(**self._options(body, allowed), inventory=self.server.state.inventory())
+            case [worker_id, "rename"]:
+                return {"worker": hub.rename(worker_id, self._options(body, {"name": str}).get("name", ""))}
+            case [worker_id, "revoke"]:
+                self._options(body, {})
+                return {"worker": hub.revoke(worker_id)}
+            case _:
+                raise WebError(404, "YAM-CFG-012", "Unknown address.")
+
+    # Workers. They only have their own token: a session or the token of the server does not work here.
+
+    def _worker_id(self) -> str:
+        self._check_source()
+        return self.server.state.hub.authenticate(self._bearer() or "")
+
+    def _post_worker(self, rest: list[str]) -> None:
+        hub = self.server.state.hub
+        match rest:
+            case ["jobs", attempt_id, "complete"]:
+                self._receive_result(attempt_id)
+                return
+        body = self._read_body(MAX_WORKER_BODY_BYTES)
+        worker_id = "" if rest == ["pair"] else self._worker_id()
+        self._check_source()
+        self._check_post()
+        match rest:
+            case ["pair"]:
+                given = self._options(body, {"pairing_token": str, "name": str})
+                reply = hub.pair(given.get("pairing_token", ""), given.get("name", ""))
+            case ["register"]:
+                reply = hub.register(worker_id, self._options(body, {"capabilities": dict}).get("capabilities", {}))
+            case ["poll"]:
+                given = self._options(body, {"capabilities": dict, "blobs": list})
+                reply = {"job": hub.poll(worker_id, given.get("capabilities", {}), given.get("blobs", []))}
+            case ["heartbeat"]:
+                given = self._options(body, {"attempt_id": str, "state": str, "arrived": list})
+                arrived = [sha for sha in given.get("arrived", []) if isinstance(sha, str)]
+                reply = hub.heartbeat(worker_id, given.get("attempt_id", ""), state=given.get("state", ""), arrived=arrived)
+            case _:
+                raise WebError(404, "YAM-CFG-012", "Unknown address.")
+        self._send_json(200, {"status": "ok", **reply})
+
+    def _receive_result(self, attempt_id: str) -> None:
+        """Refuse a result that nobody waits for before reading it: it can be huge."""
+        hub = self.server.state.hub
+        length = self._body_length(MAX_UPLOAD_BYTES)
+        try:
+            worker_id = self._worker_id()
+            hub.check_current(worker_id, attempt_id)
+        except (WebError, HubError):
+            if length <= MAX_DRAIN_BYTES:
+                while length > 0 and (chunk := self.rfile.read(min(length, 64 * 1024))):
+                    length -= len(chunk)
+            raise
+        sha256 = self.headers.get("X-Yamelias-SHA256", "")
+        self._send_json(200, {"status": "ok", **hub.complete(worker_id, attempt_id, self.rfile, length, sha256)})
+
+    def _send_blob(self, sha256: str) -> None:
+        with self.server.state.hub.open_blob(self._worker_id(), sha256) as path, path.open("rb") as fh:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(os.fstat(fh.fileno()).st_size))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            shutil.copyfileobj(fh, self.wfile, 1024 * 1024)
 
     def _send_report(self, path: Path) -> None:
         """Send a report that can run its charts but cannot reach this server or its cookies."""

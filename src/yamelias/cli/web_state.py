@@ -13,11 +13,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from yamelias.cli.workflow_runner import _load_resume_state, _load_runnable_workflow, run_workflow
+from yamelias.cli.hub import DEFAULT_LEASE_SECONDS, WorkerHub
+from yamelias.cli.workflow_runner import (
+    _load_resume_state,
+    _load_runnable_workflow,
+    load_workflow_for_inventory,
+    run_workflow,
+)
 from yamelias.core.cache import runs_root, safe_job_relpath
 from yamelias.core.errors import DataError, StepExecutionError, YameliasError
 from yamelias.core.events import EventLog, summarize_run_events
 from yamelias.core.executor import LocalProcessExecutor
+from yamelias.core.inventory import InventoryConfig, load_inventory
 from yamelias.core.workflow import ValidatedWorkflow, load_and_validate_workflow
 
 MAX_LOG_BYTES = 64 * 1024
@@ -196,6 +203,7 @@ class ManagedRun:
     run_dir: Path
     workflow_path: Path
     use_cache: bool = True
+    inventory: InventoryConfig | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
     executor: LocalProcessExecutor = field(default_factory=LocalProcessExecutor)
     thread: threading.Thread | None = None
@@ -204,14 +212,29 @@ class ManagedRun:
 class MonitorState:
     """Reads the runs under one experiments folder and controls those started here."""
 
-    def __init__(self, experiments_dir: Path, workflow_path: Path | None = None, workflow_name: str | None = None) -> None:
+    def __init__(
+        self,
+        experiments_dir: Path,
+        workflow_path: Path | None = None,
+        workflow_name: str | None = None,
+        *,
+        inventory_path: Path | None = None,
+        lease_seconds: float = DEFAULT_LEASE_SECONDS,
+    ) -> None:
         self.experiments_dir = _norm_path(experiments_dir)
+        self.inventory_path = inventory_path
+        # The name starts with a dot, so nothing in this folder can be read as a run or a report.
+        self.hub = WorkerHub(self.experiments_dir / ".hub", lease_seconds=lease_seconds)
         self.workflow_path = _norm_path(workflow_path) if workflow_path else None
         self.workflow_name = workflow_name
         self._lock = threading.Lock()
         self._active: dict[Path, ManagedRun] = {}
         self._closed = False
         self._summaries: dict[Path, tuple[tuple[int, int], dict[str, Any]]] = {}
+
+    def inventory(self) -> InventoryConfig | None:
+        """Read the inventory again, so that its changes work without a restart, and add the paired workers."""
+        return self.hub.extend_inventory(load_inventory(self.inventory_path)) if self.inventory_path else None
 
     # Finding runs
 
@@ -297,7 +320,7 @@ class MonitorState:
                 raise WebError(
                     404, "YAM-CFG-004", "No workflow YAML was given to this server.", hint="Start it with `yamelias serve <workflow.yml>`."
                 )
-            wf = load_and_validate_workflow(self.workflow_path)
+            wf = load_workflow_for_inventory(self.workflow_path, self.inventory())
             self.workflow_name = wf.name
             return {**workflow_graph(wf), "source": "workflow", "notice": None}
         run_dir = self.run_dir(workflow, run_id)
@@ -318,7 +341,7 @@ class MonitorState:
         if self.workflow_path is None:
             return None
         try:
-            wf = load_and_validate_workflow(self.workflow_path)
+            wf = load_workflow_for_inventory(self.workflow_path, self.inventory())
         except YameliasError:
             return None
         same = wf.name == workflow and set(_summarize(run_dir)["jobs"]) <= set(wf.jobs)
@@ -467,7 +490,8 @@ class MonitorState:
             raise WebError(
                 409, "YAM-CFG-004", "No workflow YAML was given to this server.", hint="Start it with `yamelias serve <workflow.yml>`."
             )
-        wf = _load_runnable_workflow(self.workflow_path, check_files=False)
+        inventory = self.inventory()
+        wf = _load_runnable_workflow(self.workflow_path, check_files=False, inventory=inventory)
         self.workflow_name = wf.name
         runs = resolve_inside(self.experiments_dir, wf.name, "runs")
         self._check_owned(wf, runs)
@@ -475,7 +499,7 @@ class MonitorState:
         # Creating the run here gives its id at once. The runner then fills it as if it resumed an empty run.
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "events.jsonl").touch()
-        return self._launch(ManagedRun(wf.name, run_dir.name, run_dir, self.workflow_path, use_cache))
+        return self._launch(ManagedRun(wf.name, run_dir.name, run_dir, self.workflow_path, use_cache, inventory))
 
     def resume_run(self, workflow: str, run_id: str, *, force: bool = False) -> dict[str, Any]:
         """Resume a run in the background, with the configured workflow or the copy inside the run."""
@@ -490,8 +514,9 @@ class MonitorState:
                 hint="Another process may be running it. If that process has stopped, resume with `force`.",
             )
         path = self.workflow_path or resolve_inside(run_dir, "workflow.resolved.yml")
-        self._check_owned(_load_runnable_workflow(path, check_files=False), run_dir.parent)
-        return self._launch(ManagedRun(workflow, run_dir.name, run_dir, path))
+        inventory = self.inventory()
+        self._check_owned(_load_runnable_workflow(path, check_files=False, inventory=inventory), run_dir.parent)
+        return self._launch(ManagedRun(workflow, run_dir.name, run_dir, path, inventory=inventory))
 
     @staticmethod
     def _already_running(run_id: str) -> WebError:
@@ -516,6 +541,8 @@ class MonitorState:
                 use_cache=run.use_cache,
                 executor=run.executor,
                 cancel_event=run.cancel_event,
+                inventory=run.inventory,
+                backends={"worker": self.hub.executor},
             )
         except (Exception, SystemExit) as exc:
             # Nobody waits for this thread: without this event the run would look alive forever.
@@ -549,3 +576,4 @@ class MonitorState:
         for run in runs:
             if run.thread is not None:
                 run.thread.join(max(0.0, deadline - time.monotonic()))
+        self.hub.close()

@@ -331,14 +331,20 @@ def machine_library_version(machine: MachineConfig, library: str) -> str | None:
     return _major_minor(library) if machine.kind == "local" else None
 
 
-def _incompatibilities(
-    machine: MachineConfig, required_extras: Collection[str], required_versions: Mapping[str, str]
+def machine_problems(
+    machine: MachineConfig,
+    required_extras: Collection[str] = (),
+    required_versions: Mapping[str, str] | None = None,
+    requires_gpu: bool = False,
 ) -> list[str]:
+    """Say why a machine cannot run a job, from what it declares or its worker reports."""
     problems = []
     missing = machine.capabilities.missing_extras(required_extras)
     if missing:
         problems.append(f"missing extra(s) {', '.join(missing)}")
-    for library, version in required_versions.items():
+    if requires_gpu and "gpu" in machine.capabilities.model_fields_set and not machine.capabilities.gpu:
+        problems.append("has no GPU, and the workflow asks for `device: cuda`")
+    for library, version in (required_versions or {}).items():
         found = machine_library_version(machine, library)
         if found is not None and found != _version_line(version):
             problems.append(f"has {library} {found}, but the model needs {_version_line(version)}")
@@ -369,6 +375,7 @@ def resolve_target_machines(
     private: bool = False,
     required_extras: Collection[str] = (),
     required_versions: Mapping[str, str] | None = None,
+    requires_gpu: bool = False,
     origin: str = "runs_on",
 ) -> tuple[str, ...]:
     """Return the machines that may run a job, in the order of the inventory, or explain why there is none."""
@@ -390,11 +397,12 @@ def resolve_target_machines(
                 origin=origin,
                 cause=f"Blocked sending private data to '{runs_on}': no matching machine has allow_private: true "
                 f"({', '.join(matching)}).",
-                hint="Run this job on a trusted machine, or set allow_private: true on the machine in inventory.yml.",
+                hint="Run this job on a trusted machine, or set allow_private: true on the machine in inventory.yml. "
+                "A worker must also be paired with a token that allows private data.",
             )
         matching = trusted
     problems = {
-        name: _incompatibilities(inventory.machines[name], required_extras, required_versions or {}) for name in matching
+        name: machine_problems(inventory.machines[name], required_extras, required_versions, requires_gpu) for name in matching
     }
     compatible = tuple(name for name in matching if not problems[name])
     if not compatible:

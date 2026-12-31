@@ -299,6 +299,14 @@ def status_cmd(target: str, as_json: bool) -> None:
 @click.option("--port", default=8765, show_default=True, type=click.IntRange(0, 65535), help="Port to listen on. 0 picks a free one.")
 @click.option("--token", default=None, help="Secret to sign in with. By default, a new random one each time.")
 @click.option("--allow-lan", is_flag=True, help="Let other machines connect. Traffic is not encrypted.")
+@click.option(
+    "-i", "--inventory", "inventory_path", default=None, type=click.Path(exists=False),
+    help="Private inventory.yml. With it, `runs_on` sends jobs to the workers paired with this server.",
+)
+@click.option(
+    "--lease-seconds", default=30.0, show_default=True, type=click.FloatRange(0.5, 3600),
+    help="A worker that is silent for this long loses its job.",
+)
 @click.option("--no-browser", is_flag=True, help="Do not open the browser.")
 @click.option("--check", "check_only", is_flag=True, help="Check the settings without starting the server.")
 @click.option("--json", "as_json", is_flag=True, help="Output structured JSON.")
@@ -309,6 +317,8 @@ def serve_cmd(
     port: int,
     token: str | None,
     allow_lan: bool,
+    inventory_path: str | None,
+    lease_seconds: float,
     no_browser: bool,
     check_only: bool,
     as_json: bool,
@@ -316,6 +326,8 @@ def serve_cmd(
     """Watch workflows and their runs in the browser, and start, cancel or resume them.
 
     WORKFLOW_PATH is a `jobs:` YAML. Without it, only the runs that already exist are shown.
+
+    This server is also the hub of the machines paired with `yamelias worker pair`.
     """
     import webbrowser
 
@@ -325,7 +337,14 @@ def serve_cmd(
         "serve",
         as_json,
         lambda: resolve_serve_config(
-            workflow_path, experiments_dir=experiments_dir, host=host, port=port, token=token, allow_lan=allow_lan
+            workflow_path,
+            experiments_dir=experiments_dir,
+            host=host,
+            port=port,
+            token=token,
+            allow_lan=allow_lan,
+            inventory=inventory_path,
+            lease_seconds=lease_seconds,
         ),
     )
     if check_only:
@@ -529,6 +548,157 @@ def inventory_check_cmd(inventory_path: str, limit: str | None, as_json: bool) -
         click.echo(f"  root {root_name}: {root['path']} (allow_private={root['allow_private']}, ephemeral={root['ephemeral']})")
     if limit is not None:
         click.echo(f"Selected by --limit '{limit}' (*): {', '.join(info['selected_machines'])}")
+
+
+@cli.group("worker")
+def worker_group() -> None:
+    """Run jobs of a `yamelias serve` hub on this machine, and manage the machines of a hub."""
+
+
+_hub_option = click.option("--hub", "hub_url", required=True, help="Address of the hub, such as http://192.168.1.10:8765.")
+_admin_token_option = click.option(
+    "--token", required=True, envvar="YAMELIAS_HUB_TOKEN", help="Token of the server. Also read from YAMELIAS_HUB_TOKEN."
+)
+_json_option = click.option("--json", "as_json", is_flag=True, help="Output structured JSON.")
+
+
+@worker_group.command("start", cls=_JsonCommand)
+@_hub_option
+@click.option(
+    "--token", required=True, envvar="YAMELIAS_WORKER_TOKEN",
+    help="Token that `worker pair` gave to this machine. Also read from YAMELIAS_WORKER_TOKEN, which hides it from other users.",
+)
+@click.option("--state-dir", default="~/.yamelias/worker", show_default=True, help="Folder that keeps the files already received.")
+@click.option("--work-dir", default=None, help="Folder for the job in progress. By default, `work` inside --state-dir.")
+@click.option("--poll-interval", default=2.0, show_default=True, type=click.FloatRange(0.05, 60), help="Seconds between requests for a job.")
+@click.option("--check", "check_only", is_flag=True, help="Connect and show what this machine reports, without running jobs.")
+@_json_option
+def worker_start_cmd(
+    hub_url: str, token: str, state_dir: str, work_dir: str | None, poll_interval: float, check_only: bool, as_json: bool
+) -> None:
+    """Ask the hub for jobs and run them, one at a time, until Ctrl+C. It opens no port."""
+    import os
+
+    from yamelias.cli.worker import OutboundWorker
+
+    os.environ.pop("YAMELIAS_WORKER_TOKEN", None)  # the jobs inherit the environment, and do not need it
+
+    def _connect() -> tuple[OutboundWorker, dict[str, object]]:
+        worker = OutboundWorker(
+            hub_url, token, state_dir=state_dir, work_dir=work_dir, poll_interval=poll_interval,
+            say=lambda message: click.echo(message, err=True),
+        )
+        return worker, worker.register()
+
+    worker, info = _run_cli_action("worker start", as_json, _connect)
+    if as_json:
+        mode = "check" if check_only else "worker"
+        click.echo(json_text({**info, "status": "ok", "mode": mode, "hub": worker.client.url, "capabilities": worker.capabilities}))
+    else:
+        click.echo(f"Worker '{info['worker_id']}' is connected to {worker.client.url}.")
+        for name, value in worker.capabilities.items():
+            click.echo(f"  {name}: {value}")
+    if check_only:
+        return
+    try:
+        worker.run()
+    except KeyboardInterrupt:
+        click.echo("Worker stopped.", err=True)
+    except YameliasError as exc:
+        click.echo(str(exc), err=True)
+        sys.exit(1)
+
+
+@worker_group.command("pair", cls=_JsonCommand)
+@_hub_option
+@click.option("--pairing-token", required=True, help="One-time token made by `yamelias worker pair-token`.")
+@click.option("--name", required=True, help="Name for this machine.")
+@_json_option
+def worker_pair_cmd(hub_url: str, pairing_token: str, name: str, as_json: bool) -> None:
+    """Pair this machine with a hub. The permanent token is shown only once."""
+    from yamelias.cli.worker import pair_worker
+
+    info = _run_cli_action("worker pair", as_json, lambda: pair_worker(hub_url, pairing_token, name))
+    if as_json:
+        click.echo(json_text({"status": "ok", **info}))
+        return
+    click.echo(f"Paired as '{info['worker_id']}'. Keep this token, it is not shown again: {info['token']}")
+    click.echo(f"Start it with: yamelias worker start --hub {hub_url} --token <token>")
+
+
+@worker_group.command("pair-token", cls=_JsonCommand)
+@_hub_option
+@_admin_token_option
+@click.option("--worker-id", default=None, help="Machine that the token is for, as inventory.yml names it. By default, the machine chooses.")
+@click.option("--group", "groups", multiple=True, help="Group of the machine, if inventory.yml does not name it. Repeatable.")
+@click.option("--allow-private/--no-allow-private", default=None, help="Let it receive private data. By default, as inventory.yml says, or no.")
+@click.option("--ttl-seconds", default=None, type=int, help="How long the token works. By default, 600.")
+@_json_option
+def worker_pair_token_cmd(
+    hub_url: str,
+    token: str,
+    worker_id: str | None,
+    groups: tuple[str, ...],
+    allow_private: bool | None,
+    ttl_seconds: int | None,
+    as_json: bool,
+) -> None:
+    """Make a token that pairs one machine, once."""
+    from yamelias.cli.worker import manage_worker
+
+    body = {"worker_id": worker_id, "groups": list(groups) or None, "allow_private": allow_private, "ttl_seconds": ttl_seconds}
+    info = _run_cli_action("worker pair-token", as_json, lambda: manage_worker(hub_url, token, "pair-token", body=body))
+    if as_json:
+        click.echo(json_text(info))
+        return
+    click.echo(f"Pairing token, for one machine and {info['expires_in_seconds']} s: {info['pairing_token']}")
+
+
+@worker_group.command("list", cls=_JsonCommand)
+@_hub_option
+@_admin_token_option
+@_json_option
+def worker_list_cmd(hub_url: str, token: str, as_json: bool) -> None:
+    """List the machines of a hub, whether they are connected, and what they are doing."""
+    from yamelias.cli.worker import manage_worker
+
+    info = _run_cli_action("worker list", as_json, lambda: manage_worker(hub_url, token, "list"))
+    if as_json:
+        click.echo(json_text(info))
+        return
+    if not info["workers"]:
+        click.echo("No machine is paired with this hub.")
+    for item in info["workers"]:
+        state = "revoked" if item["revoked"] else ("online" if item["online"] else "offline")
+        job = f", running {item['active_job']['job_id']}" if item["active_job"] else ""
+        click.echo(f"{item['worker_id']} ({item['name']}): {state}, allow_private={item['allow_private']}{job}")
+
+
+@worker_group.command("rename", cls=_JsonCommand)
+@click.argument("worker_id")
+@click.argument("name")
+@_hub_option
+@_admin_token_option
+@_json_option
+def worker_rename_cmd(worker_id: str, name: str, hub_url: str, token: str, as_json: bool) -> None:
+    """Change the visible name of a machine. Its id, used by `runs_on`, stays."""
+    from yamelias.cli.worker import manage_worker
+
+    info = _run_cli_action("worker rename", as_json, lambda: manage_worker(hub_url, token, "rename", worker_id, body={"name": name}))
+    click.echo(json_text(info) if as_json else f"Machine '{worker_id}' is now shown as '{info['worker']['name']}'.")
+
+
+@worker_group.command("revoke", cls=_JsonCommand)
+@click.argument("worker_id")
+@_hub_option
+@_admin_token_option
+@_json_option
+def worker_revoke_cmd(worker_id: str, hub_url: str, token: str, as_json: bool) -> None:
+    """Disconnect a machine for good. Its token stops working and its job is lost."""
+    from yamelias.cli.worker import manage_worker
+
+    info = _run_cli_action("worker revoke", as_json, lambda: manage_worker(hub_url, token, "revoke", worker_id))
+    click.echo(json_text(info) if as_json else f"Machine '{worker_id}' was revoked.")
 
 
 @cli.group("colab")

@@ -10,15 +10,17 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-from yamelias.core.errors import ConfigError, StepExecutionError
+from yamelias.core.cache import resolve_device_class, safe_relative_path
+from yamelias.core.errors import ConfigError, DataError, StepExecutionError
 from yamelias.core.events import EventLog
 from yamelias.core.inventory import (
     InventoryConfig,
+    MachineCapabilities,
     compatibility_warnings,
     machine_library_version,
     resolve_target_machines,
@@ -28,6 +30,31 @@ from yamelias.core.workflow import ValidatedWorkflow
 
 JobStatus = Literal["ok", "failed", "cancelled", "cached"]
 _POLL_INTERVAL_SECONDS = 0.05
+# How a hub and a worker name the files of a job to each other, since each one keeps them in its own folders.
+JOB_URI = "yam://job/"
+INPUT_URI = "yam://input/"
+
+
+def to_uri(text: str, job_dir: Path, inputs: Mapping[str, str]) -> str:
+    """Replace a path of this machine. ``inputs`` maps the path of each input to its number."""
+    if text in inputs:
+        return f"{INPUT_URI}{inputs[text]}"
+    path = Path(text)
+    if path.is_absolute() and path != job_dir and path.is_relative_to(job_dir):
+        return f"{JOB_URI}{path.relative_to(job_dir).as_posix()}"
+    return text
+
+
+def from_uri(text: str, job_dir: Path, inputs: Mapping[str, Path]) -> str:
+    """Undo ``to_uri`` with the folders of this machine. The other machine cannot name anything outside them."""
+    if text.startswith(JOB_URI):
+        return str(job_dir / safe_relative_path(text.removeprefix(JOB_URI)))
+    if text.startswith(INPUT_URI):
+        number = text.removeprefix(INPUT_URI)
+        if number not in inputs:
+            raise DataError(code="YAM-SEC-004", origin="artifact", cause=f"Unknown job input {number[:50]!r}.")
+        return str(inputs[number])
+    return text
 
 
 @dataclass(frozen=True)
@@ -50,6 +77,10 @@ class JobSpec:
     target_machine: str | None = None
     private: bool = False
     required_extras: tuple[str, ...] = ()
+    required_versions: dict[str, str] = field(default_factory=dict)
+    requires_gpu: bool = False
+    # Path of an input -> the job and output it comes from, to name it in transfer events.
+    input_sources: dict[str, dict[str, str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -408,6 +439,8 @@ class MachineAssignment:
     candidate_machines: tuple[str, ...]
     private: bool = False
     warnings: tuple[str, ...] = ()
+    required_versions: dict[str, str] = field(default_factory=dict)
+    requires_gpu: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -417,6 +450,24 @@ class MachineAssignment:
             "private": self.private,
             "warnings": list(self.warnings),
         }
+
+
+@dataclass(frozen=True)
+class MachineStatus:
+    """What the executor of a machine knows about it now. It can restrict what the inventory allows, never extend it."""
+
+    available: bool
+    allow_private: bool = True
+    capabilities: MachineCapabilities | None = None
+
+
+@dataclass(frozen=True)
+class MachineEnvironment:
+    """The part of another machine that can change a result, for cache keys. ``known`` is False if it was not declared."""
+
+    device_class: str
+    library_versions: dict[str, str]
+    known: bool
 
 
 def _tainted_jobs(wf: ValidatedWorkflow) -> set[str]:
@@ -435,6 +486,8 @@ class DispatchRouter:
     """Send each job to the executor of the kind of machine that ``runs_on``, the inventory and ``--limit`` choose.
 
     ``backends`` maps a machine kind to its executor. ``local`` runs subprocesses here unless it is replaced.
+    An executor may also have ``machine_status(name)``, whose live data replaces what the inventory declares, and
+    ``wait_for_machine(name, cancel_event)``.
     """
 
     def __init__(
@@ -449,6 +502,38 @@ class DispatchRouter:
         self.limit = limit
         self._backends: dict[str, Executor] = {"local": LocalProcessExecutor(), **(backends or {})}
 
+    def _status(self, name: str) -> MachineStatus | None:
+        ask = getattr(self._backends.get(self.inventory.machines[name].kind), "machine_status", None)
+        return ask(name) if ask else None
+
+    def live_inventory(self) -> InventoryConfig:
+        """Return the inventory with what the connected machines report about themselves."""
+        machines = dict(self.inventory.machines)
+        for name, machine in self.inventory.machines.items():
+            status = self._status(name)
+            if status is not None:
+                update: dict[str, Any] = {"allow_private": machine.allow_private and status.allow_private}
+                if status.capabilities is not None:
+                    update["capabilities"] = status.capabilities
+                machines[name] = machine.model_copy(update=update)
+        return self.inventory.model_copy(update={"machines": machines})
+
+    def environment(self, name: str, device: str) -> MachineEnvironment | None:
+        """Describe the machine for a cache key, or return None when it is this computer."""
+        machine = self.live_inventory().machines[name]
+        if machine.kind == "local":
+            return None
+        has = machine.capabilities
+        known = "library_versions" in has.model_fields_set and (device != "auto" or "gpu" in has.model_fields_set)
+        device_class = ("cuda" if has.gpu else "cpu") if device == "auto" else resolve_device_class(device)
+        return MachineEnvironment(device_class, dict(has.library_versions), known)
+
+    def wait_for_machine(self, name: str, cancel_event: threading.Event | None = None) -> None:
+        """Wait until the machine is connected, if its executor can tell, or raise when it does not come."""
+        wait = getattr(self._backends.get(self.inventory.machines[name].kind), "wait_for_machine", None)
+        if wait is not None:
+            wait(name, cancel_event)
+
     def assign(
         self,
         runs_on: str,
@@ -456,47 +541,75 @@ class DispatchRouter:
         private: bool = False,
         required_extras: Iterable[str] = (),
         required_versions: Mapping[str, str] | None = None,
+        requires_gpu: bool = False,
+        avoid: Collection[str] = (),
         origin: str = "runs_on",
     ) -> MachineAssignment:
-        """Choose the first allowed machine, preferring one whose executor is attached."""
+        """Choose the first allowed machine, preferring one that is not in ``avoid``, has an executor and is connected."""
         extras, versions = tuple(required_extras), dict(required_versions or {})
+        inventory = self.live_inventory()
         candidates = resolve_target_machines(
-            self.inventory,
+            inventory,
             runs_on,
             limit=self.limit,
             private=private,
             required_extras=extras,
             required_versions=versions,
+            requires_gpu=requires_gpu,
             origin=origin,
         )
-        machines = self.inventory.machines
-        target = next((name for name in candidates if machines[name].kind in self._backends), candidates[0])
+        machines = inventory.machines
+        statuses = {name: self._status(name) for name in candidates}
+
+        def rank(name: str) -> tuple[bool, bool, bool]:
+            status = statuses[name]
+            return name in avoid, machines[name].kind not in self._backends, status is not None and not status.available
+
+        target = min(candidates, key=rank)
         kind = machines[target].kind
-        warnings = compatibility_warnings(self.inventory, target, extras, versions)
+        warnings = compatibility_warnings(inventory, target, extras, versions)
+        if (status := statuses[target]) is not None and not status.available:
+            warnings.append(f"The worker of machine '{target}' is not connected.")
         if kind not in self._backends:
             warnings.append(f"Machine '{target}' ({kind}) cannot run jobs yet: no executor is attached for it.")
-        return MachineAssignment(target, kind, candidates, private, tuple(warnings))
+        return MachineAssignment(target, kind, candidates, private, tuple(warnings), versions, requires_gpu)
 
     def plan(self, wf: ValidatedWorkflow) -> dict[str, MachineAssignment]:
         """Assign every job of a workflow before anything runs, or raise for the first one with no valid machine."""
         tainted = _tainted_jobs(wf)
         assignments: dict[str, MachineAssignment] = {}
         for job_id in wf.execution_order:
-            job = wf.jobs[job_id]
-            assignments[job_id] = self.assign(
-                job.runs_on,
-                private=job_id in tainted,
-                required_extras=wf.steps[job.step].extras,
-                required_versions=self._model_versions(wf, job_id, assignments),
-                origin=f"jobs.{job_id}.runs_on",
-            )
+            assignments[job_id] = self.assign_job(wf, job_id, assignments, private=job_id in tainted)
         return assignments
+
+    def assign_job(
+        self,
+        wf: ValidatedWorkflow,
+        job_id: str,
+        assignments: Mapping[str, MachineAssignment],
+        *,
+        private: bool,
+        avoid: Collection[str] = (),
+    ) -> MachineAssignment:
+        """Assign one job, given the machines that made its inputs."""
+        job = wf.jobs[job_id]
+        step = wf.steps[job.step]
+        return self.assign(
+            job.runs_on,
+            private=private,
+            required_extras=step.extras,
+            required_versions=self._model_versions(wf, job_id, assignments),
+            requires_gpu=step.device_sensitive and wf.config.runtime.device == "cuda",
+            avoid=avoid,
+            origin=f"jobs.{job_id}.runs_on",
+        )
 
     def _model_versions(
         self, wf: ValidatedWorkflow, job_id: str, assignments: Mapping[str, MachineAssignment]
     ) -> dict[str, str]:
         """Return the scikit-learn that wrote the ``.joblib`` models a job reads: another one may not load them."""
         versions: dict[str, str] = {}
+        machines = self.live_inventory().machines
         for edge in wf.edges:
             if edge["to"] != job_id:
                 continue
@@ -504,7 +617,7 @@ class DispatchRouter:
             if ports.get(edge["output"]) not in {"model", "model_map"}:
                 continue
             producer = assignments[edge["from"]].target_machine
-            version = machine_library_version(self.inventory.machines[producer], "scikit-learn")
+            version = machine_library_version(machines[producer], "scikit-learn")
             if version is not None and versions.setdefault("scikit-learn", version) != version:
                 raise ConfigError(
                     code="YAM-CFG-016",
@@ -524,7 +637,14 @@ class DispatchRouter:
     ) -> JobResult:
         """Check again that the machine may run ``job``, now that its real inputs are known, and send it there."""
         origin = f"jobs.{job.job_id}.runs_on"
-        assignment = self.assign(job.runs_on, private=job.private, required_extras=job.required_extras, origin=origin)
+        assignment = self.assign(
+            job.runs_on,
+            private=job.private,
+            required_extras=job.required_extras,
+            required_versions=job.required_versions,
+            requires_gpu=job.requires_gpu,
+            origin=origin,
+        )
         target = job.target_machine or assignment.target_machine
         if target not in assignment.candidate_machines:
             raise ConfigError(
@@ -541,7 +661,8 @@ class DispatchRouter:
                 stage=job.step,
                 origin=job.job_id,
                 cause=f"Machine '{target}' ({kind}) cannot run jobs yet: no executor is attached for it.",
-                hint="Use runs_on or --limit to choose a machine of kind 'local'.",
+                hint="Use runs_on or --limit to choose a machine of kind 'local'. Workers run the jobs of "
+                "`yamelias serve <workflow.yml> -i inventory.yml`.",
             )
         routed = replace(job, target_machine=target, attempt_id=job.attempt_id or uuid.uuid4().hex)
         return backend.submit(routed, resolved_inputs, event_log=event_log, cancel_event=cancel_event)

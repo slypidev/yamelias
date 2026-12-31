@@ -6,7 +6,8 @@ import json
 import shutil
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,8 @@ from yamelias.core.cache import (
     compute_semantic_cache_key,
     extract_with_file_digests,
     from_relative_paths,
+    is_environment_sensitive,
+    map_strings,
     resolve_device_class,
     runs_root,
     safe_job_relpath,
@@ -35,6 +38,7 @@ from yamelias.core.executor import (
     JobSpec,
     LocalProcessExecutor,
     MachineAssignment,
+    MachineEnvironment,
 )
 from yamelias.core.inventory import InventoryConfig, describe_inventory, load_inventory
 from yamelias.core.leaderboard import write_leaderboard_csv
@@ -42,6 +46,9 @@ from yamelias.core.manifest import sha256_file
 from yamelias.core.overwatch import ArtifactOverwatch, StagedInputs
 from yamelias.core.registry import StepDescriptor
 from yamelias.core.workflow import ExpandedJob, ValidatedWorkflow, load_and_validate_workflow
+
+# With these errors the machine was the problem, so a retry goes to another one if it can.
+_MACHINE_ERRORS = frozenset({"YAM-RUN-019", "YAM-RUN-020", "YAM-CFG-016"})
 
 
 def open_inventory(inventory: InventoryConfig | str | Path | None, limit: str | None) -> InventoryConfig | None:
@@ -169,17 +176,27 @@ def _job_digests(job: ExpandedJob, spec: StepDescriptor, staged: StagedInputs) -
 
 
 def _cache_key(
-    job: ExpandedJob, spec: StepDescriptor, digests: dict[str, Any] | None, *, wf: ValidatedWorkflow, device_class: str
+    job: ExpandedJob,
+    spec: StepDescriptor,
+    digests: dict[str, Any] | None,
+    *,
+    wf: ValidatedWorkflow,
+    device_class: str,
+    environment: MachineEnvironment | None = None,
 ) -> str | None:
+    """Return the cache key of a job. ``environment`` describes the machine that runs it when it is not this one."""
     if digests is None or not spec.cacheable:
         return None
+    if environment is not None and not environment.known and is_environment_sensitive(job.step, spec.device_sensitive):
+        return None  # nobody knows what would make that result, so it cannot be reused
     return compute_semantic_cache_key(
         step_name=job.step,
         step_version=spec.step_version,
         with_config=job.with_config,
         input_digests=digests,
         random_state=wf.config.runtime.random_state,
-        device_class=device_class,
+        device_class=environment.device_class if environment else device_class,
+        library_versions=environment.library_versions if environment else None,
         device_sensitive=spec.device_sensitive,
         redact_samples=job.redact_samples,
         strip_operational=spec.run_fn is None,
@@ -214,7 +231,8 @@ def plan_workflow_run(
     """
     machines = open_inventory(inventory, limit)
     wf = _load_runnable_workflow(workflow_path, check_files=True, inventory=machines)
-    assignments = DispatchRouter(machines, limit=limit).plan(wf) if machines else {}
+    router = DispatchRouter(machines, limit=limit) if machines else None
+    assignments = router.plan(wf) if router else {}
     steps = wf.steps
     device_class = resolve_device_class(wf.config.runtime.device)
     cache = SemanticCache(cache_root(wf.config.runtime.experiments_dir))
@@ -233,7 +251,8 @@ def plan_workflow_run(
         spec = steps[job.step]
         upstream_invalid = any(dep in invalidated for dep in wf.dependencies[jid])
         digests = None if upstream_invalid else _preview_input_digests(job, spec, known_outputs, overwatch)
-        cache_key = _cache_key(job, spec, digests, wf=wf, device_class=device_class)
+        environment = router.environment(assignments[jid].target_machine, wf.config.runtime.device) if router else None
+        cache_key = _cache_key(job, spec, digests, wf=wf, device_class=device_class, environment=environment)
         prev = prev_jobs.get(jid)
         action, reason = "execute", "not cached"
         if upstream_invalid:
@@ -281,24 +300,34 @@ def plan_workflow_run(
     }
 
 
+def _fail_attempt(spec: JobSpec, exc: YameliasError, event_log: EventLog) -> JobResult:
+    """Record that no machine could run this attempt. The job fails alone, like any other failed job."""
+    error = exc.to_dict()
+    where = {"runs_on": spec.runs_on, "target_machine": spec.target_machine}
+    if exc.code == "YAM-SEC-001":
+        event_log.emit("taint_blocked", job_id=spec.job_id, step=spec.step, attempt=spec.attempt, data=where)
+    event_log.emit("failed", job_id=spec.job_id, step=spec.step, attempt=spec.attempt, error=error, data=where)
+    return JobResult(spec.job_id, "failed", spec.attempt, -1, 0.0, error=error)
+
+
 def _submit_job(
     spec: JobSpec,
     resolved_inputs: dict[str, Any],
     *,
+    cache_key: Callable[[str | None], str | None],
     executor: Executor,
     event_log: EventLog,
     cancel_event: threading.Event | None,
-) -> JobResult:
-    """Run one attempt. A job that no machine may run fails alone, like any other failed job."""
+) -> tuple[JobResult, JobSpec]:
+    """Run one attempt, and return it with the cache key of the machine that ran it."""
     try:
-        return executor.submit(spec, resolved_inputs, event_log=event_log, cancel_event=cancel_event)
+        if isinstance(executor, DispatchRouter) and spec.target_machine:
+            # Only a connected machine can tell which libraries it has, and they are part of the key.
+            executor.wait_for_machine(spec.target_machine, cancel_event)
+        spec = replace(spec, cache_key=cache_key(spec.target_machine))
+        return executor.submit(spec, resolved_inputs, event_log=event_log, cancel_event=cancel_event), spec
     except YameliasError as exc:
-        error = exc.to_dict()
-        where = {"runs_on": spec.runs_on, "target_machine": spec.target_machine}
-        if exc.code == "YAM-SEC-001":
-            event_log.emit("taint_blocked", job_id=spec.job_id, step=spec.step, attempt=spec.attempt, data=where)
-        event_log.emit("failed", job_id=spec.job_id, step=spec.step, attempt=spec.attempt, error=error, data=where)
-        return JobResult(spec.job_id, "failed", spec.attempt, -1, 0.0, error=error)
+        return _fail_attempt(spec, exc, event_log), spec
 
 
 def _execute_with_retries(
@@ -306,38 +335,30 @@ def _execute_with_retries(
     *,
     step: StepDescriptor,
     private: bool,
-    target_machine: str | None,
+    place: _Placement,
+    input_sources: dict[str, dict[str, str]],
     run_id: str,
     job_dir: Path,
     resolved_inputs: dict[str, Any],
     runtime_dump: dict[str, Any],
     plugins_dump: dict[str, Any],
-    cache_key: str | None,
     executor: Executor,
     event_log: EventLog,
     cancel_event: threading.Event | None,
-) -> Any:
-    timeout_s = job.timeout_minutes * 60.0 if job.timeout_minutes is not None else None
+) -> tuple[JobResult, JobSpec]:
+    """Run a job until an attempt works. A retry avoids the machines that could not do it."""
     with_payload = {
         **job.with_config,
         "__runtime__": runtime_dump,
         "__redact_samples__": job.redact_samples,
         "__plugins__": plugins_dump,
     }
-    last_result = None
+    avoid: set[str] = set()
     for attempt in range(1, job.retries + 2):
         # Clear any previously hardlinked files so re-execution never mutates .cache or other runs (C3).
         if job_dir.exists():
             shutil.rmtree(job_dir)
         job_dir.mkdir(parents=True, exist_ok=True)
-        attempt_id = uuid.uuid4().hex
-        event_log.emit(
-            "queued",
-            job_id=job.job_id,
-            step=job.step,
-            attempt=attempt,
-            data={"attempt_id": attempt_id, **({"target_machine": target_machine} if target_machine else {})},
-        )
         spec = JobSpec(
             job_id=job.job_id,
             step=job.step,
@@ -345,20 +366,97 @@ def _execute_with_retries(
             job_dir=job_dir,
             with_config=with_payload,
             attempt=attempt,
-            timeout_seconds=timeout_s,
+            timeout_seconds=job.timeout_minutes * 60.0 if job.timeout_minutes is not None else None,
             runs_on=job.runs_on,
-            cache_key=cache_key,
-            attempt_id=attempt_id,
-            target_machine=target_machine,
+            attempt_id=uuid.uuid4().hex,
             private=private,
             required_extras=step.extras,
+            input_sources=input_sources,
         )
-        last_result = _submit_job(
-            spec, resolved_inputs, executor=executor, event_log=event_log, cancel_event=cancel_event
+        try:
+            chosen = place.assign(avoid)
+        except YameliasError as exc:
+            result = _fail_attempt(spec, exc, event_log)
+            continue
+        target = {"target_machine": chosen.target_machine} if chosen else {}
+        if chosen:
+            spec = replace(spec, **target, required_versions=chosen.required_versions, requires_gpu=chosen.requires_gpu)
+        data = {"attempt_id": spec.attempt_id, **target}
+        event_log.emit("queued", job_id=job.job_id, step=job.step, attempt=attempt, data=data)
+        result, spec = _submit_job(
+            spec, resolved_inputs, cache_key=place.cache_key, executor=executor, event_log=event_log, cancel_event=cancel_event
         )
-        if last_result.status in {"ok", "cancelled"}:
-            return last_result
-    return last_result
+        if result.status in {"ok", "cancelled"}:
+            break
+        if spec.target_machine and (result.error or {}).get("code") in _MACHINE_ERRORS:
+            avoid.add(spec.target_machine)
+    return result, spec
+
+
+def _input_sources(wf: ValidatedWorkflow, job_id: str, produced: dict[str, dict[str, Any]]) -> dict[str, dict[str, str]]:
+    """Return which job and output made each path that ``job_id`` reads."""
+    sources: dict[str, dict[str, str]] = {}
+    for edge in wf.edges:
+        if edge["to"] == job_id:
+            source = {"from_job": edge["from"], "output": edge["output"]}
+            map_strings(
+                produced.get(edge["from"], {}).get(edge["output"]), lambda path, source=source: sources.setdefault(path, source)
+            )
+    return sources
+
+
+class _Placement:
+    """Chooses the machine of one job, and knows the cache key that its result has on each machine.
+
+    ``assignments`` always holds the machine that really made the result, since later jobs may depend on its libraries.
+    """
+
+    def __init__(
+        self,
+        job: ExpandedJob,
+        spec: StepDescriptor,
+        staged: StagedInputs,
+        *,
+        wf: ValidatedWorkflow,
+        device_class: str,
+        executor: Executor,
+        assignments: dict[str, MachineAssignment],
+    ) -> None:
+        self._job, self._spec, self._staged, self._wf = job, spec, staged, wf
+        self._digests = _job_digests(job, spec, staged)
+        self._device_class = device_class
+        self._router = executor if isinstance(executor, DispatchRouter) else None
+        self._assignments = assignments
+
+    def cache_key(self, machine: str | None) -> str | None:
+        environment = self._router.environment(machine, self._wf.config.runtime.device) if self._router and machine else None
+        return _cache_key(
+            self._job, self._spec, self._digests, wf=self._wf, device_class=self._device_class, environment=environment
+        )
+
+    def assign(self, avoid: Collection[str]) -> MachineAssignment | None:
+        if self._router is None:
+            return None
+        chosen = self._router.assign_job(
+            self._wf, self._job.job_id, self._assignments, private=self._staged.tainted, avoid=avoid
+        )
+        self._assignments[self._job.job_id] = chosen
+        return chosen
+
+    def reusable_key(self, prev_job: dict[str, Any] | None, cache: SemanticCache | None) -> str | None:
+        """Return the key of a result that is already there: one from any machine that may run the job is valid."""
+        planned = self._assignments.get(self._job.job_id)
+        if planned is None:
+            return self.cache_key(None)
+        keys = {name: self.cache_key(name) for name in dict.fromkeys([planned.target_machine, *planned.candidate_machines])}
+        previous = (prev_job or {}).get("cache_key")
+        maker = next((name for name, key in keys.items() if key and key == previous), None)
+        if maker is None and cache is not None and len(keys) > 1:
+            maker = next((name for name, key in keys.items() if key and cache.lookup(key) is not None), None)
+        if maker is None:
+            return keys[planned.target_machine]
+        self._assignments[self._job.job_id] = replace(planned, target_machine=maker)
+        return keys[maker]
 
 
 def _write_workflow_manifest(
@@ -442,9 +540,12 @@ def _run_one_job(
     executor: Executor,
     event_log: EventLog,
     cancel_event: threading.Event | None,
-    assignment: MachineAssignment | None = None,
+    assignments: dict[str, MachineAssignment],
 ) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
-    """Execute or reuse one job, returning ``(job_state, leaderboard_rows, blocking_failure)``."""
+    """Execute or reuse one job, returning ``(job_state, leaderboard_rows, blocking_failure)``.
+
+    ``assignments`` is updated with the machine that really made the result.
+    """
     job_dir = run_dir / "jobs" / safe_job_relpath(job.job_id)
     try:
         staged = overwatch.stage_inputs(job, produced, tainted_jobs=tainted_jobs, event_log=event_log)
@@ -455,7 +556,10 @@ def _run_one_job(
 
     if staged.tainted:
         tainted_jobs.add(job.job_id)
-    cache_key = _cache_key(job, spec, _job_digests(job, spec, staged), wf=wf, device_class=device_class)
+    place = _Placement(
+        job, spec, staged, wf=wf, device_class=device_class, executor=executor, assignments=assignments
+    )
+    cache_key = place.reusable_key(prev_job, cache if use_cache else None)
     cached = _try_cache_or_resume(
         job,
         run_id=run_id,
@@ -473,23 +577,23 @@ def _run_one_job(
         state = {"status": "cached", "step": job.step, "cache_key": cache_key, "outputs": outputs, "tainted": staged.tainted}
         return state, lb_rows, False
 
-    target = assignment.target_machine if assignment else None
-    res = _execute_with_retries(
+    res, sent = _execute_with_retries(
         job,
         step=spec,
         private=staged.tainted,
-        target_machine=target,
+        place=place,
+        input_sources=_input_sources(wf, job.job_id, produced),
         run_id=run_id,
         job_dir=job_dir,
         resolved_inputs=staged.resolved,
         runtime_dump=runtime_dump,
         plugins_dump=wf.config.plugins.model_dump(mode="json"),
-        cache_key=cache_key,
         executor=executor,
         event_log=event_log,
         cancel_event=cancel_event,
     )
-    ran_on = {"target_machine": target} if target else {}
+    cache_key = sent.cache_key
+    ran_on = {"target_machine": sent.target_machine} if sent.target_machine else {}
     if res.status == "ok":
         produced[job.job_id] = res.outputs
         if use_cache and spec.cacheable and cache_key:
@@ -682,7 +786,7 @@ def run_workflow(
             executor=exec_impl,
             event_log=event_log,
             cancel_event=cancel_event,
-            assignment=assignments.get(jid),
+            assignments=assignments,
         )
         job_states[jid] = state
         leaderboard_rows.extend(lb_rows)
