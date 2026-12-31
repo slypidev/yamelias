@@ -321,6 +321,28 @@ class SemanticCache:
                 return None
         return entry
 
+    def _publish_staged_entry(self, cache_key: str, staging_dir: Path, target_dir: Path) -> Path:
+        """Atomically publish ``staging_dir`` to ``target_dir``, handling concurrent writers safely."""
+        with _ATOMIC_WRITE_LOCK:
+            if target_dir.exists():
+                if self.lookup(cache_key) is not None:
+                    return target_dir / "cache_entry.json"
+                corrupt = target_dir.parent / f".corrupt_{cache_key}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+                try:
+                    os.rename(target_dir, corrupt)
+                except OSError:
+                    if self.lookup(cache_key) is not None:
+                        return target_dir / "cache_entry.json"
+                    raise
+                shutil.rmtree(corrupt, ignore_errors=True)
+            try:
+                os.rename(staging_dir, target_dir)
+            except OSError:
+                if self.lookup(cache_key) is not None:
+                    return target_dir / "cache_entry.json"
+                raise
+        return target_dir / "cache_entry.json"
+
     def store(
         self,
         cache_key: str,
@@ -332,46 +354,54 @@ class SemanticCache:
         leaderboard_rows: list[dict[str, Any]] | None = None,
         plugins: dict[str, str] | None = None,
     ) -> Path:
-        """Persist job outputs into ``.cache/jobs/<cache_key>/`` with SHA-256 verification."""
+        """Persist job outputs into ``.cache/jobs/<cache_key>/`` atomically with SHA-256 verification."""
         ed = self.entry_dir(cache_key)
-        art_root = ed / "artifacts"
+        ed.parent.mkdir(parents=True, exist_ok=True)
+        staging = ed.parent / f".staging_{cache_key}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        art_root = staging / "artifacts"
         art_root.mkdir(parents=True, exist_ok=True)
         resolved_job = job_dir.resolve()
 
-        paths: list[Path] = []
-        _collect_paths(outputs, paths)
-        settings_file = resolved_job / "settings.yml"
-        if settings_file.is_file():
-            paths.append(settings_file)
+        try:
+            paths: list[Path] = []
+            _collect_paths(outputs, paths)
+            settings_file = resolved_job / "settings.yml"
+            if settings_file.is_file():
+                paths.append(settings_file)
 
-        artifact_hashes: dict[str, str] = {}
-        seen: set[str] = set()
-        for src in paths:
-            try:
-                rel = src.resolve().relative_to(resolved_job).as_posix()
-            except ValueError:
-                continue
-            if rel in seen or rel == "job_manifest.json":
-                continue
-            seen.add(rel)
-            dst = art_root / rel
-            link_or_copy(src, dst)
-            artifact_hashes[rel] = sha256_path(dst)
+            artifact_hashes: dict[str, str] = {}
+            seen: set[str] = set()
+            for src in paths:
+                try:
+                    rel = src.resolve().relative_to(resolved_job).as_posix()
+                except ValueError:
+                    continue
+                if rel in seen or rel == "job_manifest.json":
+                    continue
+                seen.add(rel)
+                dst = art_root / rel
+                link_or_copy(src, dst)
+                artifact_hashes[rel] = sha256_path(dst)
 
-        rel_outputs = _to_relative_paths(outputs, resolved_job)
-        entry_payload = {
-            "schema_version": "1.0",
-            "cache_key": cache_key,
-            "step": step,
-            "stored_at": datetime.now(UTC).isoformat(),
-            "outputs_rel": rel_outputs,
-            "metrics": dict(metrics or {}),
-            "leaderboard_rows": list(leaderboard_rows or []),
-            "plugins": dict(plugins or {}),
-            "artifact_hashes": artifact_hashes,
-        }
-        entry_file = ed / "cache_entry.json"
-        return _atomic_write_text(entry_file, json.dumps(entry_payload, indent=2, ensure_ascii=False) + "\n")
+            rel_outputs = _to_relative_paths(outputs, resolved_job)
+            entry_payload = {
+                "schema_version": "1.0",
+                "cache_key": cache_key,
+                "step": step,
+                "stored_at": datetime.now(UTC).isoformat(),
+                "outputs_rel": rel_outputs,
+                "metrics": dict(metrics or {}),
+                "leaderboard_rows": list(leaderboard_rows or []),
+                "plugins": dict(plugins or {}),
+                "artifact_hashes": artifact_hashes,
+            }
+            (staging / "cache_entry.json").write_text(
+                json.dumps(entry_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+            return self._publish_staged_entry(cache_key, staging, ed)
+        finally:
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
 
     def materialize(
         self,

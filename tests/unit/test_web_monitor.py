@@ -631,20 +631,25 @@ class ActionTests(MonitorCase):
 
         self.serve(self.workflow())
 
-        def _launch(_: int) -> str:
-            reply = self.ask("POST", "/api/workflows/run", body={"use_cache": False})
+        def _launch(payload: dict[str, Any]) -> str:
+            reply = self.ask("POST", "/api/workflows/run", body=payload)
             self.assertEqual(reply.status, 202, reply.text)
             return str(reply.json["run_id"])
 
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            run_ids = list(pool.map(_launch, range(4)))
-        self.assertEqual(len(set(run_ids)), 4)
-        for run_id in run_ids:
-            run = self.finished(run_id)
-            self.assertEqual(run["status"], "ok", run["errors"])
-            self.assertEqual(run["jobs"]["wait"]["status"], "ok")
-        latest = json.loads((self.experiments / "demo" / "latest.json").read_text(encoding="utf-8"))
-        self.assertIn(latest["run_id"], run_ids)
+        # Both empty-cache default runs (sharing .cache/jobs/<key>/) and uncached runs must succeed concurrently.
+        for payload in ({}, {"use_cache": False}):
+            with self.subTest(payload=payload):
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    run_ids = list(pool.map(_launch, [payload] * 4))
+                self.assertEqual(len(set(run_ids)), 4)
+                for run_id in run_ids:
+                    run = self.finished(run_id)
+                    self.assertEqual(run["status"], "ok", run["errors"])
+                    self.assertIn(run["jobs"]["wait"]["status"], {"ok", "cached"})
+                latest = json.loads((self.experiments / "demo" / "latest.json").read_text(encoding="utf-8"))
+                self.assertIn(latest["run_id"], run_ids)
+        cache_jobs = self.experiments / ".cache" / "jobs"
+        self.assertEqual([p.name for p in cache_jobs.iterdir() if p.name.startswith(".")], [])
 
     def test_report_csp_covers_report_and_pyldavis_scripts(self) -> None:
         import re
