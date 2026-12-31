@@ -14,6 +14,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import to_jsonable_python
 
+from yamelias.core.classification_starter import with_starter
 from yamelias.core.config import (
     DatasetCleaningConfig,
     PluginsConfig,
@@ -598,7 +599,8 @@ def _validate_job_with(job: ExpandedJob, spec: StepDescriptor) -> None:
         if cleaned:
             validate_settings(spec.config_model, cleaned)
         return
-    validate_settings(spec.config_model, job.with_config)
+    settings = with_starter(job.with_config) if job.step == "classification" else job.with_config
+    validate_settings(spec.config_model, settings)
 
 
 def _resolve_ref_targets(
@@ -896,8 +898,8 @@ def _parse_workflow(
     if mixed:
         raise _config_error(
             where,
-            f"Cannot mix 'jobs:' workflow mode with legacy top-level section(s): {', '.join(mixed)}.",
-            "Use either 'jobs:' workflow syntax or legacy single-pipeline syntax, not both.",
+            f"Cannot mix 'jobs:' workflow mode with the section(s) of a pipeline: {', '.join(mixed)}.",
+            "Write either a 'jobs:' workflow or a pipeline, not both.",
         )
     if is_template or cleaned.get("inputs") or cleaned.get("outputs"):
         root_only = [key for key in _ROOT_ONLY_KEYS if cleaned.get(key)]
@@ -999,7 +1001,7 @@ def load_and_validate_workflow(
     inventory_roots: Mapping[str, StorageRootConfig] | None = None,
     remote_roots: Mapping[str, str] | None = None,
 ) -> ValidatedWorkflow:
-    """Load UTF-8 YAML, expand env vars, reject mixed legacy sections, and validate the workflow DAG."""
+    """Load UTF-8 YAML, expand env vars, reject the sections of a pipeline, and validate the workflow DAG."""
     path = Path(yaml_path)
     raw = expand_env_vars(read_config_file(path))
     return validate_workflow_dict(

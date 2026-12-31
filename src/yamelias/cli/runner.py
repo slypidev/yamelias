@@ -580,7 +580,7 @@ def run_pipeline(
         raise PluginError(
             code="YAM-PLG-002",
             origin="plugins",
-            cause=f"Step plugin(s) [{names}] cannot run in legacy single-pipeline mode.",
+            cause=f"Step plugin(s) [{names}] only run in a 'jobs:' workflow, not in a pipeline.",
             hint="Use a 'jobs:' workflow YAML or run standalone with 'yamelias step <name> --enable-plugin <name>'.",
         )
 

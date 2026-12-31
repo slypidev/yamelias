@@ -18,6 +18,7 @@ import yaml
 from pydantic import BaseModel
 from pydantic_core import to_json
 
+from yamelias.core.classification_starter import with_starter
 from yamelias.core.config import RuntimeConfig, expand_env_vars, read_config_file
 from yamelias.core.errors import ConfigError, StepExecutionError, YameliasError
 from yamelias.core.options import describe_options, validate_settings
@@ -227,9 +228,7 @@ class StepSettings[S: BaseModel]:
                 )
             in_runtime = path.startswith("runtime.")
             set_option(runtime if in_runtime else section, path.removeprefix("runtime."), value)
-        for name, value in (starter or {}).items():
-            if section.get(name) in (None, {}):
-                section[name] = value
+        section = with_starter(section, starter or {})
         return (
             validate_settings(self.model, section, origin=self.step),
             validate_settings(RuntimeConfig, runtime, origin="runtime"),

@@ -415,6 +415,12 @@ class TestPhase1AuditRegressions(unittest.TestCase):
 
             r_text = runner.invoke(cli, ["run", str(wf_fail)])
             self.assertEqual(r_text.exit_code, 1)
+            error = payload["jobs"]["bad"]["error"]
+            status = runner.invoke(cli, ["status", str(exp_dir / "fail_cli")])
+            for shown in (r_text.stderr, status.stdout):
+                self.assertIn("bad", shown)
+                self.assertIn(error["code"], shown)
+                self.assertIn(error["cause"], shown)
 
     def test_r1_non_private_redacted_merged_report_saves_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

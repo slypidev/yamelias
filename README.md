@@ -106,12 +106,10 @@ jobs:
     inputs:
       data: {from: clean, output: corpus}
       cleaned_with: {from: clean, output: settings}
-    with:
+    with:                                          # without it, tries two fast classifiers
       models:
         logreg: {name: Logistic Regression, class: LogisticRegression, parameters: {clf__C: [0.5, 1, 2]}}
         svm: {name: SVM, class: LinearSVC, parameters: {clf__C: [0.1, 1]}}
-      vectorizers:
-        TfidfVectorizer: {parameters: {TfidfVectorizer__max_features: [1000, 5000]}}
 
   search:
     step: rag
@@ -123,7 +121,7 @@ jobs:
 ```bash
 yamelias run workflow.yml --check    # what would run, and what is already done
 yamelias run workflow.yml            # a second run reuses the jobs that did not change
-yamelias status experiments/my-experiment    # the state of each job (--json adds the full errors)
+yamelias status experiments/my-experiment    # the state of each job, and why one failed
 yamelias serve workflow.yml          # watch it and edit it in the browser
 ```
 

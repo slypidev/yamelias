@@ -10,6 +10,7 @@ from typing import Any
 
 import yaml
 
+from yamelias.core.classification_starter import with_starter
 from yamelias.core.config import (
     ClassificationConfig,
     DatasetCleaningConfig,
@@ -126,7 +127,7 @@ def _run_classification_job(
     from yamelias.report.classification import render_classification_report
 
     df = read_input_file(inputs["data"])
-    cfg = validate_settings(ClassificationConfig, {"enabled": True, **with_cfg})
+    cfg = validate_settings(ClassificationConfig, with_starter({"enabled": True, **with_cfg}))
     result = run_classification(df, cfg, runtime, output_dir=job_dir)
     report_path = render_classification_report(
         result, cfg, runtime.random_state, job_dir, redact_samples=redact_samples

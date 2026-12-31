@@ -19,6 +19,7 @@ from yamelias.cli.step_command import (
     run_step,
     step_options,
 )
+from yamelias.core.classification_starter import CLASSIFICATION_STARTER
 from yamelias.core.config import (
     ClassificationConfig,
     PipelineConfig,
@@ -35,24 +36,6 @@ SETTINGS = StepSettings(
 )
 RESULT_FILE = "results.csv"
 MANIFEST_FILE = "manifest.json"
-# What to try when nobody says: fast, and hard to beat on short texts.
-STARTER = {
-    "models": {
-        "lr": {
-            "name": "Logistic Regression",
-            "class": "LogisticRegression",
-            "parameters": {"clf__C": [0.1, 0.3, 1.0, 3.0, 10.0]},
-        },
-        "nb": {
-            "name": "Complement Naive Bayes",
-            "class": "ComplementNB",
-            "parameters": {"clf__alpha": [0.03, 0.1, 0.3, 1.0, 3.0]},
-        },
-    },
-    "vectorizers": {
-        "TfidfVectorizer": {"parameters": {"TfidfVectorizer__ngram_range": [[1, 1], [1, 2]]}},
-    },
-}
 
 
 @click.command("yamelias-classify", cls=StepCommand, step=STEP)
@@ -83,8 +66,8 @@ def classify_cli(
 
     def work() -> dict[str, Any]:
         if describe:
-            return {"options": SETTINGS.describe(), "used_when_not_set": STARTER}
-        settings, runtime = SETTINGS.build(step_config, options, starter=STARTER)
+            return {"options": SETTINGS.describe(), "used_when_not_set": CLASSIFICATION_STARTER}
+        settings, runtime = SETTINGS.build(step_config, options, starter=CLASSIFICATION_STARTER)
         file = require_input(input_file)
         cleaning, plugins = _read_cleaning(cleaned_with) if cleaned_with else ({}, PluginsConfig())
         if output_dir:

@@ -663,7 +663,7 @@ class StepPluginWorkflowTests(InstalledPluginCase):
         with self.assertRaises(PluginError) as ctx:
             run_pipeline(legacy)
         self.assertEqual(ctx.exception.code, "YAM-PLG-002")
-        self.assertIn("legacy", ctx.exception.cause)
+        self.assertIn("only run in a 'jobs:' workflow", ctx.exception.cause)
 
 
 class StandaloneStepTests(InstalledPluginCase):

@@ -73,7 +73,7 @@ def _reject_inventory_for_legacy(inventory_path: str | None, limit: str | None) 
             code="YAM-CFG-012",
             origin="--inventory" if inventory_path is not None else "--limit",
             cause="'--inventory' and '--limit' require a 'jobs:' workflow YAML.",
-            hint="A legacy pipeline always runs on this computer.",
+            hint="A pipeline without 'jobs:' always runs on this computer.",
         )
 
 
@@ -173,7 +173,19 @@ def validate_cmd(
     )
 
 
-def _echo_handovers(result: dict[str, object]) -> None:
+def _error_text(error: object) -> str:
+    """Write the error of a job in one line, or nothing when it has none."""
+    if not isinstance(error, dict):
+        return ""
+    hint = f" Hint: {error['hint']}" if error.get("hint") else ""
+    return f" [{error.get('code')}] {error.get('cause') or ''}{hint}"
+
+
+def _echo_unfinished_jobs(result: dict[str, object]) -> None:
+    """Say why jobs failed, and how to continue those that wait for Colab."""
+    for job_id, info in result["jobs"].items():  # type: ignore[attr-defined]
+        if info["status"] == "failed":
+            click.echo(f"Job '{job_id}' failed:{_error_text(info.get('error'))}", err=True)
     waiting = [(job_id, info) for job_id, info in result["jobs"].items() if info["status"] == "awaiting_handover"]  # type: ignore[attr-defined]
     for job_id, info in waiting:
         click.echo(f"Job '{job_id}' waits for you to run it on Colab: extract {info['notebook']} from {info['bundle']}, and run it there.", err=True)
@@ -189,13 +201,13 @@ def _echo_handovers(result: dict[str, object]) -> None:
     "only_stage",
     type=click.Choice([spec.name for spec in list_steps()]),
     default=None,
-    help="Run only a single stage (legacy pipelines only).",
+    help="Run only a single stage (pipelines without `jobs:` only).",
 )
 @click.option(
     "--benchmark",
     is_flag=True,
     default=False,
-    help="Emit hardware & throughput benchmark.json and HTML report (legacy pipelines).",
+    help="Emit hardware & throughput benchmark.json and HTML report (pipelines without `jobs:` only).",
 )
 @click.option("--resume", "resume_run_id", default=None, help="Resume a `jobs:` workflow run in place by run_id or path.")
 @click.option("--no-cache", "no_cache", is_flag=True, default=False, help="Disable cross-run `.cache/` lookup for `jobs:` workflows.")
@@ -214,7 +226,7 @@ def run_cmd(
     limit: str | None,
     as_json: bool,
 ) -> None:
-    """Validate and execute a legacy pipeline or a `jobs:` workflow."""
+    """Validate and execute a pipeline or a `jobs:` workflow."""
     from yamelias.cli.runner import run_pipeline
     from yamelias.cli.workflow_runner import plan_workflow_run, run_workflow
     from yamelias.core.config import read_config_file
@@ -227,7 +239,7 @@ def run_cmd(
                 raise ConfigError(
                     code="YAM-CFG-012",
                     origin="--only",
-                    cause="'--only' is only supported for legacy single-pipeline YAMLs, not 'jobs:' workflows.",
+                    cause="'--only' is only supported for pipelines, not for 'jobs:' workflows.",
                     hint="Use '--resume' or standalone step CLIs to re-run individual jobs.",
                 )
             start = plan_workflow_run if check_only else run_workflow
@@ -240,7 +252,7 @@ def run_cmd(
                 code="YAM-CFG-012",
                 origin="run",
                 cause="'--resume', '--no-cache', and '--check' require a 'jobs:' workflow YAML.",
-                hint="Use 'yamelias validate' for legacy pipelines or switch to 'jobs:' workflow syntax.",
+                hint="Use 'yamelias validate' to check a pipeline, or write a 'jobs:' workflow.",
             )
         return run_pipeline(
             config_path,
@@ -258,7 +270,7 @@ def run_cmd(
                 f"Workflow '{result['workflow']}' {result['run_id']} [{result['run_status']}]. Manifest: {result['manifest']}",
                 err=not run_ok,
             )
-            _echo_handovers(result)
+            _echo_unfinished_jobs(result)
         if not run_ok:
             sys.exit(1)
         return
@@ -298,8 +310,7 @@ def status_cmd(target: str, as_json: bool) -> None:
         f"running={counts['running']}, failed={counts['failed']}, cancelled={counts['cancelled']})"
     )
     for job_id, info in summary["jobs"].items():
-        err_code = f" [{info['error'].get('code')}]" if isinstance(info.get("error"), dict) else ""
-        click.echo(f"  - {job_id} ({info.get('step') or '?'}): {info['status']}{err_code}")
+        click.echo(f"  - {job_id} ({info.get('step') or '?'}): {info['status']}{_error_text(info.get('error'))}")
 
 
 @cli.command("serve", cls=_JsonCommand)

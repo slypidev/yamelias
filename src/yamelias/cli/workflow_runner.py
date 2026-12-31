@@ -40,6 +40,7 @@ from yamelias.core.cache import (
     workflow_root,
     write_latest_pointer,
 )
+from yamelias.core.classification_starter import with_starter
 from yamelias.core.errors import ConfigError, DataError, YameliasError
 from yamelias.core.events import EventLog, summarize_run_events
 from yamelias.core.executor import (
@@ -197,6 +198,8 @@ def _job_digests(job: ExpandedJob, spec: StepDescriptor, staged: StagedInputs) -
 def _cache_with_config(job: ExpandedJob) -> dict[str, Any]:
     if job.step == "llm" and job.with_config.get("preset") is not None:
         return expand_preset(job.with_config)
+    if job.step == "classification":
+        return with_starter(job.with_config)
     return job.with_config
 
 

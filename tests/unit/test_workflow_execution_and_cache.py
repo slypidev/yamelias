@@ -14,6 +14,7 @@ from click.testing import CliRunner
 from yamelias.cli.main import cli
 from yamelias.cli.workflow_runner import plan_workflow_run, run_workflow
 from yamelias.core.cache import SemanticCache, compute_semantic_cache_key, link_or_copy
+from yamelias.core.classification_starter import CLASSIFICATION_STARTER
 from yamelias.core.events import summarize_run_events
 
 
@@ -280,6 +281,32 @@ class TestWorkflowExecutionAndCache(unittest.TestCase):
             self.assertEqual(res["jobs"]["bad_prep"]["status"], "failed")
             self.assertEqual(res["jobs"]["blocked_child"]["status"], "skipped")
             self.assertEqual(res["jobs"]["good_prep"]["status"], "ok")
+
+    def test_classification_without_models_uses_the_same_ones_as_its_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path = root / "clean.csv"
+            rows = [f"title {i},{word} text number {i},{label}" for i in range(15) for word, label in (("vaccine", "real"), ("hoax", "fake"))]
+            csv_path.write_text("\n".join(["title,content,label", *rows]), encoding="utf-8")
+
+            def run(name: str, settings: dict) -> dict:
+                path = root / f"{name}.yml"
+                job = {"step": "classification", "inputs": {"data": str(csv_path)}, "with": settings}
+                runtime = {"experiments_dir": str(root / "experiments"), "n_jobs": 1, "device": "cpu"}
+                path.write_text(yaml.safe_dump({"name": name, "runtime": runtime, "jobs": {"train": job}}), encoding="utf-8")
+                result = run_workflow(path)
+                self.assertEqual(result["run_status"], "ok", result["jobs"])
+                return result["jobs"]["train"]
+
+            quick = {"cv": {"parameters": {"n_splits": 2}}, "search": {"parameters": {"n_iter": 1}}}
+            alone = run("defaults", quick)
+            self.assertEqual(set(alone["outputs"]["models"]), {f"TfidfVectorizer_{name}" for name in CLASSIFICATION_STARTER["models"]})
+            saved = yaml.safe_load(Path(alone["outputs"]["settings"]).read_text(encoding="utf-8"))["classification"]
+            self.assertEqual(set(saved["models"]), set(CLASSIFICATION_STARTER["models"]))
+            self.assertEqual(run("written", {**quick, **CLASSIFICATION_STARTER})["status"], "cached")
+
+            own = {"svm": {"name": "SVM", "class": "LinearSVC", "parameters": {"clf__C": [1]}}}
+            self.assertEqual(set(run("own", {**quick, "models": own})["outputs"]["models"]), {"TfidfVectorizer_svm"})
 
 
 if __name__ == "__main__":
