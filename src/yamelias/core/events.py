@@ -76,17 +76,26 @@ class RunEvent:
         event = str(raw.get("event") or "")
         if event not in EVENT_TYPES:
             raise ValueError(f"Unknown event type: {event!r}")
+        job_id = raw.get("job_id")
+        if job_id is not None and not isinstance(job_id, str):
+            raise ValueError("Field 'job_id' must be a string or null.")
+        error = raw.get("error")
+        if error is not None and not isinstance(error, dict):
+            raise ValueError("Field 'error' must be an object or null.")
+        data = raw.get("data")
+        if data is not None and not isinstance(data, dict):
+            raise ValueError("Field 'data' must be an object or null.")
         return cls(
             ts=str(raw.get("ts") or ""),
             event=event,
             run_id=str(raw.get("run_id") or ""),
-            job_id=raw.get("job_id"),
+            job_id=job_id,
             attempt=raw.get("attempt"),
             step=raw.get("step"),
             status=raw.get("status"),
             message=raw.get("message"),
-            error=raw.get("error"),
-            data=dict(raw.get("data") or {}),
+            error=error,
+            data=dict(data or {}),
         )
 
 
@@ -144,9 +153,9 @@ def read_event_log(path: str | Path) -> list[RunEvent]:
     events: list[RunEvent] = []
     try:
         text = log_path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise DataError(code="YAM-DAT-007", origin=str(log_path), cause=f"Could not read events.jsonl: {exc}") from exc
-    for lineno, line in enumerate(text.splitlines(), start=1):
+    for lineno, line in enumerate(text.split("\n"), start=1):
         if not line.strip():
             continue
         try:
@@ -179,15 +188,22 @@ def _resolve_events_path(target: str | Path) -> tuple[Path, Path]:
                 pointed = Path(pointer["run_dir"])
                 if not pointed.is_absolute():
                     pointed = (path / pointed).resolve()
-                ev_path = pointed / "events.jsonl"
-                if ev_path.is_file():
-                    return pointed, ev_path
-            except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
+                else:
+                    pointed = pointed.resolve()
+            except (OSError, UnicodeDecodeError, KeyError, TypeError, json.JSONDecodeError) as exc:
                 raise DataError(
                     code="YAM-DAT-007",
                     origin=str(latest),
                     cause=f"Invalid latest.json pointer: {exc}",
                 ) from exc
+            ev_path = pointed / "events.jsonl"
+            if ev_path.is_file():
+                return pointed, ev_path
+            raise DataError(
+                code="YAM-DAT-007",
+                origin=str(latest),
+                cause=f"latest.json points to '{pointed}', which has no events.jsonl.",
+            )
     raise DataError(
         code="YAM-DAT-007",
         origin=str(path),
@@ -229,8 +245,13 @@ def _apply_job_event(
         rec["status"] = _JOB_STATE_BY_EVENT[ev.event]
     if ev.event == "started":
         rec["started_at"] = ev.ts
+        rec["finished_at"] = None
+        rec["duration_seconds"] = None
         rec["error"] = None
-    elif ev.event in {"finished", "failed", "cancelled", "cached"}:
+    elif ev.event == "cached":
+        rec["finished_at"] = ev.ts
+        rec["error"] = None
+    elif ev.event in {"finished", "failed", "cancelled"}:
         rec["finished_at"] = ev.ts
     if "duration_seconds" in ev.data:
         rec["duration_seconds"] = ev.data["duration_seconds"]
@@ -240,17 +261,18 @@ def _apply_job_event(
         rec["outputs"] = ev.data["outputs"]
     if ev.error:
         rec["error"] = ev.error
-        errors.append({"job_id": ev.job_id, "ts": ev.ts, **ev.error})
+        errors.append({"job_id": ev.job_id, "attempt": ev.attempt, "ts": ev.ts, **ev.error})
     if ev.event in _TRANSFER_EVENTS:
         from_job = str(ev.data.get("from_job") or "")
         output = str(ev.data.get("output") or "")
         key = (ev.job_id, from_job, output)
+        prev_sha = transfers.get(key, {}).get("sha256")
         transfers[key] = {
             "to_job": ev.job_id,
             "from_job": from_job,
             "output": output,
             "status": ev.event,
-            "sha256": ev.data.get("sha256"),
+            "sha256": ev.data.get("sha256") or prev_sha,
             "ts": ev.ts,
         }
 
@@ -274,6 +296,7 @@ def summarize_run_events(target: str | Path) -> dict[str, Any]:
             run_id = ev.run_id
         if ev.event == "run_started":
             started_at = ev.ts
+            finished_at = None
             workflow = ev.data.get("workflow") or workflow
             run_status = "running"
         elif ev.event == "run_finished":

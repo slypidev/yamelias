@@ -263,6 +263,173 @@ sys.exit(1)
             self.assertEqual(res_usage.exit_code, 1)
             self.assertEqual(json.loads(res_usage.stdout)["error"]["code"], "YAM-CFG-012")
 
+    def test_event_log_preserves_unicode_line_separators_and_handles_corrupt_utf8(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run_sep"
+            run_dir.mkdir()
+            log = EventLog(run_dir / "events.jsonl", run_id="run_sep")
+            log.emit("run_started")
+            log.emit(
+                "failed",
+                job_id="j1",
+                step="custom",
+                attempt=1,
+                error={"code": "YAM-RUN-000", "cause": "a\u2028b\u2029c\u0085d"},
+            )
+            summary = summarize_run_events(run_dir)
+            self.assertEqual(summary["jobs"]["j1"]["error"]["cause"], "a\u2028b\u2029c\u0085d")
+
+            # Retry clears stale error / finished_at; cached clears stale error
+            log.emit("started", job_id="j1", step="custom", attempt=2)
+            s_retry = summarize_run_events(run_dir)
+            self.assertIsNone(s_retry["jobs"]["j1"]["finished_at"])
+            self.assertIsNone(s_retry["jobs"]["j1"]["error"])
+
+            # Invalid UTF-8 raises YAM-DAT-007
+            (run_dir / "events.jsonl").write_bytes(b"\xff\xfe\x00")
+            with self.assertRaises(DataError) as ctx:
+                summarize_run_events(run_dir)
+            self.assertEqual(ctx.exception.code, "YAM-DAT-007")
+
+    def test_executor_handles_spawn_errors_bad_result_payloads_and_cancel_during_start(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = EventLog(root / "events.jsonl", run_id="run_hard")
+            executor = LocalProcessExecutor()
+
+            # Missing executable -> structured failed JobResult + terminal event (no FileNotFoundError)
+            res_missing = executor.submit(
+                JobSpec(
+                    job_id="missing_bin",
+                    step="custom",
+                    run_id="run_hard",
+                    job_dir=root / "jobs" / "missing_bin",
+                    entrypoint=["nonexistent_yamelias_binary_xyz_12345"],
+                ),
+                {},
+                event_log=log,
+            )
+            self.assertEqual(res_missing.status, "failed")
+            self.assertEqual(res_missing.error["code"], "YAM-RUN-000")
+
+            # Corrupt UTF-8 job_result.json -> structured failure (no UnicodeDecodeError)
+            bad_utf8 = _write_worker_script(
+                root / "bad_utf8.py",
+                "import sys; from pathlib import Path; Path(sys.argv[2]).write_bytes(b'\\xff\\xfe')\n",
+            )
+            res_utf8 = executor.submit(
+                JobSpec(job_id="bad_utf8", step="custom", run_id="run_hard", job_dir=root / "jobs" / "bad_utf8", entrypoint=bad_utf8),
+                {},
+                event_log=log,
+            )
+            self.assertEqual(res_utf8.status, "failed")
+            self.assertEqual(res_utf8.error["code"], "YAM-RUN-000")
+
+            # Wrongly typed outputs/metrics/manifest_path -> structured failure (no ValueError/TypeError)
+            bad_types = _write_worker_script(
+                root / "bad_types.py",
+                'import json, sys; from pathlib import Path; Path(sys.argv[2]).write_text(json.dumps({"status":"ok","outputs":["a"],"metrics":3,"manifest_path":3}))\n',
+            )
+            res_types = executor.submit(
+                JobSpec(job_id="bad_types", step="custom", run_id="run_hard", job_dir=root / "jobs" / "bad_types", entrypoint=bad_types),
+                {},
+                event_log=log,
+            )
+            self.assertEqual(res_types.status, "failed")
+            self.assertEqual(res_types.error["code"], "YAM-RUN-000")
+
+            # Pre-set cancel_event does not spawn a process
+            marker = root / "should_not_exist.txt"
+            touch_worker = _write_worker_script(
+                root / "touch.py",
+                f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')\n",
+            )
+            pre_cancel = threading.Event()
+            pre_cancel.set()
+            res_pre = executor.submit(
+                JobSpec(job_id="pre_cancel", step="custom", run_id="run_hard", job_dir=root / "jobs" / "pre_cancel", entrypoint=touch_worker),
+                {},
+                event_log=log,
+                cancel_event=pre_cancel,
+            )
+            self.assertEqual(res_pre.status, "cancelled")
+            self.assertFalse(marker.exists())
+
+            # cancel_all() during Popen startup window cancels the starting job
+            sleep_worker = _write_worker_script(root / "sleep2.py", "import time; time.sleep(10)\n")
+            orig_popen = __import__("subprocess").Popen
+            in_popen = threading.Event()
+            release_popen = threading.Event()
+
+            def delayed_popen(*args, **kwargs):
+                in_popen.set()
+                release_popen.wait(timeout=3.0)
+                return orig_popen(*args, **kwargs)
+
+            results: list = []
+            with patch("yamelias.core.executor.subprocess.Popen", side_effect=delayed_popen):
+                t = threading.Thread(
+                    target=lambda: results.append(
+                        executor.submit(
+                            JobSpec(
+                                job_id="starting_job",
+                                step="custom",
+                                run_id="run_hard",
+                                job_dir=root / "jobs" / "starting_job",
+                                timeout_seconds=5.0,
+                                entrypoint=sleep_worker,
+                            ),
+                            {},
+                            event_log=log,
+                        )
+                    )
+                )
+                t.start()
+                self.assertTrue(in_popen.wait(timeout=3.0))
+                cancelled_count = executor.cancel_all()
+                self.assertEqual(cancelled_count, 1)
+                release_popen.set()
+                t.join(timeout=5.0)
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0].status, "cancelled")
+
+            # Exception during _emit("started") must stop child process and clean _active
+            spawned_procs: list = []
+
+            def recording_popen(*args, **kwargs):
+                p = orig_popen(*args, **kwargs)
+                if args and "sleep2.py" in " ".join(map(str, args[0])):
+                    spawned_procs.append(p)
+                return p
+
+            with (
+                patch("yamelias.core.executor.subprocess.Popen", side_effect=recording_popen),
+                patch.object(log, "emit", side_effect=PermissionError("disk full")),
+            ):
+                with self.assertRaises(PermissionError):
+                    executor.submit(
+                        JobSpec(
+                            job_id="emit_boom",
+                            step="custom",
+                            run_id="run_hard",
+                            job_dir=root / "jobs" / "emit_boom",
+                            entrypoint=sleep_worker,
+                        ),
+                        {},
+                        event_log=log,
+                    )
+            self.assertEqual(len(spawned_procs), 1)
+            self.assertIsNotNone(spawned_procs[0].poll())
+            self.assertEqual(executor.cancel_all(), 0)
+
+            summary = summarize_run_events(root)
+            for jid in ("missing_bin", "bad_utf8", "bad_types"):
+                self.assertEqual(summary["jobs"][jid]["status"], "failed")
+            for jid in ("pre_cancel", "starting_job"):
+                self.assertEqual(summary["jobs"][jid]["status"], "cancelled")
+
 
 if __name__ == "__main__":
     unittest.main()

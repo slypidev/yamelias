@@ -92,7 +92,13 @@ def stop_process_tree(proc: subprocess.Popen[Any]) -> None:
     try:
         proc.wait(timeout=3.0)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+        else:
+            proc.kill()
         proc.wait(timeout=3.0)
 
 
@@ -103,14 +109,29 @@ def _tail_text(path: Path, *, max_chars: int = 800) -> str:
     return text[-max_chars:] if len(text) > max_chars else text
 
 
-def _read_job_result_file(result_path: Path) -> dict[str, Any] | None:
+def _read_job_result_file(result_path: Path) -> tuple[dict[str, Any] | None, str | None]:
     if not result_path.is_file():
-        return None
+        return None, None
     try:
         data = json.loads(result_path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError):
-        return None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, f"Could not parse job_result.json: {type(exc).__name__}: {exc}"
+    if not isinstance(data, dict):
+        return None, f"job_result.json root must be a JSON object, got {type(data).__name__}."
+    return data, None
+
+
+def _validate_ok_payload(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], Path | None] | str:
+    outputs = payload.get("outputs")
+    if outputs is not None and not isinstance(outputs, dict):
+        return f"job_result.json field 'outputs' must be an object, got {type(outputs).__name__}."
+    metrics = payload.get("metrics")
+    if metrics is not None and not isinstance(metrics, dict):
+        return f"job_result.json field 'metrics' must be an object, got {type(metrics).__name__}."
+    manifest_raw = payload.get("manifest_path")
+    if manifest_raw is not None and not isinstance(manifest_raw, str):
+        return f"job_result.json field 'manifest_path' must be a string, got {type(manifest_raw).__name__}."
+    return dict(outputs or {}), dict(metrics or {}), Path(manifest_raw) if manifest_raw else None
 
 
 def _build_worker_env(extra: dict[str, str]) -> dict[str, str]:
@@ -129,26 +150,30 @@ class LocalProcessExecutor:
         self._poll_interval = max(0.01, float(poll_interval))
         self._lock = threading.Lock()
         self._active: dict[str, subprocess.Popen[Any]] = {}
+        self._starting: set[str] = set()
         self._cancelled_jobs: set[str] = set()
 
     def cancel(self, job_id: str) -> bool:
-        """Request cancellation of a running job by ``job_id``."""
+        """Request cancellation of a starting or running job by ``job_id``."""
         with self._lock:
             self._cancelled_jobs.add(job_id)
             proc = self._active.get(job_id)
+            is_starting = job_id in self._starting
         if proc is not None:
             stop_process_tree(proc)
             return True
-        return False
+        return is_starting
 
     def cancel_all(self) -> int:
-        """Cancel every currently running subprocess owned by this executor."""
+        """Cancel every starting or running subprocess owned by this executor."""
         with self._lock:
-            items = list(self._active.items())
-            self._cancelled_jobs.update(k for k, _ in items)
-        for _, proc in items:
+            active_items = list(self._active.items())
+            starting_ids = set(self._starting)
+            all_ids = {k for k, _ in active_items} | starting_ids
+            self._cancelled_jobs.update(all_ids)
+        for _, proc in active_items:
             stop_process_tree(proc)
-        return len(items)
+        return len(all_ids)
 
     def _is_cancelled(self, job_id: str, cancel_event: threading.Event | None) -> bool:
         if cancel_event is not None and cancel_event.is_set():
@@ -172,7 +197,7 @@ class LocalProcessExecutor:
         while True:
             code = proc.poll()
             if code is not None:
-                return int(code), self._is_cancelled(job.job_id, cancel_event), False
+                return int(code), (False if code == 0 else self._is_cancelled(job.job_id, cancel_event)), False
             if self._is_cancelled(job.job_id, cancel_event):
                 stop_process_tree(proc)
                 return int(proc.returncode or -1), True, False
@@ -180,6 +205,25 @@ class LocalProcessExecutor:
                 stop_process_tree(proc)
                 return int(proc.returncode or -1), False, True
             time.sleep(self._poll_interval)
+
+    def _cancelled_result(
+        self,
+        job: JobSpec,
+        *,
+        exit_code: int,
+        duration: float,
+        stdout_log: Path,
+        stderr_log: Path,
+        event_log: EventLog | None,
+    ) -> JobResult:
+        err = StepExecutionError(
+            code="YAM-RUN-011",
+            stage=job.step,
+            origin=job.job_id,
+            cause=f"Job '{job.job_id}' was cancelled.",
+        ).to_dict()
+        self._emit(event_log, "cancelled", job, error=err, data={"duration_seconds": duration})
+        return JobResult(job.job_id, "cancelled", job.attempt, exit_code, duration, error=err, stdout_log=stdout_log, stderr_log=stderr_log)
 
     def submit(
         self,
@@ -192,10 +236,8 @@ class LocalProcessExecutor:
         """Spawn an isolated subprocess for ``job`` and return its structured ``JobResult``."""
         job_dir = Path(job.job_dir)
         job_dir.mkdir(parents=True, exist_ok=True)
-        req_path = job_dir / "job_request.json"
-        res_path = job_dir / "job_result.json"
-        stdout_log = job_dir / "stdout.log"
-        stderr_log = job_dir / "stderr.log"
+        req_path, res_path = job_dir / "job_request.json", job_dir / "job_result.json"
+        stdout_log, stderr_log = job_dir / "stdout.log", job_dir / "stderr.log"
         if res_path.exists():
             res_path.unlink()
 
@@ -210,6 +252,11 @@ class LocalProcessExecutor:
         }
         req_path.write_text(json.dumps(req_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
+        if self._is_cancelled(job.job_id, cancel_event):
+            with self._lock:
+                self._cancelled_jobs.discard(job.job_id)
+            return self._cancelled_result(job, exit_code=-1, duration=0.0, stdout_log=stdout_log, stderr_log=stderr_log, event_log=event_log)
+
         cmd = list(job.entrypoint) if job.entrypoint else [sys.executable, "-m", "yamelias.cli.workflow_worker"]
         cmd.extend([str(req_path), str(res_path)])
         popen_kwargs: dict[str, Any] = {"env": _build_worker_env(job.env)}
@@ -218,21 +265,44 @@ class LocalProcessExecutor:
 
         started = time.perf_counter()
         with self._lock:
-            self._cancelled_jobs.discard(job.job_id)
+            self._starting.add(job.job_id)
 
-        with stdout_log.open("w", encoding="utf-8") as out_fh, stderr_log.open("w", encoding="utf-8") as err_fh:
-            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out_fh, stderr=err_fh, **popen_kwargs)
-            with self._lock:
-                self._active[job.job_id] = proc
-            self._emit(event_log, "started", job, data={"pid": proc.pid, "runs_on": job.runs_on})
-            try:
-                exit_code, cancelled, timed_out = self._await_process(
-                    proc, job, started_monotonic=started, cancel_event=cancel_event
-                )
-            finally:
+        proc: subprocess.Popen[Any] | None = None
+        try:
+            with stdout_log.open("w", encoding="utf-8") as out_fh, stderr_log.open("w", encoding="utf-8") as err_fh:
+                try:
+                    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out_fh, stderr=err_fh, **popen_kwargs)
+                except OSError as exc:
+                    err = StepExecutionError(
+                        code="YAM-RUN-000",
+                        stage=job.step,
+                        origin=job.job_id,
+                        cause=f"Could not launch subprocess for job '{job.job_id}': {type(exc).__name__}: {exc}",
+                    ).to_dict()
+                    duration = round(time.perf_counter() - started, 4)
+                    self._emit(event_log, "failed", job, error=err, data={"duration_seconds": duration})
+                    return JobResult(job.job_id, "failed", job.attempt, -1, duration, error=err, stdout_log=stdout_log, stderr_log=stderr_log)
+
                 with self._lock:
-                    self._active.pop(job.job_id, None)
-                    self._cancelled_jobs.discard(job.job_id)
+                    self._starting.discard(job.job_id)
+                    self._active[job.job_id] = proc
+                    cancelled_during_start = job.job_id in self._cancelled_jobs
+
+                self._emit(event_log, "started", job, data={"pid": proc.pid, "runs_on": job.runs_on})
+                if cancelled_during_start or (cancel_event is not None and cancel_event.is_set()):
+                    stop_process_tree(proc)
+                    exit_code, cancelled, timed_out = int(proc.returncode or -1), True, False
+                else:
+                    exit_code, cancelled, timed_out = self._await_process(
+                        proc, job, started_monotonic=started, cancel_event=cancel_event
+                    )
+        finally:
+            if proc is not None and proc.poll() is None:
+                stop_process_tree(proc)
+            with self._lock:
+                self._starting.discard(job.job_id)
+                self._active.pop(job.job_id, None)
+                self._cancelled_jobs.discard(job.job_id)
 
         duration = round(time.perf_counter() - started, 4)
         return self._finalize_result(
@@ -261,15 +331,9 @@ class LocalProcessExecutor:
         event_log: EventLog | None,
     ) -> JobResult:
         if cancelled:
-            err = StepExecutionError(
-                code="YAM-RUN-011",
-                stage=job.step,
-                origin=job.job_id,
-                cause=f"Job '{job.job_id}' was cancelled.",
-            ).to_dict()
-            self._emit(event_log, "cancelled", job, error=err, data={"duration_seconds": duration})
-            return JobResult(job.job_id, "cancelled", job.attempt, exit_code, duration, error=err, stdout_log=stdout_log, stderr_log=stderr_log)
-
+            return self._cancelled_result(
+                job, exit_code=exit_code, duration=duration, stdout_log=stdout_log, stderr_log=stderr_log, event_log=event_log
+            )
         if timed_out:
             err = StepExecutionError(
                 code="YAM-RUN-012",
@@ -281,18 +345,25 @@ class LocalProcessExecutor:
             self._emit(event_log, "failed", job, error=err, data={"duration_seconds": duration})
             return JobResult(job.job_id, "failed", job.attempt, exit_code, duration, error=err, stdout_log=stdout_log, stderr_log=stderr_log)
 
-        payload = _read_job_result_file(res_path)
+        payload, parse_error = _read_job_result_file(res_path)
+        validation_error: str | None = parse_error
         if exit_code == 0 and payload and payload.get("status") == "ok":
-            outputs = dict(payload.get("outputs") or {})
-            metrics = dict(payload.get("metrics") or {})
-            manifest = Path(payload["manifest_path"]) if payload.get("manifest_path") else None
-            self._emit(event_log, "finished", job, data={"duration_seconds": duration, "outputs": outputs})
-            return JobResult(job.job_id, "ok", job.attempt, 0, duration, outputs, metrics, None, stdout_log, stderr_log, manifest)
+            validated = _validate_ok_payload(payload)
+            if not isinstance(validated, str):
+                outputs, metrics, manifest = validated
+                self._emit(event_log, "finished", job, data={"duration_seconds": duration, "outputs": outputs})
+                return JobResult(job.job_id, "ok", job.attempt, 0, duration, outputs, metrics, None, stdout_log, stderr_log, manifest)
+            validation_error = validated
 
         err = (payload or {}).get("error")
-        if not isinstance(err, dict):
+        if not (isinstance(err, dict) and isinstance(err.get("code"), str) and err["code"].strip()):
             stderr_tail = _tail_text(stderr_log)
-            cause = f"Job '{job.job_id}' exited with code {exit_code}."
+            if validation_error:
+                cause = f"Job '{job.job_id}' produced an invalid result: {validation_error}"
+            elif exit_code == 0:
+                cause = f"Job '{job.job_id}' exited 0 without a valid status='ok' job_result.json."
+            else:
+                cause = f"Job '{job.job_id}' exited with code {exit_code}."
             if stderr_tail:
                 cause = f"{cause} Stderr: {stderr_tail}"
             err = StepExecutionError(code="YAM-RUN-000", stage=job.step, origin=job.job_id, cause=cause).to_dict()
