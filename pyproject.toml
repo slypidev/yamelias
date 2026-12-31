@@ -5,8 +5,10 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "yamelias"
 version = "0.1.0"
-description = "YAML-driven modular text preprocessing, topic modeling, classification, and standalone diagnostic reporting."
+description = "YAML-driven modular text preprocessing, topic modeling, classification, deep learning, LLM, RAG, and visual workflow platform."
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "beautifulsoup4>=4.12",
