@@ -279,15 +279,51 @@ def check_switch_libraries(config: LLMConfig, device: str) -> None:
         )
 
 
+def _newest_rows(
+    texts: Sequence[str], dates: Sequence[Any], val_size: float, labels: Sequence[Any] | None
+) -> tuple[list[int], list[int]]:
+    """Hold out the newest rows: the cut is the valid one between two dates that is closest to ``val_size``."""
+    order = sorted(range(len(texts)), key=lambda row: dates[row])
+    names = [normalized_text_hash(None, texts[row]) for row in order]
+    last = {name: position for position, name in enumerate(names)}
+    needed = 2 if labels is not None else 1
+    cuts: list[int] = []
+    seen: set[str] = set()
+    reach = -1  # the last position of the texts seen so far: a cut before it would leave one on both sides
+    for position, row in enumerate(order):
+        if position and dates[order[position - 1]] < dates[row] and reach < position and len(seen) >= needed:
+            cuts.append(position)
+        reach = max(reach, last[names[position]])
+        seen.add(str(labels[row]) if labels is not None else "")
+    if not cuts:
+        raise DataError(
+            code="YAM-DAT-005",
+            origin="llm.early_stopping",
+            cause=f"No date divides the {len(texts)} training row(s) into older ones with at least 2 labels, and newer ones "
+            "to validate with that repeat none of their texts.",
+            hint="Use rows from more dates, change llm.split.cutoff_date, or set llm.early_stopping.enabled=false.",
+        )
+    wanted = len(order) - max(1, round(len(order) * val_size))
+    cut = min(cuts, key=lambda position: (abs(position - wanted), -position))
+    return sorted(order[:cut]), sorted(order[cut:])
+
+
 def validation_rows(
-    texts: Sequence[str], config: LLMConfig, seed: int, labels: Sequence[Any] | None = None
+    texts: Sequence[str],
+    config: LLMConfig,
+    seed: int,
+    labels: Sequence[Any] | None = None,
+    train_dates: pd.Series | None = None,
 ) -> tuple[list[int], list[int]]:
     """Split the positions of the training rows: the ones to learn from, and the ones that decide when to stop.
 
-    Every label keeps rows to learn from, and equal texts stay on the same side.
+    Equal texts stay on the same side. With ``train_dates``, from a temporal split, the newest rows are held out,
+    and at least two labels keep rows to learn from. Otherwise they are chosen at random, and every label does.
     """
     if not config.early_stopping.enabled:
         return list(range(len(texts))), []
+    if train_dates is not None:
+        return _newest_rows(texts, train_dates.tolist(), config.early_stopping.val_size, labels)
     groups: dict[str, list[int]] = {}
     for row, text in enumerate(texts):
         groups.setdefault(normalized_text_hash(None, text), []).append(row)
@@ -403,6 +439,39 @@ def _apply_adapter(model: Any, config: LLMConfig, *, peft_mod: Any, task_type_na
         raise
 
 
+def check_pissa_rank(model: Any, config: LLMConfig, mods: dict[str, Any]) -> None:
+    """Refuse a PiSSA rank above the smaller side of a layer: PEFT would cut it, and could not save the result.
+
+    Only names and shapes are read, so the model can be an empty one, on the ``meta`` device.
+    """
+    if config.lora_variant != "pissa":
+        return
+    chosen, encoder = config.lora.target_modules, config.mode == "encoder_classification"
+    output = None if chosen else model.get_output_embeddings()
+    smallest: tuple[int, str, str] | None = None
+    for name, layer in model.named_modules():
+        if not isinstance(layer, (mods["torch"].nn.Linear, mods["transformers"].pytorch_utils.Conv1D)):
+            continue
+        # As PEFT does: the head of a classifier is trained whole, and "all-linear" leaves out the output layer.
+        if layer is output or (encoder and {"classifier", "score", "pre_classifier"} & set(name.split("."))):
+            continue
+        if chosen and not any(name == wanted or name.endswith(f".{wanted}") for wanted in chosen):
+            continue
+        limit = min(layer.weight.shape)
+        if smallest is None or limit < smallest[0]:
+            smallest = limit, name, " x ".join(str(side) for side in layer.weight.shape)
+    if smallest is not None and config.lora.r > smallest[0]:
+        limit, name, shape = smallest
+        raise StepExecutionError(
+            code="YAM-RUN-025",
+            stage="llm",
+            origin="llm.lora.r",
+            cause=f"lora_variant='pissa' cannot use lora.r={config.lora.r}: the layer '{name}' of '{config.base_model}' "
+            f"is {shape}, so the largest valid lora.r is {limit}.",
+            hint=f"Use llm.lora.r={limit} or lower, or leave that layer out with llm.lora.target_modules.",
+        )
+
+
 def _transformer_blocks(model: Any, torch_mod: Any) -> list[Any]:
     """Return the blocks of the model in order: its biggest list of modules."""
     lists = [module for module in model.modules() if isinstance(module, torch_mod.nn.ModuleList)]
@@ -450,19 +519,24 @@ def _pissa_start_dir(adapter_dir: Path) -> Path:
     return adapter_dir.parent / "_pissa_start"
 
 
+def remove_pissa_start(adapter_dir: Path) -> None:
+    """Delete the PiSSA adapter from before the training, which is only needed to save the trained one."""
+    shutil.rmtree(_pissa_start_dir(adapter_dir), ignore_errors=True)
+
+
 def apply_update(ctx: TrainingContext, model: Any, *, task_type_name: str) -> Any:
     """Choose which weights are trained, as ``llm.update`` says. Return the model to train."""
     config, method = ctx.config, ctx.config.update_method
-    start = _pissa_start_dir(ctx.adapter_dir)
-    shutil.rmtree(start, ignore_errors=True)  # left by a run that was interrupted
+    remove_pissa_start(ctx.adapter_dir)  # left by a run that was interrupted
     if method == "full":
         return model
     if method == "freeze":
         _freeze_all_but(model, config, ctx.mods["torch"])
         return model
+    check_pissa_rank(model, config, ctx.mods)
     model = _apply_adapter(model, config, peft_mod=ctx.mods["peft"], task_type_name=task_type_name)
     if config.lora_variant == "pissa" and config.save_adapter:
-        model.save_pretrained(start)
+        model.save_pretrained(_pissa_start_dir(ctx.adapter_dir))
     return model
 
 
@@ -490,8 +564,10 @@ def _save_adapter(model: Any, tokenizer: Any, adapter_dir: Path) -> None:
         path.unlink()
     start = _pissa_start_dir(adapter_dir)
     if start.is_dir():
-        _save_pissa_as_lora(model, adapter_dir, start)
-        shutil.rmtree(start, ignore_errors=True)
+        try:
+            _save_pissa_as_lora(model, adapter_dir, start)
+        finally:
+            remove_pissa_start(adapter_dir)
     else:
         model.save_pretrained(adapter_dir)
     tokenizer.save_pretrained(adapter_dir)

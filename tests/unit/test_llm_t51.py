@@ -297,6 +297,36 @@ class TestSwitches(unittest.TestCase):
         with self.assertRaises(DataError):
             validation_rows(["x", "X "], config, 0)
 
+    def test_validation_rows_of_a_temporal_split_are_the_newest(self) -> None:
+        config = LLMConfig(early_stopping={"enabled": True, "val_size": 0.2})
+
+        def split(days: list[int], texts: list[str] | None = None, labels: str = "") -> tuple[list[int], list[int]]:
+            dates = pd.Series(pd.Timestamp("2024-01-01", tz="UTC") + pd.to_timedelta(days, unit="D"))
+            texts = texts or [f"text {i}" for i in range(len(days))]
+            return validation_rows(texts, config, 0, list(labels or "ab" * (len(days) // 2)), dates)
+
+        newest_first = list(range(9, -1, -1))
+        self.assertEqual(split(newest_first), (list(range(2, 10)), [0, 1]))
+        # Rows of one date stay together: the cut moves to the closest change of date.
+        self.assertEqual(split([0, 0, 0, 1, 1, 1, 2, 2, 2, 2]), (list(range(6)), [6, 7, 8, 9]))
+        self.assertEqual(split([0, 0, 0, 0, 0, 1, 1, 1, 1, 2]), (list(range(9)), [9]))
+        # A text that is repeated across the wanted cut moves it.
+        texts = [f"text {i}" for i in range(10)]
+        self.assertEqual(split(list(range(10)), [*texts[:8], "Text  7", "new"]), (list(range(9)), [9]))
+        # The older rows keep two labels.
+        self.assertEqual(split(list(range(10)), labels="aaaaaaaaba"), (list(range(9)), [9]))
+        impossible = (
+            {"days": [3] * 10},
+            {"days": list(range(10)), "labels": "aaaaaaaaab"},
+            {"days": list(range(10)), "texts": ["same", *texts[1:9], "SAME"]},
+        )
+        for case in impossible:
+            with self.subTest(case=case), self.assertRaises(DataError) as caught:
+                split(**case)
+            self.assertEqual(caught.exception.code, "YAM-DAT-005")
+        dates = pd.Series(pd.date_range("2024-01-01", periods=10))
+        self.assertEqual(validation_rows(texts, LLMConfig(), 0, None, dates), (list(range(10)), []))
+
 
 class TestCommands(unittest.TestCase):
     def setUp(self) -> None:
@@ -443,7 +473,7 @@ class TestRealTraining(unittest.TestCase):
         }  # fmt: skip
         return LLMConfig(**{**base, **settings})
 
-    def train(self, model: str, device: str = "cpu", **settings):
+    def train(self, model: str, device: str = "cpu", frame: pd.DataFrame | None = None, **settings):
         """Train. Return the result, the model from before and the one that was trained."""
         import transformers
 
@@ -458,7 +488,10 @@ class TestRealTraining(unittest.TestCase):
 
         with mock.patch.object(transformers.Trainer, "__init__", init):
             result = run_llm_finetuning(
-                news(), self.config(model, **settings), RuntimeConfig(device=device, random_state=1), output_dir=self.out
+                news() if frame is None else frame,
+                self.config(model, **settings),
+                RuntimeConfig(device=device, random_state=1),
+                output_dir=self.out,
             )
         return result, kept[0]
 
@@ -620,6 +653,98 @@ class TestRealTraining(unittest.TestCase):
                     self.assertAlmostEqual(run.trainer.evaluate()["eval_loss"], min(losses), places=3)
                     self.check_saved(kind, run)
         self.assertTrue(any(got_worse))  # otherwise, the best epoch was always the last one
+
+    def test_early_stopping_validates_with_the_newest_rows_of_a_temporal_split(self) -> None:
+        settings = {"early_stopping": {"enabled": True, "val_size": 0.2}, "split": {"strategy": "temporal"}}
+        for name, rows_a_day in (("daily", 1), ("tied", 4)):
+            frame = news()
+            days = pd.Series(pd.Timestamp("2024-01-01") + pd.to_timedelta(frame.index // rows_a_day, unit="D"))
+            frame = frame.assign(published_at=days.dt.strftime("%Y-%m-%d")).sample(frac=1, random_state=3)
+            for kind in ("bert", "llama"):
+                with self.subTest(name=name, kind=kind):
+                    plan = plan_llm(frame, self.config(kind, **settings), RuntimeConfig(random_state=1, device="cpu"))
+                    result, run = self.train(kind, frame=frame, **settings)
+                    fit, val = (self.rows_seen(run.options[side]) for side in ("train_dataset", "eval_dataset"))
+                    test = {int(text.split()[0].removeprefix("n")) for text in plan.split.x_test}
+                    self.assertTrue(fit and val and test)
+                    self.assertLess(days[list(fit)].max(), days[list(val)].min())
+                    self.assertLess(days[list(val)].max(), days[list(test)].min())
+                    self.assertFalse(fit & val or (fit | val) & test)
+                    self.assertEqual({row % 2 for row in fit}, {0, 1})  # ``news`` takes turns with the labels
+                    self.assertEqual(len(run.options["train_dataset"]) + len(val), len(plan.split.x_train))
+                    self.assertEqual({len(val), plan.validation_samples}, {result.metrics["validation_samples"]})
+
+    def save_wide_models(self) -> None:
+        """Save models with the shapes that matter for PiSSA: 32 wide, Qwen2.5-0.5B's attention, and GPT-2's layers."""
+        import transformers
+
+        tokenizer = transformers.AutoTokenizer.from_pretrained(self.root / "llama")
+        size = {"vocab_size": len(tokenizer), "pad_token_id": tokenizer.pad_token_id}
+        small = size | {"hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 1, "num_attention_heads": 2}
+        qwen = size | {
+            "hidden_size": 896, "intermediate_size": 256, "num_hidden_layers": 1, "num_attention_heads": 14, "num_key_value_heads": 2,
+        }  # fmt: skip
+        for name, model in {
+            "bert32": transformers.BertForSequenceClassification(transformers.BertConfig(**small, max_position_embeddings=128)),
+            "llama32": transformers.LlamaForCausalLM(transformers.LlamaConfig(**small)),
+            "qwen": transformers.Qwen2ForCausalLM(transformers.Qwen2Config(**qwen)),
+            "gpt2": transformers.GPT2LMHeadModel(transformers.GPT2Config(**size, n_embd=32, n_layer=1, n_head=2)),
+        }.items():
+            model.save_pretrained(self.root / name)
+            tokenizer.save_pretrained(self.root / name)
+
+    def test_a_pissa_rank_above_the_size_of_a_layer_is_refused_before_training(self) -> None:
+        import transformers
+
+        self.save_wide_models()
+        update, runtime = {"lora_variant": "pissa"}, RuntimeConfig(device="cpu")
+        for name, rank, limit, layer in (
+            ("bert32", 64, 32, "query"), ("llama32", 64, 32, "q_proj"), ("qwen", 129, 128, "k_proj"), ("gpt2", 33, 32, "c_attn"),
+        ):  # fmt: skip
+            mode = "encoder_classification" if name == "bert32" else "causal_lora"
+            for targets in ([], [layer]):
+                config = self.config(name, mode=mode, update=update, lora={"r": rank, "target_modules": targets})
+                attempts = {
+                    "check": (lambda c: plan_llm(news(), c, runtime), contextlib.nullcontext()),
+                    # As when the check cannot build the model.
+                    "training": (
+                        lambda c: run_llm_finetuning(news(), c, runtime, output_dir=self.out),
+                        mock.patch("yamelias.llm.pipeline._check_model"),
+                    ),
+                }
+                for attempt, (start, setup) in attempts.items():
+                    with self.subTest(name=name, targets=targets, attempt=attempt), setup:
+                        with mock.patch.object(transformers.Trainer, "train") as trained:
+                            with self.assertRaises(StepExecutionError) as caught:
+                                start(config)
+                        trained.assert_not_called()
+                        self.assertEqual((caught.exception.code, caught.exception.origin), ("YAM-RUN-025", "llm.lora.r"))
+                        self.assertIn(f"valid lora.r is {limit}.", caught.exception.cause)
+                        self.assertIn(layer, caught.exception.cause)
+                        self.assertIn("llm.lora.target_modules", caught.exception.hint)
+                        self.assertFalse((self.out / "_pissa_start").exists())
+                # The biggest rank that fits is accepted, and so is any other variant.
+                for fits in ({"lora": {"r": limit, "target_modules": targets}}, {"update": {"lora_variant": "rslora"}}):
+                    plan_llm(news(), LLMConfig(**{**config.model_dump(), **fits}), runtime)
+
+    def test_the_biggest_pissa_rank_that_fits_is_trained_and_saved(self) -> None:
+        self.save_wide_models()
+        for name, rank, targets in (("bert32", 32, []), ("llama32", 32, []), ("qwen", 128, ["k_proj"]), ("qwen", 200, ["o_proj"])):
+            with self.subTest(name=name, rank=rank):
+                mode = "encoder_classification" if name == "bert32" else "causal_lora"
+                lora = {"r": rank, "target_modules": targets, "dropout": 0.0}
+                _result, run = self.train(name, mode=mode, update={"lora_variant": "pissa"}, lora=lora, learning_rate=1e-4)
+                self.assertTrue((self.out / "adapter" / "adapter_model.safetensors").is_file())
+                self.assertFalse((self.out / "_pissa_start").exists())
+
+    def test_a_failed_pissa_run_leaves_no_temporary_folder(self) -> None:
+        for broken in ("yamelias.llm.common._save_pissa_as_lora", "transformers.Trainer.train"):
+            for kind in ("bert", "llama"):
+                with self.subTest(broken=broken, kind=kind), mock.patch(broken, side_effect=RuntimeError("broken")) as failed:
+                    with self.assertRaisesRegex(RuntimeError, "broken"):
+                        self.train(kind, update={"lora_variant": "pissa"})
+                    failed.assert_called_once()
+                    self.assertFalse((self.out / "_pissa_start").exists())
 
     def rows_seen(self, dataset) -> set[int]:
         """Say which rows of ``news`` a dataset holds, from the word that names each one."""

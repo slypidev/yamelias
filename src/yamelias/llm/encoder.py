@@ -75,7 +75,7 @@ def train_encoder(split: SplitBundle, ctx: TrainingContext) -> dict[str, Any]:
         for texts in (split.x_train, split.x_test)
     )
     fit_rows, val_rows = validation_rows(
-        split.x_train.tolist(), config, int(ctx.runtime.random_state), split.y_train.tolist()
+        split.x_train.tolist(), config, int(ctx.runtime.random_state), split.y_train.tolist(), split.train_dates
     )
     train_subword_tokens = int(sum(sum(train_enc["attention_mask"][row]) for row in fit_rows))
     test_subword_tokens = int(sum(sum(mask) for mask in test_enc["attention_mask"]))

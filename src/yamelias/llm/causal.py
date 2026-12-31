@@ -135,7 +135,9 @@ def train_causal_classifier(split: SplitBundle, ctx: TrainingContext) -> dict[st
 
     prompts = _LabelPrompts(tokenizer, config, label_classes)
     texts = split.x_train.tolist()
-    fit, held_out = validation_rows(texts, config, int(ctx.runtime.random_state), split.y_train.tolist())
+    fit, held_out = validation_rows(
+        texts, config, int(ctx.runtime.random_state), split.y_train.tolist(), split.train_dates
+    )
     rows = _training_rows(texts, split.y_train, prompts)
     train_rows, val_rows = [rows[i] for i in fit], [rows[i] for i in held_out]
     train_subword_tokens = sum(len(row["input_ids"]) for row in train_rows)

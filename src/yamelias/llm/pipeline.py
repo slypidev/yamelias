@@ -30,9 +30,11 @@ from yamelias.llm.common import (
     _require_llm_deps,
     _resolve_precision,
     _save_adapter,
+    check_pissa_rank,
     check_switch_libraries,
     finish_prompt_benchmark,
     oft_config_class,
+    remove_pissa_start,
     validation_rows,
 )
 from yamelias.llm.encoder import train_encoder
@@ -143,12 +145,23 @@ def plan_llm(
     else:
         split = precomputed_split if precomputed_split is not None else split_corpus(df, config, runtime.random_state)
         _fit, held_out = validation_rows(
-            split.x_train.tolist(), config, runtime.random_state, split.y_train.tolist()
+            split.x_train.tolist(), config, runtime.random_state, split.y_train.tolist(), split.train_dates
         )
         plan = LLMPlan(device, hf_token, split=split, validation_samples=len(held_out))
     if check_libraries:
         _check_model(plan, config)
     return plan
+
+
+def _empty_model(model_config: Any, mods: dict[str, Any], *, encoder: bool) -> Any:
+    """Build the model without its weights, or return None if it cannot be built that way."""
+    transformers = mods["transformers"]
+    kind = transformers.AutoModelForSequenceClassification if encoder else transformers.AutoModelForCausalLM
+    try:
+        with mods["torch"].device("meta"):
+            return kind.from_config(model_config)
+    except Exception:  # each model builds itself in its own way; the training checks the real one again
+        return None
 
 
 def _check_model(plan: LLMPlan, config: LLMConfig) -> None:
@@ -188,6 +201,10 @@ def _check_model(plan: LLMPlan, config: LLMConfig) -> None:
             if encoder
             else "Use a model that writes text, such as Qwen/Qwen2.5-0.5B-Instruct.",
         )
+    if config.lora_variant == "pissa":
+        empty = _empty_model(model_config, mods, encoder=encoder)
+        if empty is not None:
+            check_pissa_rank(empty, config, mods)
     if plan.train_pairs and not any(_encode_sft_pairs([pair], tokenizer, config)[0] for pair in plan.train_pairs):
         raise DataError(
             code="YAM-DAT-006",
@@ -237,7 +254,10 @@ def run_llm_finetuning(
     adapter_dir = out_path / "adapter"
 
     plan = plan_llm(df, config, runtime, check_libraries=backend_fn is None, precomputed_split=precomputed_split)
-    raw_out = _train(plan, config, runtime, backend_fn, adapter_dir=adapter_dir)
+    try:
+        raw_out = _train(plan, config, runtime, backend_fn, adapter_dir=adapter_dir)
+    finally:
+        remove_pissa_start(adapter_dir)  # still there if the training failed
     prompt_benchmark = finish_prompt_benchmark(raw_out, config, out_path, benchmark_generate_fn)
     if plan.split is None:
         return summarize_sft(
