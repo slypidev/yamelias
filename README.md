@@ -9,6 +9,9 @@
   Preprocessing · Topic Modeling (LDA &amp; NMF) · Classification (Optuna / Halving / Embeddings / Ensembles) · Deep Learning (MLP / TextCNN / BiLSTM / BiGRU) · LLM Fine-Tuning · RAG · Wordclouds · Standalone HTML Reports · Private Colab
 </p>
 
+> [!WARNING]
+> **yamelias is in early development and needs more testing.** You may get errors, and commands or settings may still change. If something fails, please [open an issue](https://github.com/slypidev/yamelias/issues) with the command and the error. Known limits are in [LIMITS.md](LIMITS.md).
+
 ---
 
 ## Architecture
