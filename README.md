@@ -64,12 +64,19 @@ python -m spacy download en_core_web_sm        # only for topic modeling in Engl
 | `.[rag]` | Search by meaning (word search needs no extra) |
 | `.[optuna,embeddings]` | Optuna search and sentence embeddings for classifiers |
 
-The examples use a `data/posts.csv` of yours with the columns `title`, `content_text` and `label`. Other names can be set in the options.
+In the examples, `{dataset_you_provide}` is your own file, with its extension: CSV (`.csv`), Excel (`.xlsx`), JSON (`.json`) or Parquet (`.parquet`). It can have any column names: preprocessing always writes the columns `title`, `content` and `label`, which the other steps read. It only needs to know which of your columns is which:
+
+| Your file has | Add to `yamelias-preprocess` |
+| :--- | :--- |
+| `title`, `content_text` and `label` | Nothing: these are the default names |
+| Other names, such as `headline`, `review` and `stars` | `--set variables.title_column=headline --set variables.content_text_column=review --set variables.label_column=stars` |
+| No title | `--set variables.title_column=null` |
+| No labels | `--set prepare.constant_label=none`, which gives every row the same label. Classifiers need real ones |
 
 ### Only one step
 
 ```bash
-yamelias-preprocess --input data/posts.csv --output-dir out/clean
+yamelias-preprocess --input data/{dataset_you_provide} --output-dir out/clean
 yamelias-classify --input out/clean/corpus.parquet --cleaned-with out/clean/settings.yml --output-dir out/models
 yamelias predict --model out/models/TfidfVectorizer_lr.joblib --text "A new text"
 ```
@@ -97,7 +104,7 @@ jobs:
   clean:
     step: preprocessing
     inputs:
-      files: [data/posts.csv]
+      files: ["data/{dataset_you_provide}"]
 
   clouds:
     step: wordclouds
@@ -127,6 +134,16 @@ yamelias run workflow.yml            # a second run reuses the jobs that did not
 yamelias status experiments/my-experiment    # the state of each job, and why one failed
 yamelias serve workflow.yml          # watch it and edit it in the browser
 ```
+
+### Let an agent write it, and watch it live
+
+A coding agent, such as Claude Code or Gemini, can write the workflow while you follow it in the browser:
+
+1. **Ask for it:** "Write a `workflow.yml` that cleans `data/{dataset_you_provide}` and compares two classifiers. Check it with `yamelias run workflow.yml --check`."
+2. **Open it:** `yamelias serve workflow.yml` shows the diagram, so you can review it before anything runs.
+3. **Run it:** press **Run**, or let the agent use `yamelias run workflow.yml`. Either way, the page shows each job live, with its logs, errors and reports.
+
+Agents can list the options of each step with `--describe`, and read results and errors with `--json`. Skills that teach them how to use yamelias are planned. Until then, review what they write.
 
 ### Using the results
 
@@ -205,7 +222,7 @@ preprocessing:
   enabled: true
   deduplicate_across_datasets: true  # Deduplicates AFTER cleaning via normalized SHA-256
   datasets:
-    - file: data/news.csv            # CSV, Excel (.xlsx/.xls), JSON, or Parquet
+    - file: data/news.csv            # CSV, Excel (.xlsx), JSON, or Parquet
       source_name: news_v1           # Populates 'source_dataset' for StratifiedGroupKFold
       config:
         language: en                 # Language of the texts (see "Texts in other languages")
@@ -567,7 +584,7 @@ The job inspector of `yamelias serve` can also download the bundle and upload th
 English is the default. For another language, give its code; each part of the cleaning then uses what suits it:
 
 ```bash
-yamelias-preprocess --input posts.csv --set config.language=es --check   # shows what will be used
+yamelias-preprocess --input {dataset_you_provide} --set config.language=es --check   # shows what will be used
 yamelias-preprocess --describe                                           # lists what each language has
 ```
 
@@ -607,8 +624,8 @@ These commands share these flags: `--set option=value`, `--step-config settings.
 **Clean and label files**
 
 ```bash
-yamelias-preprocess --input posts.csv --check
-yamelias-preprocess --input posts.csv --output-dir out \
+yamelias-preprocess --input {dataset_you_provide} --check
+yamelias-preprocess --input {dataset_you_provide} --output-dir out \
   --set variables.content_text_column=text --set config.lowercase=false
 yamelias-preprocess --step-config out/settings.yml --input new.csv --output-dir out2
 ```
@@ -619,7 +636,7 @@ It writes `corpus.parquet`, or `corpus.csv` with `--format csv` (the format is n
 
 ```bash
 yamelias-topic --input out/corpus.parquet --output-dir topics
-yamelias-topic --input posts.csv --output-dir topics \
+yamelias-topic --input {dataset_you_provide} --output-dir topics \
   --set content_column=text --set engine=nmf --set options.lda_model_rush_topic_range=[3,5,8]
 yamelias-topic --step-config topics/settings.yml --input new.parquet --output-dir topics2
 ```
